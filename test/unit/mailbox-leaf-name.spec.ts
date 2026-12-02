@@ -1,0 +1,79 @@
+// A folder's name is the last level of its path, cut at the delimiter the
+// server reports for it. A "." or "/" that isn't that delimiter is part of the
+// name: a folder called "webmaster@example.de" on a server that separates
+// levels with "/" is shown, and moved, under that name, not as "de".
+
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { ImapFlow } from "imapflow";
+import { Store } from "../../src/state/store.js";
+import { listMailboxes, mailboxSet, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
+
+let dir: string;
+let store: Store;
+
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "mbox-leaf-"));
+  store = new Store(dir);
+  resetMailboxListCache();
+});
+
+afterEach(() => {
+  store.db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function fakeServer(delimiter: string, paths: string[]) {
+  const renames: [string, string][] = [];
+  const folders = [...paths];
+  const client = {
+    list: async () =>
+      folders.map((p) => {
+        const cut = p.lastIndexOf(delimiter);
+        return {
+          path: p,
+          name: cut >= 0 ? p.slice(cut + 1) : p,
+          parentPath: cut >= 0 ? p.slice(0, cut) : undefined,
+          delimiter,
+          subscribed: true,
+          specialUse: p === "INBOX" ? "\\Inbox" : undefined,
+          status: { messages: 0, unseen: 0, uidNext: 1, uidValidity: 1n },
+        };
+      }),
+    mailboxRename: async (from: string, to: string) => {
+      renames.push([from, to]);
+      folders[folders.indexOf(from)] = to;
+      return { path: from, newPath: to };
+    },
+  };
+  return { client: client as unknown as ImapFlow, renames };
+}
+
+const account = () => store.upsertAccount({ slug: "a", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+
+it("names folders by the last level of the server's own hierarchy", async () => {
+  const { client } = fakeServer("/", ["INBOX", "webmaster@example.de", "Projects", "Projects/v1.2"]);
+  const names = (await listMailboxes(client, account(), store)).map((m) => m.name).sort();
+  expect(names).toEqual(["INBOX", "Projects", "v1.2", "webmaster@example.de"]);
+});
+
+it("cuts at a dot only where the server separates levels with one", async () => {
+  const { client } = fakeServer(".", ["INBOX", "INBOX.Archiv/2025", "INBOX.Kunden"]);
+  const names = (await listMailboxes(client, account(), store)).map((m) => m.name).sort();
+  expect(names).toEqual(["Archiv/2025", "INBOX", "Kunden"]);
+});
+
+it("keeps the whole name when a folder moves to another parent", async () => {
+  const acc = account();
+  const { client, renames } = fakeServer("/", ["INBOX", "webmaster@example.de", "Projects"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const id = (name: string) => boxes.find((m) => m.name === name)!.id;
+  const result = await mailboxSet(
+    { accountId: String(acc.id), update: { [id("webmaster@example.de")]: { parentId: id("Projects") } } } as never,
+    { account: acc, client, store },
+  );
+  expect(result.notUpdated ?? {}).toEqual({});
+  expect(renames).toEqual([["webmaster@example.de", "Projects/webmaster@example.de"]]);
+});

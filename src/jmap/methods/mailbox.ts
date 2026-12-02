@@ -209,6 +209,7 @@ export async function listMailboxes(
     id: number;
     name: string;
     parent_id: number | null;
+    delim: string | null;
     role: string | null;
     total: number;
     unread: number;
@@ -218,7 +219,7 @@ export async function listMailboxes(
   const sortOrders = store.getMailboxSortOrders(account.id);
   const projected = rows.map((r) => ({
     id: encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.id }),
-    name: leafName(r.name),
+    name: leafName(r.name, r.delim),
     parentId: r.parent_id ? encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.parent_id }) : null,
     role: r.role,
     sortOrder: sortOrders.get(r.id) ?? 0,
@@ -307,9 +308,10 @@ export async function refreshMailboxCounts(
   }
 }
 
-function leafName(path: string): string {
-  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("."));
-  return idx >= 0 ? path.slice(idx + 1) : path;
+/** The last level of a folder path, cut only at the server's own delimiter: a "." or "/" in a name is part of it. */
+function leafName(path: string, delim: string | null): string {
+  const idx = delim ? path.lastIndexOf(delim) : -1;
+  return idx >= 0 ? path.slice(idx + delim!.length) : path;
 }
 
 export async function mailboxGet(
@@ -720,7 +722,7 @@ async function applyMailboxUpdate(
   const renameParent = "parentId" in patch ? (patch.parentId as string | null | undefined) : undefined;
   if (renameName !== undefined || renameParent !== undefined) {
     const delim = row.delim || "/";
-    const currentLeaf = leafName(row.name);
+    const currentLeaf = leafName(row.name, delim);
     const nextLeaf = renameName ?? currentLeaf;
     let nextParentPath = "";
     if (renameParent !== undefined) {
@@ -734,8 +736,8 @@ async function applyMailboxUpdate(
       }
     } else {
       // keep current parent
-      const slash = Math.max(row.name.lastIndexOf(delim), row.name.lastIndexOf("/"));
-      nextParentPath = slash >= 0 ? row.name.slice(0, slash) : "";
+      const cut = row.name.lastIndexOf(delim);
+      nextParentPath = cut >= 0 ? row.name.slice(0, cut) : "";
     }
     const nextPath = joinPath(nextParentPath, nextLeaf, delim);
     if (nextPath !== row.name) {
