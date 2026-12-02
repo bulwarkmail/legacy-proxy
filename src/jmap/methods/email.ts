@@ -16,7 +16,7 @@ import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
-import { buildRfc822, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
+import { buildRfc822, checkEmailCreate, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
@@ -1734,6 +1734,9 @@ async function applyEmailCreate(
       }
     }
   }
+
+  // Before any blob is read: blobIds and bodyValues must be strings.
+  checkEmailCreate(payload);
 
   // buildRfc822 looks blobs up synchronously, so load them first. Besides
   // uploads these can be parts of existing mail: a re-opened draft or a

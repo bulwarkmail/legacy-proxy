@@ -33,6 +33,9 @@ export async function submit(opts: {
     port: provider.smtp.port,
     secure,
     requireTLS: starttls,
+    // The message is always the bytes built here, never a file or URL.
+    disableFileAccess: true,
+    disableUrlAccess: true,
     auth: creds.mech === "XOAUTH2" && creds.accessToken
       ? { type: "OAuth2", user, accessToken: creds.accessToken }
       : { user, pass: creds.password ?? "" },

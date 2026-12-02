@@ -408,6 +408,76 @@ function verifyAddressHeaders(message: Buffer, given: Map<string, CheckedAddress
   }
 }
 
+/**
+ * A MimeNode that never reads a file or fetches a URL. nodemailer fills a part
+ * whose content is an object with `path` or `href` from that file or URL; the
+ * flags are per node, so every node built here gets them.
+ */
+function newNode(contentType: string, hostname: string): MimeNode {
+  return new MimeNode(contentType, { hostname, disableFileAccess: true, disableUrlAccess: true });
+}
+
+const invalid = (property: string, what: string) =>
+  new JmapError("invalidProperties", `${property} ${what}`, { properties: [property] });
+
+const isObject = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+
+function checkOptionalString(property: string, x: unknown): void {
+  if (x != null && typeof x !== "string") throw invalid(property, "must be a string");
+}
+
+function checkStringList(property: string, x: unknown): void {
+  if (x == null) return;
+  if (!Array.isArray(x) || x.some((v) => typeof v !== "string")) throw invalid(property, "must be a list of strings");
+}
+
+function checkPart(property: string, part: unknown): void {
+  if (!isObject(part)) throw invalid(property, "must hold body part objects");
+  for (const key of ["type", "partId", "blobId", "name", "disposition", "cid", "charset"]) {
+    if (part[key] != null && typeof part[key] !== "string") throw invalid(property, `has a part whose ${key} is not a string`);
+  }
+  if (part.subParts == null) return;
+  if (!Array.isArray(part.subParts)) throw invalid(property, "has a part whose subParts is not a list");
+  for (const child of part.subParts) checkPart(property, child);
+}
+
+function checkPartList(property: string, x: unknown): void {
+  if (x == null) return;
+  if (!Array.isArray(x)) throw invalid(property, "must be a list of body parts");
+  for (const part of x) checkPart(property, part);
+}
+
+/**
+ * Checks the type of every property buildRfc822 reads, before any of it
+ * reaches MimeNode. nodemailer takes objects in places where JMAP has
+ * strings: an object as a part's content is read from a file or URL, and an
+ * object as a header value can write raw header lines. The address
+ * properties are checked by checkedAddresses.
+ */
+export function checkEmailCreate(create: unknown): asserts create is JmapEmailCreate {
+  if (!isObject(create)) throw new JmapError("invalidProperties", "an Email create must be an object");
+  if (create.bodyStructure != null) checkPart("bodyStructure", create.bodyStructure);
+  checkPartList("textBody", create.textBody);
+  checkPartList("htmlBody", create.htmlBody);
+  checkPartList("attachments", create.attachments);
+  if (create.bodyValues != null) {
+    if (!isObject(create.bodyValues)) throw invalid("bodyValues", "must be an object");
+    for (const value of Object.values(create.bodyValues)) {
+      if (!isObject(value) || typeof value.value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
+    }
+  }
+  checkOptionalString("subject", create.subject);
+  checkOptionalString("sentAt", create.sentAt);
+  checkStringList("messageId", create.messageId);
+  checkStringList("inReplyTo", create.inReplyTo);
+  checkStringList("references", create.references);
+  if (create.headers != null) {
+    if (!Array.isArray(create.headers) || create.headers.some((h) => !isObject(h) || typeof h.name !== "string" || typeof h.value !== "string")) {
+      throw invalid("headers", "must be a list of name and value strings");
+    }
+  }
+}
+
 // Walk a bodyStructure tree into a nodemailer MimeNode. Multipart parts
 // (type starting with "multipart/") get child nodes; leaves are filled from
 // either bodyValues[partId] (text/* parts) or getBlob(blobId) (attachments).
@@ -419,7 +489,7 @@ function nodeFromBodyStructure(
 ): MimeNode {
   const type = part.type ?? "text/plain";
   if (type.toLowerCase().startsWith("multipart/")) {
-    const node = new MimeNode(type, { hostname });
+    const node = newNode(type, hostname);
     for (const child of part.subParts ?? []) {
       node.appendChild(nodeFromBodyStructure(child, bodyValues, getBlob, hostname));
     }
@@ -437,11 +507,14 @@ function nodeFromBodyStructure(
   if (type.toLowerCase().startsWith("text/")) {
     contentType = `${type}; charset=${part.charset ?? "utf-8"}`;
   }
-  const node = new MimeNode(contentType, { hostname });
+  const node = newNode(contentType, hostname);
   for (const [k, v] of Object.entries(headers)) node.setHeader(k, v);
 
-  if (part.partId && bodyValues?.[part.partId]?.value !== undefined) {
-    node.setContent(bodyValues[part.partId]!.value!);
+  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
+  if (value !== undefined) {
+    // Only text: nodemailer reads an object with a path or href from that file or URL.
+    if (typeof value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
+    node.setContent(value);
   } else if (part.blobId) {
     const blob = getBlob(part.blobId);
     // An empty part would go out as a blank file or a broken inline image;
@@ -488,7 +561,7 @@ function wrapAttachments(
   let root = body;
   for (const [type, parts] of [["multipart/related", related], ["multipart/mixed", mixed]] as const) {
     if (!parts.length) continue;
-    const wrapper = new MimeNode(type, { hostname });
+    const wrapper = newNode(type, hostname);
     wrapper.appendChild(root);
     for (const p of parts) {
       wrapper.appendChild(nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, null, getBlob, hostname));
@@ -511,7 +584,8 @@ export async function buildRfc822(
   getBlob: BlobLookup = () => null,
   keepBcc = false,
 ): Promise<Buffer> {
-  // Every address is checked before MimeNode sees any of it.
+  // Every property is checked before MimeNode sees any of it.
+  checkEmailCreate(create);
   const addresses = new Map<string, CheckedAddress[]>();
   for (const [property] of ADDRESS_FIELDS) addresses.set(property, checkedAddresses(property, create[property]));
 
@@ -526,14 +600,14 @@ export async function buildRfc822(
     const text = resolveBody(create.textBody, create.bodyValues);
     const html = resolveBody(create.htmlBody, create.bodyValues);
     if (text && html) {
-      root = new MimeNode("multipart/alternative", { hostname });
-      root.createChild("text/plain; charset=utf-8").setContent(text);
-      root.createChild("text/html; charset=utf-8").setContent(html);
+      root = newNode("multipart/alternative", hostname);
+      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(text);
+      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(html);
     } else if (html) {
-      root = new MimeNode("text/html; charset=utf-8", { hostname });
+      root = newNode("text/html; charset=utf-8", hostname);
       root.setContent(html);
     } else {
-      root = new MimeNode("text/plain; charset=utf-8", { hostname });
+      root = newNode("text/plain; charset=utf-8", hostname);
       root.setContent(text ?? "");
     }
     root = wrapAttachments(root, create.attachments ?? [], html !== null, getBlob, hostname);
