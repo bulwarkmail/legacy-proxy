@@ -990,6 +990,24 @@ export class GmailCompose {
           notFound: (ids ?? []).filter((id) => !list.some((i) => i.id === id)),
         };
       },
+      // The state is a hash of the list, with no history behind it: from the
+      // current state the answer is "nothing changed", from any other one the
+      // client has to fetch the list again.
+      "Identity/changes": async (a) => {
+        await this.check(a);
+        if (typeof a.sinceState !== "string") fail("invalidArguments", "Invalid sinceState");
+        const state = identityState(await this.listed());
+        if (a.sinceState !== state) fail("cannotCalculateChanges", "Fetch the identities again with Identity/get");
+        return {
+          accountId: this.c.accountId,
+          oldState: state,
+          newState: state,
+          hasMoreChanges: false,
+          created: [],
+          updated: [],
+          destroyed: [],
+        };
+      },
       // Signatures are kept here; addresses, names and reply-to are configured in Gmail.
       "Identity/set": async (a) => {
         await this.check(a);

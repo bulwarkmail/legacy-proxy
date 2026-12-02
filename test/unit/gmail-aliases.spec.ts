@@ -280,6 +280,25 @@ it("imports MIME whose From is a verified alias", async () => {
 });
 const setIdentities = (mail: GmailMail, args: any) =>
   mail.methods()["Identity/set"]!({ accountId: mail.accountId, ...args }) as Promise<any>;
+it("answers Identity/changes from the current state, and cannotCalculateChanges from an older one", async () => {
+  const { mail, identities } = await setup();
+  const changes = (sinceState: unknown) =>
+    mail.methods()["Identity/changes"]!({ accountId: mail.accountId, sinceState }) as Promise<any>;
+  const before = await identities();
+  expect(await changes(before.state)).toEqual({
+    accountId: mail.accountId,
+    oldState: before.state,
+    newState: before.state,
+    hasMoreChanges: false,
+    created: [],
+    updated: [],
+    destroyed: [],
+  });
+  await setIdentities(mail, { update: { [before.list[0].id]: { textSignature: "-- \nOwner" } } });
+  await expect(changes(before.state)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(changes((await identities()).state)).resolves.toMatchObject({ created: [], updated: [], destroyed: [] });
+  await expect(changes(null)).rejects.toMatchObject({ type: "invalidArguments" });
+});
 it("keeps the signatures saved through Identity/set and returns them from Identity/get", async () => {
   const { mail, store, get, mutate, identities } = await setup();
   const before = await identities();
