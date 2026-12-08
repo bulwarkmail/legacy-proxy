@@ -555,6 +555,31 @@ it("searches a folder other than Trash and Spam without them, as its listing doe
     includeSpamTrash: "true",
   });
 });
+it("searches drafts by keyword without Trash and Spam, as the Drafts folder does #86", async () => {
+  const { mail, get } = setup();
+  const fixture = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels"
+      ? { labels: [...labels, { id: "TRASH", name: "TRASH", type: "system" }] }
+      : fixture(resource, cost, params),
+  );
+  const search = async (filter: unknown) => {
+    const before = get.mock.calls.length;
+    await mail.methods()["Email/query"]!({ accountId: mail.accountId, filter });
+    return get.mock.calls.slice(before).find((c) => c[0] === "messages")![2];
+  };
+  // The webmail finds the drafts behind a conversation's Draft marker this way.
+  expect(await search({ hasKeyword: "$draft" })).toMatchObject({
+    q: "in:drafts",
+    includeSpamTrash: "false",
+  });
+  expect(
+    await search({
+      operator: "AND",
+      conditions: [{ hasKeyword: "$draft" }, { inMailbox: "l_TRASH" }],
+    }),
+  ).toMatchObject({ includeSpamTrash: "true" });
+});
 it("treats unmapped client keywords as absent", () => {
   expect(gmailFilter({ hasKeyword: "label/custom.tag" }, labels)).toBe(
     "in:anywhere -in:anywhere",

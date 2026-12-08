@@ -196,28 +196,26 @@ function withoutSpamTrash(filter: unknown): unknown {
  * Whether a search reaches into Trash and Spam. One confined to another folder
  * leaves them out, as that folder's own listing does: a draft moved to Trash
  * keeps its DRAFT label for 30 days and would otherwise turn up in Drafts.
+ * A search for the $draft keyword is the Drafts folder too, unless it names
+ * Trash or Spam itself.
  */
 function searchesBins(filter: unknown): boolean {
   if (!filter || typeof filter !== "object") return true;
   const f = filter as Record<string, unknown>;
-  const parts: unknown[] =
+  const parts: Record<string, unknown>[] = (
     f.operator === undefined
       ? [f]
       : f.operator === "AND" && Array.isArray(f.conditions)
         ? f.conditions
-        : [];
-  return !parts.some((c) => {
-    const id =
-      c && typeof c === "object"
-        ? (c as Record<string, unknown>).inMailbox
-        : undefined;
-    return (
-      typeof id === "string" &&
-      id !== ALL_MAIL &&
-      id !== "l_TRASH" &&
-      id !== "l_SPAM"
-    );
-  });
+        : []
+  ).filter((c): c is Record<string, unknown> => !!c && typeof c === "object");
+  if (parts.some((c) => c.inMailbox === "l_TRASH" || c.inMailbox === "l_SPAM"))
+    return true;
+  return !parts.some(
+    (c) =>
+      c.hasKeyword === "$draft" ||
+      (typeof c.inMailbox === "string" && c.inMailbox !== ALL_MAIL),
+  );
 }
 
 export class GmailMail {
