@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
-import { buildRfc822, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { buildRfc822, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
@@ -372,10 +372,24 @@ export class GmailCompose {
       "htmlBody",
       "attachments",
       "bodyStructure",
-      "header:Disposition-Notification-To:asText",
     ]);
-    for (const k of Object.keys(input))
-      if (!permitted.has(k)) fail("invalidProperties", "Unsupported draft property");
+    // header:<Name>:asText[:all] (RFC 8621 §4.1.3) for headers the proxy
+    // doesn't write itself, such as User-Agent and Autocrypt.
+    const extraHeaders: { name: string; value: string }[] = [];
+    const seenHeaders = new Set<string>();
+    for (const k of Object.keys(input)) {
+      if (permitted.has(k)) continue;
+      const [, name, all] = /^header:([!-9;-~]+):asText(:all)?$/.exec(k) ?? [];
+      if (!name || isReservedHeader(name) || seenHeaders.has(name.toLowerCase()))
+        return fail("invalidProperties", "Unsupported draft property");
+      seenHeaders.add(name.toLowerCase());
+      const value = input[k];
+      if (value == null) continue;
+      if (all && (!Array.isArray(value) || value.length > 100)) fail("invalidProperties", "Invalid header value");
+      const receipt = name.toLowerCase() === "disposition-notification-to";
+      for (const v of all ? (value as unknown[]) : [value])
+        extraHeaders.push({ name, value: receipt ? address(v) : line(v) });
+    }
     for (const key of ["from", "sender", "to", "cc", "bcc", "replyTo"])
       if (input[key] != null) {
         if (!Array.isArray(input[key]) || (input[key] as unknown[]).length > 500)
@@ -410,8 +424,7 @@ export class GmailCompose {
     for (const v of Object.values(values))
       if (typeof obj(v).value !== "string") fail("invalidProperties", "Invalid body value");
     const create = { ...input } as JmapEmailCreate;
-    const receipt = input["header:Disposition-Notification-To:asText"];
-    if (receipt != null) create.headers = [{ name: "Disposition-Notification-To", value: address(receipt) }];
+    if (extraHeaders.length) create.headers = extraHeaders;
     const list = (value: unknown): BodyStructurePart[] => {
       if (value == null) return [];
       if (!Array.isArray(value)) fail("invalidProperties", "Invalid body parts");

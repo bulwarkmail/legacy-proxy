@@ -295,6 +295,36 @@ export interface JmapEmailCreate {
   headers?: { name: string; value: string }[] | null;
 }
 
+// Headers buildRfc822 writes itself from the JMAP properties, or that belong
+// to the MIME structure. A verbatim header with one of these names is
+// dropped.
+const RESERVED_HEADERS = new Set([
+  "from",
+  "sender",
+  "to",
+  "cc",
+  "bcc",
+  "reply-to",
+  "subject",
+  "date",
+  "message-id",
+  "in-reply-to",
+  "references",
+  "mime-version",
+]);
+export function isReservedHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return RESERVED_HEADERS.has(lower) || lower.startsWith("content-");
+}
+
+// A header line may not be longer than 998 characters (RFC 5322 §2.1.1),
+// and MimeNode folds only at whitespace. A run without whitespace that long,
+// such as Autocrypt keydata, gets a space every 76 characters so the line can
+// fold there; Autocrypt readers drop whitespace in keydata.
+function foldLongRuns(value: string): string {
+  return value.replace(/\S{900,}/g, (run) => run.match(/.{1,76}/g)!.join(" "));
+}
+
 // The JMAP address properties and the header each one is written to.
 const ADDRESS_FIELDS = [
   ["from", "From"],
@@ -641,27 +671,11 @@ export async function buildRfc822(
   }
 
   // Verbatim headers (e.g. List-* additions). Skip headers we already set
-  // so the explicit JMAP fields win.
-  const reserved = new Set([
-    "from",
-    "sender",
-    "to",
-    "cc",
-    "bcc",
-    "reply-to",
-    "subject",
-    "date",
-    "message-id",
-    "in-reply-to",
-    "references",
-    "mime-version",
-    "content-type",
-    "content-transfer-encoding",
-  ]);
+  // so the explicit JMAP fields win. A name given twice is written twice.
   for (const h of create.headers ?? []) {
     if (!h?.name) continue;
-    if (reserved.has(h.name.toLowerCase())) continue;
-    root.setHeader(h.name, h.value ?? "");
+    if (isReservedHeader(h.name)) continue;
+    root.addHeader(h.name, foldLongRuns(h.value ?? ""));
   }
 
   // MimeNode drops Bcc from the output by default. Keep it: the stored draft

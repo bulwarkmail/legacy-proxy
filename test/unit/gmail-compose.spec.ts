@@ -14,6 +14,7 @@ import { registerGmailBackend } from "../../src/gmail/backend.js";
 import { CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY } from "../../src/jmap/capabilities.js";
 import { headerValues, parseAddressList } from "../../src/mapping/buildMime.js";
 import { blobId } from "../../src/gmail/message.js";
+import { asText, parseHeaderBlock } from "../../src/imap/headers.js";
 const email = "writer@example.test";
 const caps = [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY];
 const profile = { emailAddress: email, historyId: "1", messagesTotal: 0, threadsTotal: 0 };
@@ -752,4 +753,67 @@ it("refuses a draft address that isn't one plain address, and writes names as th
   await save({ to: [{ name: "Doe, Jörg 🚀", email: "recipient@example.test" }] });
   const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
   expect(headerValues(raw, "to").flatMap(parseAddressList).map((e) => e.address)).toEqual(["recipient@example.test"]);
+});
+it("sends the User-Agent and Autocrypt headers Ltt.rs sets on a draft #84", async () => {
+  const { mail, request, messages } = await setup();
+  const keydata = crypto.randomBytes(2400).toString("base64");
+  const r = await request([
+    [
+      "Email/set",
+      {
+        accountId: mail.accountId,
+        create: {
+          e0: {
+            ...draftInput(),
+            "header:User-Agent:asText": "Ltt.rs 0.4.2 (Gerät)",
+            "header:Autocrypt:asText:all": [
+              `addr=${email}; prefer-encrypt=mutual; keydata=${keydata}`,
+              `addr=${email}; keydata=c2Vjb25k`,
+            ],
+            "header:Disposition-Notification-To:asText": email,
+          },
+        },
+      },
+      "0",
+    ],
+    [
+      "EmailSubmission/set",
+      { accountId: mail.accountId, create: { es0: { emailId: "#e0", identityId: "gi_" + mail.accountId } } },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1] as any).created?.es0?.undoStatus).toBe("final");
+  const sent = [...messages.values()].find((m) => m.labelIds.includes("SENT"));
+  const raw = Buffer.from(sent.raw, "base64url");
+  const parsed = await simpleParser(raw);
+  expect(asText(parseHeaderBlock(raw), "User-Agent")).toBe("Ltt.rs 0.4.2 (Gerät)");
+  expect(parsed.headers.get("disposition-notification-to")).toMatchObject({ value: [{ address: email }] });
+  const autocrypt = headerValues(raw, "autocrypt").map((v) => v.replace(/\r\n/g, ""));
+  expect(autocrypt).toHaveLength(2);
+  expect(autocrypt[0]!.split("keydata=")[1]!.replace(/\s/g, "")).toBe(keydata);
+  expect(autocrypt[1]!.trim()).toBe(`addr=${email}; keydata=c2Vjb25k`);
+  for (const l of raw.toString("latin1").split("\r\n")) expect(l.length).toBeLessThanOrEqual(998);
+});
+it.each([
+  { "header:X-Test:asText": "x\r\nBcc: injected@example.test" },
+  { "header:X-Test:asText": "x\nBcc: injected@example.test" },
+  { "header:X-Test:asText:all": ["fine", "x\r\nBcc: injected@example.test"] },
+  { "header:X-Test:asText:all": "not a list" },
+  { "header:X-Test:asText": ["a list"] },
+  { "header:Bcc:asText": "injected@example.test" },
+  { "header:subject:asText": "second subject" },
+  { "header:Content-Type:asText": "text/html" },
+  { "header:MIME-Version:asText": "1.0" },
+  { "header:X-Test": "raw form" },
+  { "header:X-Test:asRaw": " raw form" },
+  { "header:X Test:asText": "space in the name" },
+  { "header:X-Test:asText": "one", "header:x-test:asText:all": ["two"] },
+])("refuses header property %j on a draft #84", async (extra) => {
+  const { mail, mutate } = await setup();
+  const r = (await mail.methods()["Email/set"]!({
+    accountId: mail.accountId,
+    create: { d: { ...draftInput(), ...extra } },
+  })) as any;
+  expect(r.notCreated.d.type).toBe("invalidProperties");
+  expect(mutate).not.toHaveBeenCalled();
 });
