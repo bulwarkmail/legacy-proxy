@@ -937,7 +937,7 @@ export class GmailStore {
       const total = (
         this.db
           .prepare(
-            "SELECT COALESCE(SUM(length(body)),0) AS n FROM gmail_upload WHERE email=?",
+            "SELECT COALESCE(SUM(length(body)),0) AS n FROM gmail_upload WHERE email=? AND substr(id,1,3)='gu_'",
           )
           .get(email) as { n: number }
       ).n;
@@ -949,6 +949,37 @@ export class GmailStore {
         .run(email, id, seal(this.vaultKey, sealPlace.gmailUpload(email, id), body), type, Date.now() + 24 * 60 * 60_000);
     })();
     return id;
+  }
+  /**
+   * Keeps a message part a draft was built from, under its blobId, for a day
+   * from its last use. A client keeps the blobIds of the draft it opened, and
+   * that draft is deleted once its replacement is saved: the next save, or the
+   * send, reads the parts from here. Up to 100 MB per account, besides the
+   * uploads; the parts used longest ago go first.
+   */
+  keepPart(email: string, id: string, body: Buffer, type: string): void {
+    if (body.length > 25_000_000) return;
+    const now = Date.now();
+    const expires = now + 24 * 60 * 60_000;
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM gmail_upload WHERE expires<=?").run(now);
+      // Every autosave reads the parts again: one kept already only lives longer.
+      const touched = this.db
+        .prepare("UPDATE gmail_upload SET expires=? WHERE email=? AND id=?")
+        .run(expires, email, id).changes;
+      if (!touched)
+        this.db
+          .prepare("INSERT INTO gmail_upload(email,id,body,type,expires) VALUES(?,?,?,?,?)")
+          .run(email, id, seal(this.vaultKey, sealPlace.gmailUpload(email, id), body), type, expires);
+      const kept = this.db
+        .prepare(
+          "SELECT id,length(body) AS size FROM gmail_upload WHERE email=? AND substr(id,1,3)<>'gu_' ORDER BY expires DESC",
+        )
+        .all(email) as { id: string; size: number }[];
+      const del = this.db.prepare("DELETE FROM gmail_upload WHERE email=? AND id=?");
+      let total = 0;
+      for (const row of kept) if ((total += row.size) > 100_000_000) del.run(email, row.id);
+    })();
   }
   uploaded(email: string, id: string): { body: Buffer; type: string } | null {
     const row = this.db

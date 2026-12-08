@@ -13,6 +13,7 @@ import { dispatch } from "../../src/jmap/router.js";
 import { registerGmailBackend } from "../../src/gmail/backend.js";
 import { CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY } from "../../src/jmap/capabilities.js";
 import { headerValues, parseAddressList } from "../../src/mapping/buildMime.js";
+import { blobId } from "../../src/gmail/message.js";
 const email = "writer@example.test";
 const caps = [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY];
 const profile = { emailAddress: email, historyId: "1", messagesTotal: 0, threadsTotal: 0 };
@@ -231,6 +232,49 @@ it("saves and sends a draft that carries the tags of the draft it replaces #87",
     ],
   ]);
   expect((r.methodResponses[1]![1].created as any).send.undoStatus).toBe("final");
+});
+it("keeps the attachment of a draft it replaced for the next save and the send #88", async () => {
+  const { mail, store, save, messages, drafts } = await setup();
+  const bytes = Buffer.from("%PDF-1.4 opened draft attachment");
+  const opened = {
+    id: "opened",
+    threadId: "topened",
+    labelIds: ["DRAFT"],
+    internalDate: "500",
+    payload: {
+      partId: "",
+      mimeType: "multipart/mixed",
+      parts: [
+        { partId: "0", mimeType: "text/plain", body: { data: Buffer.from("Hi").toString("base64url"), size: 2 } },
+        {
+          partId: "1",
+          mimeType: "application/pdf",
+          filename: "offer.pdf",
+          body: { data: bytes.toString("base64url"), size: bytes.length },
+        },
+      ],
+    },
+  };
+  messages.set(opened.id, opened);
+  drafts.set("dopened", { id: "dopened", message: opened });
+  // The webmail keeps the blobId it read from the draft it opened.
+  const attachments = [
+    { blobId: blobId("opened", "1"), type: "application/pdf", name: "offer.pdf", disposition: "attachment" },
+  ];
+  const first = await save({ attachments });
+  const gone = (await mail.methods()["Email/set"]!({ accountId: mail.accountId, destroy: ["m_opened"] })) as any;
+  expect(gone.destroyed).toEqual(["m_opened"]);
+  expect(messages.has("opened")).toBe(false);
+  const second = await save({ attachments });
+  expect(second.id).not.toBe(first.id);
+  const latest = drafts.get([...drafts.keys()].at(-1)!);
+  const parsed = await simpleParser(Buffer.from(latest.message.raw, "base64url"));
+  expect(parsed.attachments[0]!.content).toEqual(bytes);
+  // Downloads of the old blob are answered too, for this account only.
+  expect((await mail.download(attachments[0]!.blobId)).body).toEqual(bytes);
+  expect(store.uploaded("other@example.test", attachments[0]!.blobId)).toBeNull();
+  // A blob nothing kept still fails as before.
+  await expect(mail.download(blobId("opened", "0"))).rejects.toMatchObject({ type: "notFound" });
 });
 it("isolates uploaded blobs by account and expires them", async () => {
   const { mail, store } = await setup();

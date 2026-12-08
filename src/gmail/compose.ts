@@ -462,6 +462,8 @@ export class GmailCompose {
               "Attachment is unavailable; reattach the file. The previous draft is retained.",
             );
           }
+          // A part of the draft this one replaces: that draft is deleted next.
+          if (!p.blobId.startsWith("gu_")) this.c.store.keepPart(this.c.email, p.blobId, data!.body, data!.type);
           blobs.set(p.blobId, { body: data!.body, ctype: data!.type });
         }
         total += blobs.get(p.blobId)!.body.length;

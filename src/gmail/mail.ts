@@ -1227,7 +1227,16 @@ export class GmailMail {
       return upload;
     }
     const [id, part] = parseBlob(blob);
-    const message = await this.message(id); // proves account ownership / existence even for cached parts.
+    let message: GmailMessage;
+    try {
+      message = await this.message(id); // proves account ownership / existence even for cached parts.
+    } catch (e) {
+      // A draft that was replaced: its parts were kept when the replacement was built (see GmailStore.keepPart).
+      const kept =
+        e instanceof JmapError && e.type === "notFound" ? this.store.uploaded(this.email, blob) : null;
+      if (kept) return kept;
+      throw e;
+    }
     if (part === null) {
       if ((message.sizeEstimate ?? 0) > MAX_BLOB)
         throw new JmapError("tooLarge");
