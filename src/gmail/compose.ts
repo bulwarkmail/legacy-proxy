@@ -285,10 +285,9 @@ export class GmailCompose {
     )
       fail("invalidProperties", "New mail must be a draft");
     const keywords = obj(input.keywords ?? { $draft: true });
-    if (
-      keywords.$draft !== true ||
-      Object.entries(keywords).some(([k, v]) => v !== true || !["$draft", "$seen"].includes(k))
-    )
+    // A draft opened in a client brings its tags along ($label:..., $flagged).
+    // Gmail's new draft carries none of them: they are dropped, as on import.
+    if (keywords.$draft !== true || Object.values(keywords).some((v) => v !== true))
       fail("invalidProperties", "Unsupported draft keywords");
   }
   /** Gmail labels for an Email/import that files mail somewhere other than Drafts.

@@ -200,6 +200,8 @@ it.each([
   { subject: "hello\r\nBcc: injected@example.test" },
   { bodyValues: { t: { value: 42 } } },
   { mailboxIds: { l_INBOX: true } },
+  { keywords: { $seen: true } },
+  { keywords: { $draft: true, "$label:todo": false } },
 ])("rejects malformed or spoofed composition %j", async (extra) => {
   const { mail, mutate } = await setup();
   const r = (await mail.methods()["Email/set"]!({
@@ -208,6 +210,27 @@ it.each([
   })) as any;
   expect(r.notCreated.d.type).toBe("invalidProperties");
   expect(mutate).not.toHaveBeenCalled();
+});
+it("saves and sends a draft that carries the tags of the draft it replaces #87", async () => {
+  const { mail, save, request, drafts } = await setup();
+  const keywords = { $draft: true, $seen: true, "$label:todo": true, $flagged: true };
+  const draft = await save({ keywords });
+  // Gmail's new draft has none of them, and the answer says so.
+  expect(draft.keywords).toEqual({ $draft: true, $seen: true });
+  expect(drafts.size).toBe(1);
+  // The webmail's send creates the final draft with the same keywords.
+  const r = await request([
+    ["Email/set", { accountId: mail.accountId, create: { final: { ...draftInput(), keywords } } }, "0"],
+    [
+      "EmailSubmission/set",
+      {
+        accountId: mail.accountId,
+        create: { send: { emailId: "#final", identityId: "gi_" + mail.accountId } },
+      },
+      "1",
+    ],
+  ]);
+  expect((r.methodResponses[1]![1].created as any).send.undoStatus).toBe("final");
 });
 it("isolates uploaded blobs by account and expires them", async () => {
   const { mail, store } = await setup();
