@@ -1033,6 +1033,21 @@ export class GmailStore {
       )?.original ?? current
     );
   }
+  /**
+   * {@link originalId} for a whole listing: one read of the account's draft
+   * mappings instead of one statement per id, which on a mailbox of 69k
+   * messages took seconds.
+   */
+  originalIds(email: string): (current: string) => string {
+    const rows = (this.draftMappings ??= this.db.prepare(
+      "SELECT current,original FROM gmail_draft WHERE email=? AND current<>original",
+    )).all(email) as { current: string; original: string }[];
+    if (!rows.length) return (current) => current;
+    const map = new Map<string, string>();
+    for (const r of rows) if (!map.has(r.current)) map.set(r.current, r.original);
+    return (current) => map.get(current) ?? current;
+  }
+  private draftMappings?: Database.Statement;
   upstreamId(email: string, original: string): string {
     return this.draft(email, original)?.current ?? original;
   }
