@@ -670,10 +670,18 @@ function withoutReplyFields(v: unknown): unknown {
 
 // Each occurrence as it reads, so an override that now spells out the
 // series' participants to answer for itself compares equal to one that didn't.
-function expanded(ev: JsEvent): JsEvent {
+// An occurrence of `keys` the event has no override for reads as the series:
+// the first answer given for it adds an override and changes nothing else.
+function expanded(ev: JsEvent, keys: string[]): JsEvent {
   const base: JsEvent = { ...ev, recurrenceOverrides: null };
+  const overrides = (ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>;
   const occurrences: Record<string, unknown> = {};
-  for (const [key, patch] of Object.entries((ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>)) {
+  for (const key of keys) {
+    const patch = overrides[key];
+    if (!patch) {
+      occurrences[key] = structuredClone(base);
+      continue;
+    }
     if (patch.excluded || Object.keys(patch).length === 0) {
       occurrences[key] = patch;
       continue;
@@ -686,7 +694,8 @@ function expanded(ev: JsEvent): JsEvent {
 }
 
 function isReply(before: JsEvent, after: JsEvent): boolean {
-  return JSON.stringify(withoutReplyFields(expanded(before))) === JSON.stringify(withoutReplyFields(expanded(after)));
+  const keys = [...new Set([...Object.keys(before.recurrenceOverrides ?? {}), ...Object.keys(after.recurrenceOverrides ?? {})])].sort();
+  return JSON.stringify(withoutReplyFields(expanded(before, keys))) === JSON.stringify(withoutReplyFields(expanded(after, keys)));
 }
 
 // Writes of one event take turns, so that a change made in two tabs is told
