@@ -264,6 +264,7 @@ describe("vacation start and end date", () => {
     const client = (sieve: string | null) =>
       ({
         capabilities: new Map(sieve === null ? [] : [["SIEVE", sieve]]),
+        serverCapabilities: () => ({ extensions: (sieve ?? "").split(" ") }),
         putScript: async (_name: string, body: string) => void written.push(body),
         listScripts: async () => [],
         setActive: async () => {},

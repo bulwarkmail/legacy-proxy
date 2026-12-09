@@ -38,6 +38,10 @@ function cachedVacation(store: Store, accountId: number): VacationProps | null {
   return entry.props;
 }
 
+export function resetVacationCache(): void {
+  vacationCache.clear();
+}
+
 function rememberVacation(store: Store, accountId: number, props: VacationProps): void {
   vacationCache.set(accountId, {
     props,
@@ -111,9 +115,10 @@ export async function vacationSet(
   // end) is a SetError for the singleton. What the patch brings is checked on
   // its own first, so a value wrong by itself is found before any ManageSieve
   // session; the patch applied to the stored response is checked again when
-  // it is written.
+  // it is written. A write is forbidden when scripts another client wrote
+  // hold both of the responder's names.
   const refused = (e: unknown) =>
-    e instanceof JmapError && e.type === "invalidProperties"
+    e instanceof JmapError && (e.type === "invalidProperties" || e.type === "forbidden")
       ? { accountId: args.accountId, oldState, newState: oldState, updated: null, notUpdated: { ...notFound, singleton: e.toMethodError() } }
       : null;
   try {
@@ -139,6 +144,9 @@ export async function vacationSet(
       throw e;
     }
     ctx.store.bumpState(ctx.account.id, "vacation");
+    // The responder's script is a SieveScript too, and writing it may have
+    // changed which script is active.
+    ctx.store.bumpState(ctx.account.id, "sieve");
     // Write through: we just wrote `v`, so the next read is free. Cache after
     // the bump so the entry carries the new counter.
     rememberVacation(ctx.store, ctx.account.id, v);

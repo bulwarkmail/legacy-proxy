@@ -61,6 +61,7 @@ JMAP method coverage:
 | Identity          | `get`, `set`, `changes` (the login's identity plus up to 100 added for aliases; the mail server decides at sending whether the login may use an address) |
 | EmailSubmission   | `get`, `query`, `changes`, `set` (with `onSuccessUpdateEmail` / `onSuccessDestroyEmail`) |
 | VacationResponse  | `get`, `set`, `changes` (full body + dates round-tripped through Sieve)  |
+| SieveScript       | `get`, `query`, `changes`, `set` (with `onSuccessActivateScript` / `onSuccessDeactivateScript`), `validate` (RFC 9661 over ManageSieve; bodies served by the download route) |
 | PushSubscription  | `get`, `set` (verification handshake, relay forwarding, expiry caps) |
 | AddressBook       | `get`, `changes`, `set` (extended MKCOL / PROPPATCH / DELETE via CardDAV) |
 | ContactCard       | `get`, `query`, `queryChanges`, `changes`, `set` (PUT / DELETE via CardDAV) |
@@ -78,13 +79,16 @@ Capabilities advertised on the Session resource:
 - `urn:ietf:params:jmap:vacationresponse`
 - `urn:ietf:params:jmap:contacts` (only when the active provider has CardDAV)
 - `urn:ietf:params:jmap:calendars` (only when the active provider has CalDAV)
+- `urn:ietf:params:jmap:sieve` (only when the active provider has ManageSieve and its server has answered: extensions and limits come from its greeting, read without logging in, kept for an hour, and retried in the background with a growing delay while the server is down)
 - `urn:bulwark:params:jmap:sieve` (vendor capability used by the vacation handler)
 
 Transport:
 
 - `POST /jmap`, `GET /jmap/session`, `/.well-known/jmap` redirect.
-- `GET /jmap/download/{accountId}/{blobId}/{type}/{name}` for both
-  IMAP-backed message blobs and previously-uploaded blobs.
+- `GET /jmap/download/{accountId}/{blobId}/{type}/{name}` for IMAP-backed
+  message blobs, previously-uploaded blobs and Sieve scripts (read live with
+  GETSCRIPT; a script's blobId stands for one body, and is not found once the
+  script has another).
 - `POST /jmap/upload/{accountId}` with a 24h retention sweep.
 - `GET /jmap/eventsource` (RFC 8620 §7.3). Real `state` events on every counter
   bump, with `types`, `closeafter`, and `ping` query params.
@@ -126,10 +130,44 @@ Backends:
   request-path pool of up to three interactive and two bulk connections per
   account (separate from the IDLE socket). A free connection is logged out
   after 5 minutes without use.
-- ManageSieve (RFC 5804) for the vacation autoresponder. ManageSieve runs one
-  script at a time, so switching the responder on makes its script the active
-  one and pauses filters another client set up; switching it off makes their
-  script active again.
+- ManageSieve (RFC 5804) for SieveScript (RFC 9661) and the vacation
+  autoresponder. ManageSieve runs one active script per user. Where the
+  server offers the `include` extension (RFC 6609), switching the responder
+  on stops no filter: the proxy makes a small script of its own the active
+  one, `main` (`main-1`, … while another script holds that name), which
+  holds no rule and includes the script that was active and, while the
+  responder is on, the responder's with
+  `include :personal :optional "vacation";`. Switching the responder on or
+  off adds or removes that one line. SieveScript/get does not list `main` and
+  shows as active the script it includes, which
+  `onSuccessActivateScript` and `onSuccessDeactivateScript` change there;
+  the responder's script is then never the active one, and activating it
+  switches the responder on without deactivating anything. An account whose
+  responder's script holds the active slot, as an earlier proxy left it, gets
+  `main` at the next write, with the script the responder had taken the slot
+  from running again.
+- A client may include the responder's script from its own active script
+  instead, under a test to answer some senders only. The proxy then leaves
+  its own include out, since two vacation actions for one message fail the
+  whole script (RFC 5230 §4.7), and puts it back when that script stops
+  including it. VacationResponse `isEnabled` is true when the responder's
+  script carries the action and either of the two includes it. Only an
+  include written in the active script itself is seen, not one in a script
+  that it includes.
+- On a server that does not announce `include`, one script runs at a time:
+  switching the responder on makes its script the active one, and the
+  filters do not run until it is switched off, which makes their script
+  active again. The session lists the server's extensions under
+  `sieveExtensions`; `include` missing there means this applies.
+- The responder's script is called `vacation`, as on Stalwart up to 1.1:
+  SieveScript/get lists it and SieveScript/set may activate it, but only
+  VacationResponse/set changes it, and nothing destroys it (RFC 9661 §4). A
+  script the responder wrote under its earlier name, `bulwark-vacation`, is
+  listed as `vacation` and moved to that name by the next write. The
+  responder knows its script by a marker line in it: a `vacation` script
+  another client wrote is an ordinary script, left alone, and the responder
+  then keeps its own under `bulwark-vacation`. SieveScript/set gives neither
+  name to another script.
 - SMTP Submission via nodemailer.
 - CardDAV (RFC 6352) for AddressBook and ContactCard. Reads are live
   PROPFIND / `addressbook-multiget`; writes are `PUT` with `If-None-Match: *`
@@ -171,8 +209,9 @@ Auth and storage:
 - HTTP-side: `Authorization: Bearer <token>` (HMAC-SHA-256 session tokens) and
   `Authorization: Basic ...` (probed against IMAP, then cached for 5 min).
 - Credentials sealed with AES-256-GCM and stored in SQLite.
-- State, mailboxes, identities, vacation cache, push subscriptions, and the
-  upload table all live in a single better-sqlite3 database under `DATA_DIR`.
+- State, mailboxes, identities, vacation cache, Sieve script ids, push
+  subscriptions, and the upload table all live in a single better-sqlite3
+  database under `DATA_DIR`.
 
 Sort and filter:
 
@@ -542,9 +581,10 @@ you turn discovery on, or their users may be sent to the servers their domain
 publishes. Users who type a name without `@` always get `DEFAULT_PROVIDER`.
 
 A discovered provider is used like an entry in `providers.json`, with IMAP and
-SMTP only: no ManageSieve (vacation replies) and no CardDAV. Accounts on it are
-stored under the key `discovered:<domain>`. Once the mail server accepts a
-login, the provider is kept in the database, so the domain's accounts keep
+SMTP only: no ManageSieve (vacation replies, Sieve filters) and no CardDAV.
+Accounts on it are stored under the key `discovered:<domain>`. Once the mail
+server accepts a login, the provider is kept in the database, so the domain's
+accounts keep
 working after a restart and while discovery has no answer. A later discovery
 that finds other servers replaces it after the next successful login. With
 `DISCOVERY` unset, kept providers are not used. If you later add the domain to
@@ -1153,7 +1193,7 @@ the reverse proxy's address or network when you upgrade.
 `$IMAP_HOST` / `$SMTP_HOST` / `$SIEVE_HOST` / `$CARDDAV_HOST` / `$CALDAV_HOST`
 template. A `null` for any of `sieve`, `carddav` or `caldav` is allowed; the
 corresponding JMAP methods will then either return empty results or, for
-vacation, reject with the underlying ManageSieve error. An optional `domains`
+vacation and Sieve scripts, answer `forbidden`. An optional `domains`
 array on a provider opts it into domain-based
 [provider selection](#provider-selection);
 `providers.two-servers.example.json` shows two providers wired up that way.
@@ -1318,10 +1358,11 @@ src/
   backends/        legacy transport bindings for authenticated JMAP requests
   jmap/            session, router, capabilities, errors, refs, eventsource hub
     methods/       per-type handlers (mailbox, email, threads, identity,
-                   submission, vacation, contacts, push)
+                   submission, vacation, sieve, contacts, push)
   imap/            imapflow client/pool, fetcher, search compiler, header parsing
   smtp/            nodemailer submission
-  sieve/           ManageSieve client, vacation script generator
+  sieve/           ManageSieve client, master script and active-script switch,
+                   capability probe, vacation script generator
   carddav/         CardDAV client + vCard / JSContact translation
   push/            PushDispatcher (SSE + relay fan-out), PushIdleManager
   auth/            session tokens, AES-256-GCM credential vault, providers

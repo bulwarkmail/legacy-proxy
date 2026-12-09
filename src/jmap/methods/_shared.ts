@@ -1,6 +1,6 @@
 // Shared response shapes used by multiple JMAP method handlers.
 
-import { cannotCalculateChanges } from "../errors.js";
+import { JmapError, cannotCalculateChanges } from "../errors.js";
 import type { Store } from "../../state/store.js";
 
 export interface ChangesResponse {
@@ -11,6 +11,24 @@ export interface ChangesResponse {
   created: string[];
   updated: string[];
   destroyed: string[];
+}
+
+// Resolve `position`/`anchor`/`anchorOffset` to a concrete start offset
+// against an ordered id list. Throws `anchorNotFound` per RFC 8620 §5.5
+// when an anchor is provided but doesn't appear in the result list.
+export function resolveQueryStart(
+  orderedIds: string[],
+  args: { position?: number; anchor?: string; anchorOffset?: number },
+): number {
+  if (args.anchor !== undefined) {
+    const idx = orderedIds.indexOf(args.anchor);
+    if (idx < 0) throw new JmapError("anchorNotFound", `anchor ${args.anchor} not in result list`);
+    const off = typeof args.anchorOffset === "number" ? args.anchorOffset : 0;
+    return Math.max(0, idx + off);
+  }
+  const pos = args.position ?? 0;
+  if (pos < 0) return Math.max(0, orderedIds.length + pos);
+  return pos;
 }
 
 // `*/changes` for a type whose state we track only as a monotonic counter.

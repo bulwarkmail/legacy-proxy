@@ -214,7 +214,7 @@ describe("VacationResponse/set as a patch", () => {
       server.scripts.set("roundcube", FILTERS);
       server.active = "roundcube";
       await set(AWAY);
-      expect(server.active).toBe("bulwark-vacation");
+      expect(server.active).toBe("vacation");
       await set({ subject: "Away until January" });
       await set({ isEnabled: false });
       expect(server.active).toBe("roundcube");
