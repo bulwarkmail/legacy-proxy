@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -247,6 +248,18 @@ CREATE TABLE IF NOT EXISTS mailbox_sort_order (
   mailbox_id INTEGER NOT NULL REFERENCES mailbox(id) ON DELETE CASCADE,
   sort_order INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, mailbox_id)
+);
+
+-- SieveScript ids (RFC 9661 §2.1). ManageSieve knows a script by its name
+-- only, and a name can change while the id may not: each name seen gets an
+-- id here, RENAMESCRIPT carries it over, and a name gone from the server
+-- loses it.
+CREATE TABLE IF NOT EXISTS sieve_script (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  name       TEXT    NOT NULL,
+  id         TEXT    NOT NULL,
+  PRIMARY KEY (account_id, name),
+  UNIQUE (account_id, id)
 );
 
 -- RFC 8620 §7.2 PushSubscription. We persist verified+unverified records so
@@ -1171,6 +1184,53 @@ export class Store {
 
   deleteExtraIdentity(accountId: number, id: string): boolean {
     return this.prep(`DELETE FROM identity_extra WHERE account_id = ? AND id = ?`).run(accountId, id).changes > 0;
+  }
+
+  /**
+   * The id of each Sieve script `names` lists, a new one for a name not seen
+   * before. Names the server no longer has are forgotten.
+   */
+  sieveScriptIds(accountId: number, names: string[]): Map<string, string> {
+    return this.db.transaction(() => {
+      const rows = this.prep(`SELECT name, id FROM sieve_script WHERE account_id = ?`).all(accountId) as {
+        name: string;
+        id: string;
+      }[];
+      const known = new Map(rows.map((r) => [r.name, r.id]));
+      const wanted = new Set(names);
+      for (const name of known.keys()) {
+        if (!wanted.has(name)) this.prep(`DELETE FROM sieve_script WHERE account_id = ? AND name = ?`).run(accountId, name);
+      }
+      const out = new Map<string, string>();
+      for (const name of wanted) {
+        let id = known.get(name);
+        if (!id) {
+          id = `S${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+          this.prep(`INSERT INTO sieve_script(account_id, name, id) VALUES(?,?,?)`).run(accountId, name, id);
+        }
+        out.set(name, id);
+      }
+      return out;
+    })();
+  }
+
+  /**
+   * Keeps `id` with the script renamed to `to`, whatever was recorded for
+   * either name in between.
+   */
+  renameSieveScript(accountId: number, id: string, to: string): void {
+    this.db.transaction(() => {
+      this.prep(`DELETE FROM sieve_script WHERE account_id = ? AND (name = ? OR id = ?)`).run(accountId, to, id);
+      this.prep(`INSERT INTO sieve_script(account_id, name, id) VALUES(?,?,?)`).run(accountId, to, id);
+    })();
+  }
+
+  /** The name of the script an id was given to, or null. */
+  sieveScriptName(accountId: number, id: string): string | null {
+    const row = this.prep(`SELECT name FROM sieve_script WHERE account_id = ? AND id = ?`).get(accountId, id) as
+      | { name: string }
+      | undefined;
+    return row?.name ?? null;
   }
 
   putIdentitySettings(accountId: number, s: IdentitySettings): void {

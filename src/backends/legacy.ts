@@ -31,6 +31,14 @@ import {
 } from "../jmap/methods/submission.js";
 import { vacationGet, vacationSet, vacationChanges } from "../jmap/methods/vacation.js";
 import {
+  sieveScriptChanges,
+  sieveScriptGet,
+  sieveScriptQuery,
+  sieveScriptSet,
+  sieveScriptValidate,
+  type SieveCtx,
+} from "../jmap/methods/sieve.js";
+import {
   addressBookGet,
   addressBookSet,
   addressBookChanges,
@@ -75,6 +83,13 @@ type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<un
 // mail credentials (davOptions picks a separate DAV login from them).
 async function calendarCtx(c: LegacyContext, provider = resolveProvider(c.cfg, c.account.kind)): Promise<CalendarCtx> {
   return { account: c.account, provider, creds: await openAccountCredentials(c.cfg.vaultKey, c.account) };
+}
+
+// What the ManageSieve-backed handlers need.
+async function sieveCtx(c: LegacyContext): Promise<SieveCtx> {
+  const provider = resolveProvider(c.cfg, c.account.kind);
+  const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+  return { account: c.account, provider, creds, store: c.store };
 }
 
 // Aliases come from the calendar server; without one, or when it can't be
@@ -303,6 +318,12 @@ function makeMethodTable(): Record<string, Handler> {
     },
     "VacationResponse/changes": async (a, c) =>
       vacationChanges(a as never, { account: c.account, store: c.store }),
+    "SieveScript/get": async (a, c) => sieveScriptGet(a as never, await sieveCtx(c)),
+    "SieveScript/query": async (a, c) => sieveScriptQuery(a as never, await sieveCtx(c)),
+    "SieveScript/set": async (a, c) => sieveScriptSet(a as never, await sieveCtx(c)),
+    "SieveScript/validate": async (a, c) => sieveScriptValidate(a as never, await sieveCtx(c)),
+    "SieveScript/changes": async (a, c) =>
+      sieveScriptChanges(a as never, { account: c.account, store: c.store }),
   };
 }
 

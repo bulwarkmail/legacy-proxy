@@ -93,6 +93,7 @@ const ALLOWED_TYPES = new Set([
   "Thread",
   "Identity",
   "VacationResponse",
+  "SieveScript",
   "AddressBook",
   "ContactCard",
   "PushSubscription",
