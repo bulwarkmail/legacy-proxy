@@ -8,7 +8,7 @@ import {
   CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
-import { elements } from "../util/xml.js";
+import { elements, firstElement } from "../util/xml.js";
 
 export interface CalendarInfo {
   href: string;
@@ -182,12 +182,13 @@ export class CalDavClient extends CardDavClient {
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "http://apple.com/ns/ical/ calendar-order",
+      "urn:ietf:params:xml:ns:caldav supported-calendar-component-set",
       "DAV:current-user-privilege-set",
     ]);
     const out: CalendarInfo[] = [];
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
-      if (!href || !hasResourceType(r, "calendar")) continue;
+      if (!href || !hasResourceType(r, "calendar") || !holdsEvents(r)) continue;
       const color = textOf(r, "calendar-color");
       out.push({
         href,
@@ -371,4 +372,15 @@ export function normalizeHref(href: string): string {
 
 function caldavTime(ms: number): string {
   return new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
+
+/**
+ * Whether a collection can hold events (RFC 4791 §5.2.3). A task list says it
+ * takes VTODO only; a collection that doesn't say takes every component.
+ */
+function holdsEvents(chunk: string): boolean {
+  const supported = [...elements(firstElement(chunk, "supported-calendar-component-set")?.content ?? "", "comp")].map(
+    ({ attributes }) => /(?:^|\s)name\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.toUpperCase(),
+  );
+  return supported.length === 0 || supported.includes("VEVENT");
 }
