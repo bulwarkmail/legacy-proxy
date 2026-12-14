@@ -5,6 +5,7 @@ import type { GmailStore, PushSub } from "./store.js";
 import {
   assertPublicPushTarget,
   postPush,
+  isThrottled,
   pushHost,
   PushTargetError,
 } from "../util/pushTarget.js";
@@ -93,6 +94,13 @@ export class GmailSubscriptions {
       // A push service that has dropped the endpoint says so; stop trying at once.
       if (res.status === 404 || res.status === 410) {
         this.store.unsubscribe(sub.id, sub.email);
+        return;
+      }
+      // A relay that asks to slow down still has the endpoint: drop this push
+      // without counting it toward unsubscribing; the next one carries the
+      // current state anyway.
+      if (isThrottled(res.status)) {
+        this.log.warn({ status: res.status, host: pushHost(sub.url), kind }, "gmail push throttled by relay");
         return;
       }
       if (!res.ok) throw new Error("status " + res.status);

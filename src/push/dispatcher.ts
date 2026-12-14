@@ -13,7 +13,7 @@ import { encodeCounterState, encodeEmailState } from "../state/states.js";
 import type { Store, AccountRow, PushSubscriptionRow } from "../state/store.js";
 import type { EventSourceHub } from "../jmap/eventsource.js";
 import { log } from "../util/log.js";
-import { postPush, pushHost } from "../util/pushTarget.js";
+import { isThrottled, postPush, pushHost, retryAfterMs } from "../util/pushTarget.js";
 
 // Internal store kinds → JMAP type names that share that counter.
 // `Email` and `Thread` both ride on the email counter because the IMAP
@@ -81,6 +81,24 @@ const RELAY_TIMEOUT_MS = 5_000;
 // trigger immediate destruction (matches the relay's own behaviour).
 const MAX_CONSECUTIVE_FAILURES = 8;
 
+// A relay answering 429 or 503 still has the subscription; it wants fewer
+// pushes. Those answers never count toward MAX_CONSECUTIVE_FAILURES. The
+// subscription waits for the relay's Retry-After, or doubles its wait from
+// THROTTLE_MIN_MS when there is none, and gets one StateChange with the state
+// of everything that changed in the meantime once the wait is over.
+const THROTTLE_MIN_MS = 5_000;
+const THROTTLE_MAX_MS = 10 * 60_000;
+
+interface Throttle {
+  until: number;
+  /** 429/503 answers in a row, for the doubling wait. */
+  strikes: number;
+  /** Store kinds bumped while waiting. */
+  kinds: Set<string>;
+  verification: boolean;
+  timer?: NodeJS.Timeout;
+}
+
 interface PendingChange {
   kinds: Set<string>;
   timer: NodeJS.Timeout;
@@ -89,6 +107,7 @@ interface PendingChange {
 export class PushDispatcher {
   private pending = new Map<number, PendingChange>();
   private failureCount = new Map<string, number>();
+  private throttles = new Map<string, Throttle>();
   private accountById: (id: number) => AccountRow | undefined;
   private hooks: { onSubscriberChange?: (accountId: number) => void } = {};
 
@@ -165,6 +184,11 @@ export class PushDispatcher {
     // Push relay fan-out: filter by each subscription's `types`.
     const subs = this.store.activePushSubscriptions(accountId);
     for (const sub of subs) {
+      const throttle = this.throttles.get(sub.id);
+      if (throttle?.timer) {
+        for (const k of kinds) throttle.kinds.add(k);
+        continue;
+      }
       const filtered = filterChanged(changed, sub.types);
       if (Object.keys(filtered).length === 0) continue;
       const body = {
@@ -180,12 +204,84 @@ export class PushDispatcher {
   // ongoing state change forwards.
   async sendVerification(sub: PushSubscriptionRow): Promise<void> {
     if (!sub.verificationCode) return;
+    const throttle = this.throttles.get(sub.id);
+    if (throttle?.timer) {
+      throttle.verification = true;
+      return;
+    }
     const body = {
       "@type": "PushVerification",
       pushSubscriptionId: sub.id,
       verificationCode: sub.verificationCode,
     };
     await this.deliver(sub, body, "PushVerification");
+  }
+
+  /** Stop the retry timers, for shutdown and tests. */
+  close(): void {
+    for (const t of this.throttles.values()) clearTimeout(t.timer);
+    this.throttles.clear();
+  }
+
+  private throttle(sub: PushSubscriptionRow, kind: "StateChange" | "PushVerification", body: unknown, retryAfter?: string): void {
+    const t: Throttle = this.throttles.get(sub.id) ?? { until: 0, strikes: 0, kinds: new Set(), verification: false };
+    t.strikes += 1;
+    const asked = retryAfterMs(retryAfter);
+    const wait = Math.min(THROTTLE_MAX_MS, Math.max(THROTTLE_MIN_MS, asked ?? THROTTLE_MIN_MS * 2 ** (t.strikes - 1)));
+    t.until = Date.now() + wait;
+    if (kind === "PushVerification") t.verification = true;
+    else {
+      // The push that was refused is owed too: every type it carried.
+      const changed = (body as { changed?: Record<string, Record<string, string>> }).changed ?? {};
+      for (const types of Object.values(changed)) {
+        for (const type of Object.keys(types)) {
+          for (const [k, jmapTypes] of Object.entries(KIND_TO_JMAP_TYPES)) {
+            if (jmapTypes.includes(type)) t.kinds.add(k);
+          }
+        }
+      }
+    }
+    clearTimeout(t.timer);
+    t.timer = setTimeout(() => {
+      t.timer = undefined;
+      this.retry(sub.id, sub.accountId).catch((err) => {
+        log.warn({ err: (err as Error).message, subId: sub.id }, "push: retry after throttle failed");
+      });
+    }, wait);
+    t.timer.unref?.();
+    this.throttles.set(sub.id, t);
+    log.warn({ subId: sub.id, kind, strikes: t.strikes, waitMs: wait }, "push: relay asked to slow down, waiting");
+  }
+
+  private dropThrottle(subId: string): void {
+    clearTimeout(this.throttles.get(subId)?.timer);
+    this.throttles.delete(subId);
+  }
+
+  private async retry(subId: string, accountId: number): Promise<void> {
+    const t = this.throttles.get(subId);
+    if (!t) return;
+    const sub = this.store.getPushSubscription(subId, accountId);
+    if (!sub) {
+      this.throttles.delete(subId);
+      return;
+    }
+    const verification = t.verification;
+    const kinds = [...t.kinds];
+    t.verification = false;
+    t.kinds.clear();
+    if (verification) {
+      await this.sendVerification(sub);
+      if (this.throttles.get(subId)?.timer) {
+        // Throttled again: what's owed waits for the next turn.
+        for (const k of kinds) t.kinds.add(k);
+        return;
+      }
+    }
+    if (!kinds.length || !sub.verified) return;
+    const filtered = filterChanged(buildStateChange(this.store, accountId, kinds), sub.types);
+    if (Object.keys(filtered).length === 0) return;
+    await this.deliver(sub, { "@type": "StateChange", changed: { [String(accountId)]: filtered } }, "StateChange");
   }
 
   private async deliver(
@@ -197,6 +293,7 @@ export class PushDispatcher {
     const timeout = setTimeout(() => controller.abort(), RELAY_TIMEOUT_MS);
     let status = 0;
     let ok = false;
+    let retryAfter: string | undefined;
     try {
       // postPush checks the URL, connects to the address it checked and
       // follows no redirect.
@@ -212,6 +309,7 @@ export class PushDispatcher {
       });
       status = res.status;
       ok = res.ok;
+      retryAfter = res.retryAfter;
     } catch (err) {
       // The host only: the URL can carry the relay's device token.
       log.warn(
@@ -224,6 +322,7 @@ export class PushDispatcher {
 
     if (ok) {
       this.failureCount.delete(sub.id);
+      if (!this.throttles.get(sub.id)?.timer) this.throttles.delete(sub.id);
       this.store.updatePushSubscription(sub.id, sub.accountId, { lastPushAt: Date.now() });
       return;
     }
@@ -235,7 +334,13 @@ export class PushDispatcher {
       log.info({ subId: sub.id, status, kind }, "push: subscription gone, destroying");
       this.store.destroyPushSubscription(sub.id, sub.accountId);
       this.failureCount.delete(sub.id);
+      this.dropThrottle(sub.id);
       this.notifySubscriberChange(sub.accountId);
+      return;
+    }
+
+    if (isThrottled(status)) {
+      this.throttle(sub, kind, body, retryAfter);
       return;
     }
 
@@ -245,6 +350,7 @@ export class PushDispatcher {
       log.warn({ subId: sub.id, status, fails }, "push: too many consecutive failures, destroying");
       this.store.destroyPushSubscription(sub.id, sub.accountId);
       this.failureCount.delete(sub.id);
+      this.dropThrottle(sub.id);
       this.notifySubscriberChange(sub.accountId);
     } else {
       log.warn({ subId: sub.id, status, fails, kind }, "push: delivery failed");
