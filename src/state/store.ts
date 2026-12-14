@@ -307,6 +307,7 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_settings", column: "bcc", definition: "TEXT" },
+  { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
 ];
 
