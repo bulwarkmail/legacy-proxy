@@ -11,6 +11,7 @@
 
 import { domainToASCII } from "node:url";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
+import * as mimeFuncs from "nodemailer/lib/mime-funcs/index.js";
 import { JmapError } from "../jmap/errors.js";
 
 // Whitespace, control characters and everything an address parser reads as
@@ -395,6 +396,42 @@ function checkedAddresses(property: string, list: unknown): CheckedAddress[] {
   return out;
 }
 
+/** A recipient still being typed (`bob`, `Bob Smith`, `jane@`): see draftAddressHeader. */
+function isDraftEntry(a: CheckedAddress): boolean {
+  return !a.mailbox;
+}
+
+/** The MimeNode internals draftAddressHeader formats mailboxes and names with. */
+interface AddressFormatter {
+  _convertAddresses(addresses: { name: string; address: string }[]): string;
+  _encodeAddressName(name: string): string;
+}
+
+/**
+ * One folded address header line ("To: ...\r\n") for a list that holds draft
+ * text. nodemailer 7 and later rewrite a local part that is neither a dot-atom
+ * nor a quoted-string as a quoted-string: `@corp.example` goes out as
+ * `<""@corp.example>`, a mailbox, which verifyAddressHeaders rightly refuses,
+ * and `Bob Smith` as `<"Bob Smith">`. They also drop a prepared value for an
+ * address header. So the line is written here and put in front of the built
+ * header block. Each mailbox is still formatted by MimeNode itself (domain
+ * lower-cased and punycoded, name encoded); draft text is written as given (in
+ * angle brackets when it holds a space), which NOT_DRAFT_TEXT has already
+ * limited to characters with no address syntax, and the read-back checks the
+ * result like any other address header.
+ */
+function draftAddressHeader(node: unknown, header: string, list: CheckedAddress[]): string {
+  const fmt = node as AddressFormatter;
+  const value = list
+    .map((a) => {
+      if (!isDraftEntry(a)) return fmt._convertAddresses([{ name: a.name, address: a.address }]);
+      if (a.name) return `${fmt._encodeAddressName(a.name)} <${a.address}>`;
+      return /\s/u.test(a.address) ? `<${a.address}>` : a.address;
+    })
+    .join(", ");
+  return `${mimeFuncs.foldLines(`${header}: ${value}`)}\r\n`;
+}
+
 /** The same mailbox: the local part exactly, the domain without regard to case or IDN form. */
 function sameMailbox(a: string, b: string): boolean {
   const split = (s: string): [string, string] => {
@@ -651,9 +688,16 @@ export async function buildRfc822(
   // space), and encodes the name, without parsing anything again. (The type
   // package declares strings only; MimeNode takes {name, address} objects for
   // address headers.)
+  // A list holding draft text is written after the build instead (see
+  // draftAddressHeader): nodemailer 7 and later rewrite such text as a
+  // mailbox or a quoted string, and refuse a prepared value for an address
+  // header.
+  const draftHeaders: string[] = [];
   for (const [property, header] of ADDRESS_FIELDS) {
     const list = addresses.get(property)!;
-    if (list.length) root.setHeader(header, list.map((a) => ({ name: a.name, address: a.address })) as unknown as string[]);
+    if (!list.length) continue;
+    if (list.some(isDraftEntry)) draftHeaders.push(draftAddressHeader(root, header, list));
+    else root.setHeader(header, list.map((a) => ({ name: a.name, address: a.address })) as unknown as string[]);
   }
   if (create.subject) root.setHeader("Subject", create.subject);
 
@@ -690,6 +734,7 @@ export async function buildRfc822(
       else resolve(message);
     });
   });
-  verifyAddressHeaders(message, addresses);
-  return message;
+  const full = draftHeaders.length ? Buffer.concat([Buffer.from(draftHeaders.join("")), message]) : message;
+  verifyAddressHeaders(full, addresses);
+  return full;
 }
