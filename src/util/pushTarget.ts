@@ -155,13 +155,37 @@ export interface PushInit {
   signal?: AbortSignal;
 }
 
+/** A relay asking to slow down: not a sign the subscription is gone. */
+export function isThrottled(status: number): boolean {
+  return status === 429 || status === 503;
+}
+
+/**
+ * Milliseconds to wait from a Retry-After header (seconds or an HTTP date),
+ * or undefined when there is none or it can't be read.
+ */
+export function retryAfterMs(header: string | undefined, now = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const value = header.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+}
+
 /**
  * POST a push. The host is resolved and checked once (resolvePushTarget) and
  * the connection goes to exactly that address; TLS still verifies the
  * certificate against the host name. Redirects are not followed: a 3xx is
  * an answer like any other that isn't 2xx. The response body is discarded.
  */
-export async function postPush(url: string, init: PushInit): Promise<{ status: number; ok: boolean }> {
+export interface PushResult {
+  status: number;
+  ok: boolean;
+  /** The Retry-After header of a 429 or 503, as sent. */
+  retryAfter?: string;
+}
+
+export async function postPush(url: string, init: PushInit): Promise<PushResult> {
   const target = await resolvePushTarget(url);
   const request = target.url.protocol === "https:" ? https.request : http.request;
   return new Promise((resolve, reject) => {
@@ -180,8 +204,13 @@ export async function postPush(url: string, init: PushInit): Promise<{ status: n
       },
       (res) => {
         const status = res.statusCode ?? 0;
+        const retry = res.headers["retry-after"];
         res.destroy();
-        resolve({ status, ok: status >= 200 && status < 300 });
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          ...(typeof retry === "string" ? { retryAfter: retry } : {}),
+        });
       },
     );
     req.on("error", reject);
