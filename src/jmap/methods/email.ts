@@ -748,8 +748,15 @@ async function emailQuerySingleMailboxFull(
   const m = decodeMailboxId(inMailbox);
   const mboxRow = ctx.store
     .prep(`SELECT * FROM mailbox WHERE id = ? AND account_id = ?`)
-    .get(m.mailboxIdx, ctx.account.id) as { name: string; uidvalidity: number } | undefined;
+    .get(m.mailboxIdx, ctx.account.id) as { name: string; uidvalidity: number; noselect: number } | undefined;
   if (!mboxRow) throw invalidArguments("unknown mailbox");
+  // A folder that only holds folders can't be SELECTed and holds no mail.
+  if (mboxRow.noselect === 1) {
+    return {
+      ids: [],
+      queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+    };
+  }
 
   const wasOpen = isOpen(ctx.client, mboxRow.name);
   return await withMailbox(ctx.client, mboxRow.name, async () => {

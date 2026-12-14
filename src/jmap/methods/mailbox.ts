@@ -101,6 +101,15 @@ function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store):
   });
 }
 
+/** A folder the server lists but won't SELECT (RFC 3501 \Noselect, RFC 5258 \NonExistent). */
+function isNoselect(flags: Iterable<string> | undefined): boolean {
+  for (const f of flags ?? []) {
+    const l = f.toLowerCase();
+    if (l === "\\noselect" || l === "\\nonexistent") return true;
+  }
+  return false;
+}
+
 /**
  * `matchEmailState` also refreshes when the Email state moved since the last
  * LIST: a flag changed on another device moves only that, and a caller that
@@ -155,12 +164,12 @@ export async function listMailboxes(
 
   const upsert = store.prep(
     `INSERT INTO mailbox(account_id, name, parent_id, delim, role, special_use,
-                         uidvalidity, highest_modseq, total, unread, subscribed, last_seen)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                         uidvalidity, highest_modseq, total, unread, subscribed, last_seen, noselect)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(account_id, name) DO UPDATE SET
        delim=excluded.delim, role=excluded.role, special_use=excluded.special_use,
        total=excluded.total, unread=excluded.unread, subscribed=excluded.subscribed,
-       last_seen=excluded.last_seen
+       last_seen=excluded.last_seen, noselect=excluded.noselect
      RETURNING id`,
   );
 
@@ -182,6 +191,7 @@ export async function listMailboxes(
         it.status?.unseen ?? 0,
         it.subscribed ? 1 : 0,
         Date.now(),
+        isNoselect(it.flags) ? 1 : 0,
       ) as { id: number };
       idByPath.set(it.path, row.id);
     }
@@ -214,6 +224,7 @@ export async function listMailboxes(
     total: number;
     unread: number;
     subscribed: number;
+    noselect: number;
   }>;
 
   const sortOrders = store.getMailboxSortOrders(account.id);
@@ -227,16 +238,18 @@ export async function listMailboxes(
     unreadEmails: r.unread,
     totalThreads: r.total,
     unreadThreads: r.unread,
+    // A \Noselect folder (Gmail's "[Gmail]") only holds other folders: it
+    // can't be opened, so it holds no mail and takes none.
     myRights: {
-      mayReadItems: true,
-      mayAddItems: true,
-      mayRemoveItems: true,
-      maySetSeen: true,
-      maySetKeywords: true,
+      mayReadItems: r.noselect !== 1,
+      mayAddItems: r.noselect !== 1,
+      mayRemoveItems: r.noselect !== 1,
+      maySetSeen: r.noselect !== 1,
+      maySetKeywords: r.noselect !== 1,
       mayCreateChild: true,
       mayRename: r.role == null,
       mayDelete: r.role == null,
-      maySubmit: true,
+      maySubmit: r.noselect !== 1,
     },
     isSubscribed: r.subscribed === 1,
   }));
