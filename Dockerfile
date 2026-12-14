@@ -17,10 +17,15 @@ RUN apk add --no-cache sqlite-libs tini \
  && mkdir -p /data \
  && chown -R proxy:proxy /data
 COPY package.json package-lock.json* ./
+# npm/corepack/yarn are dropped once the deps are installed: the runtime
+# only needs node, and they carry their own vulnerable bundled deps.
 RUN apk add --no-cache --virtual .build python3 make g++ sqlite-dev \
  && npm install --omit=dev --no-audit --no-fund \
  && apk del .build \
- && npm cache clean --force
+ && npm cache clean --force \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-v* /root/.npm
 COPY --from=build /app/dist ./dist
 USER proxy
 EXPOSE 8080
