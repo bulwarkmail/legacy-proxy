@@ -91,7 +91,10 @@ Transport:
 - `PushSubscription/set` runs a one-shot `PushVerification` POST against the
   subscriber URL; once verified, every state change is forwarded as a
   `StateChange` POST. 404 / 410 responses retire the subscription; 8
-  consecutive non-2xx responses also retire it.
+  consecutive non-2xx responses also retire it. A 429 or 503 doesn't count:
+  the subscription waits for the relay's `Retry-After` (or 5 s, doubling up
+  to 10 minutes) and then gets one `StateChange` for everything that changed
+  meanwhile.
 - A push URL must be `https` and its host must resolve to public addresses
   only. This is checked when the subscription is created and again for every
   POST: the host is resolved once and the POST goes to the address that was
