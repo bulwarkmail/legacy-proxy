@@ -1,0 +1,23 @@
+{
+  "dovecot": {
+    "imap": { "host": "127.0.0.1", "port": 24143, "secure": false },
+    "smtp": { "host": "127.0.0.1", "port": 24587, "secure": false },
+    "sieve": { "host": "127.0.0.1", "port": 24190, "secure": false },
+    "carddav": null,
+    "auth": { "mech": ["PLAIN", "LOGIN"] }
+  },
+  "dovecot-noinclude": {
+    "imap": { "host": "127.0.0.1", "port": 25143, "secure": false },
+    "smtp": { "host": "127.0.0.1", "port": 25587, "secure": false },
+    "sieve": { "host": "127.0.0.1", "port": 25190, "secure": false },
+    "carddav": null,
+    "auth": { "mech": ["PLAIN", "LOGIN"] }
+  },
+  "stalwart": {
+    "imap": { "host": "127.0.0.1", "port": 26143, "secure": false },
+    "smtp": { "host": "127.0.0.1", "port": 26587, "secure": false },
+    "sieve": { "host": "127.0.0.1", "port": 26190, "secure": false },
+    "carddav": null,
+    "auth": { "mech": ["PLAIN", "LOGIN"] }
+  }
+}
