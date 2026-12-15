@@ -1,0 +1,4 @@
+#!/bin/sh
+# sendmail stand-in: keeps each message Dovecot sends (vacation replies) as a file.
+mkdir -p /tmp/sent
+cat > "/tmp/sent/$(date +%s%N).eml"

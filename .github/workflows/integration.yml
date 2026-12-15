@@ -1,0 +1,49 @@
+name: Integration tests
+
+# Sieve against real Dovecot servers (test/integration/sieve/run.sh). Only
+# when the Sieve code or these tests change: the run builds three proxies.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/sieve/**"
+      - "src/jmap/methods/sieve.ts"
+      - "src/jmap/methods/vacation.ts"
+      - "test/integration/sieve/**"
+      - ".github/workflows/integration.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/sieve/**"
+      - "src/jmap/methods/sieve.ts"
+      - "src/jmap/methods/vacation.ts"
+      - "test/integration/sieve/**"
+      - ".github/workflows/integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # run.sh builds two earlier refs from the history.
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Sieve against Dovecot
+        run: bash test/integration/sieve/run.sh
