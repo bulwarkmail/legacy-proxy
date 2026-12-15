@@ -22,7 +22,9 @@ import {
   type SessionToken,
 } from "./auth/session.js";
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
-import { buildSession } from "./jmap/session.js";
+import { buildSession, sessionState } from "./jmap/session.js";
+import { knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
+import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
@@ -600,16 +602,22 @@ function send401(req: { headers: Record<string, string | string[] | undefined> }
   return reply.code(401).send({ error: "unauthorized" });
 }
 
+function providerOf(account: AccountRow): ProviderConfig | undefined {
+  try {
+    return resolveProvider(cfg, account.kind);
+  } catch {
+    return undefined;
+  }
+}
+
+// The RFC 9661 capability carries what the ManageSieve server announced. It
+// is read in the background and kept per server: a session goes out without
+// the capability rather than wait for a server that does not answer.
 app.get("/jmap/session", async (req, reply) => {
   const account = await requireAccount(req, reply);
   if (!account) return reply;
-  let provider;
-  try {
-    provider = resolveProvider(cfg, account.kind);
-  } catch {
-    provider = undefined;
-  }
-  return buildSession(cfg, account, provider);
+  const provider = providerOf(account);
+  return buildSession(cfg, account, provider, await sieveCapabilities(provider));
 });
 
 // `/jmap` requests being answered, per account.
@@ -643,12 +651,13 @@ app.post("/jmap", async (req, reply) => {
   }
   jmapRequestsInFlight.set(account.id, running + 1);
   try {
+    const provider = providerOf(account);
     const out = await dispatch(env, {
       methods: makeLegacyMethods({ cfg, pool, store, account, dispatcher }),
       maxCallsInRequest: cfg.limits.maxCallsInRequest,
       maxObjectsInGet: cfg.limits.maxObjectsInGet,
       maxObjectsInSet: cfg.limits.maxObjectsInSet,
-      sessionState: `s${account.id}`,
+      sessionState: sessionState(account, provider, knownSieveCapabilities(provider)),
     });
     if (process.env.JMAP_DEBUG === "1") {
       log.info(
@@ -689,6 +698,20 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // literal `%` into an error.
     const requestedType = req.params.type ?? "";
     const allowedType = /^[\w.+-]+\/[\w.+-]+$/.test(requestedType) ? requestedType : null;
+
+    // Sieve scripts (RFC 9661) are read from the server, which must still
+    // hold the body the blobId was given for.
+    if (scriptNameFromBlobId(store, account.id, req.params.blobId) !== null) {
+      const provider = resolveProvider(cfg, account.kind);
+      if (!provider.sieve) return reply.code(404).send({ error: "blob not found" });
+      const creds = await openAccountCredentials(cfg.vaultKey, account);
+      const body = await fetchScriptBlob({ account, provider, creds, store }, req.params.blobId);
+      if (body === null) return reply.code(404).send({ error: "blob not found" });
+      reply.header("Content-Type", allowedType ?? "application/sieve");
+      reply.header("Content-Disposition", `attachment; filename="${encodeURIComponent(req.params.name)}"`);
+      reply.header("X-Content-Type-Options", "nosniff");
+      return reply.send(body);
+    }
 
     // Uploaded blobs are served straight from SQLite. Email-backed blobs need
     // an IMAP fetch keyed by mailbox + UID + (optional) part id.

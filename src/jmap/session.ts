@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import {
   CALENDARS_CAPABILITY,
@@ -5,18 +6,49 @@ import {
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
   SIEVE_CAPABILITY,
+  SIEVE_SCRIPTS_CAPABILITY,
   SUBMISSION_CAPABILITY,
   VACATION_CAPABILITY,
   calendarsCapabilityProps,
   contactsCapabilityProps,
   coreCapabilityProps,
   mailCapabilityProps,
+  sieveScriptsAccountCapabilityProps,
+  sieveScriptsCapabilityProps,
   submissionCapabilityProps,
 } from "./capabilities.js";
 import type { AccountRow } from "../state/store.js";
+import type { SieveServerCapabilities } from "../sieve/client.js";
 
-export function buildSession(cfg: AppConfig, account: AccountRow, provider?: ProviderConfig) {
+/**
+ * The Session's `state`, which changes when anything else in the object
+ * does (RFC 8620 §2): the RFC 9661 capability comes and goes with what is
+ * known of the ManageSieve server, and carries what it announced.
+ */
+export function sessionState(
+  account: AccountRow,
+  provider?: ProviderConfig,
+  sieve: SieveServerCapabilities | null = null,
+): string {
+  if (!provider?.sieve || !sieve) return `s${account.id}`;
+  const digest = crypto.createHash("sha256").update(JSON.stringify(sieve)).digest("base64url").slice(0, 8);
+  return `s${account.id}.${digest}`;
+}
+
+/**
+ * `sieve` is what the provider's ManageSieve server announced, null while
+ * that is not known. It fills the RFC 9661 capability, which is advertised
+ * only with it: sieveExtensions lists what the server's Sieve engine
+ * supports (§1.2.1), and nothing stands in for an answer it has not given.
+ */
+export function buildSession(
+  cfg: AppConfig,
+  account: AccountRow,
+  provider?: ProviderConfig,
+  sieve: SieveServerCapabilities | null = null,
+) {
   const accountId = String(account.id);
+  const scripts = provider?.sieve ? sieve : null;
   const hasContacts = provider?.carddav != null;
   const hasCalendars = provider?.caldav != null;
 
@@ -28,6 +60,7 @@ export function buildSession(cfg: AppConfig, account: AccountRow, provider?: Pro
   };
   if (hasContacts) accountCaps[CONTACTS_CAPABILITY] = contactsCapabilityProps();
   if (hasCalendars) accountCaps[CALENDARS_CAPABILITY] = calendarsCapabilityProps();
+  if (scripts) accountCaps[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsAccountCapabilityProps(scripts);
 
   const primaryAccounts: Record<string, string> = {
     [MAIL_CAPABILITY]: accountId,
@@ -37,6 +70,7 @@ export function buildSession(cfg: AppConfig, account: AccountRow, provider?: Pro
   };
   if (hasContacts) primaryAccounts[CONTACTS_CAPABILITY] = accountId;
   if (hasCalendars) primaryAccounts[CALENDARS_CAPABILITY] = accountId;
+  if (scripts) primaryAccounts[SIEVE_SCRIPTS_CAPABILITY] = accountId;
 
   // WebSocket capability is held back until we register a /jmap/ws handler.
   // EventSource is fully wired (RFC 8620 §7.3): clients open the
@@ -51,6 +85,7 @@ export function buildSession(cfg: AppConfig, account: AccountRow, provider?: Pro
   };
   if (hasContacts) capabilities[CONTACTS_CAPABILITY] = contactsCapabilityProps();
   if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = {};
+  if (scripts) capabilities[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsCapabilityProps(scripts);
 
   return {
     capabilities,
@@ -68,6 +103,6 @@ export function buildSession(cfg: AppConfig, account: AccountRow, provider?: Pro
     downloadUrl: `${cfg.publicUrl}/jmap/download/{accountId}/{blobId}/{type}/{name}`,
     uploadUrl: `${cfg.publicUrl}/jmap/upload/{accountId}`,
     eventSourceUrl: `${cfg.publicUrl}/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}`,
-    state: `s${account.id}`,
+    state: sessionState(account, provider, sieve),
   };
 }

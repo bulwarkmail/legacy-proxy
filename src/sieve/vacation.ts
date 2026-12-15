@@ -4,8 +4,10 @@
 // markers back on read. This keeps state in the user's mail provider rather
 // than another local database — the right place for it.
 
-import type { SieveClient } from "./client.js";
+import { SieveCommandError, isNonexistent, type SieveClient, type SieveScriptInfo } from "./client.js";
+import { activateScript, canInclude, keepIncluded, leaveSlot, listScripts, runsIncluded, scriptRenamed, storeIncluded } from "./scripts.js";
 import { JmapError } from "../jmap/errors.js";
+import { log } from "../util/log.js";
 
 export interface VacationProps {
   isEnabled: boolean;
@@ -16,7 +18,157 @@ export interface VacationProps {
   htmlBody?: string | null;
 }
 
-const SCRIPT_NAME = "bulwark-vacation";
+/**
+ * The responder's script, under the name Stalwart gives it up to 1.1, which
+ * clients written against it look for. RFC 9661 §4 has SieveScript/get show
+ * it and SieveScript/set activate it, never change or destroy it. A client
+ * that narrows who is answered includes it from its own script with
+ * `include :personal :optional "vacation"`.
+ */
+export const VACATION_SCRIPT_NAME = "vacation";
+
+/**
+ * The other name the responder's script is found under: accounts hold one
+ * written by a proxy that called it so, and it is the name used while
+ * another client's script holds `vacation`.
+ */
+export const LEGACY_VACATION_SCRIPT_NAME = "bulwark-vacation";
+
+/**
+ * Whether `name` is one SieveScript/set may not give a script: the
+ * responder's two names, `vacation` in any case as Stalwart refuses it.
+ */
+export function isVacationName(name: string): boolean {
+  return name.toLowerCase() === VACATION_SCRIPT_NAME || name === LEGACY_VACATION_SCRIPT_NAME;
+}
+
+/** Whether a script body is one this module wrote. */
+export function isResponderScript(body: string): boolean {
+  return /^#\s*bulwark-vacation:\s*(?:enabled|disabled)\s*$/m.test(body);
+}
+
+/** Whether a script this module wrote carries the vacation action. */
+function carriesAction(body: string): boolean {
+  return /^#\s*bulwark-vacation:\s*enabled\s*$/m.test(body);
+}
+
+/** Where the responder's script is among an account's scripts. */
+export interface Responder {
+  /** The name it is stored under; null when it has not been written. */
+  name: string | null;
+  /** Its body; null when there is none or it cannot be read. */
+  body: string | null;
+  /** Why the body cannot be read, when the script is listed. */
+  unreadable?: unknown;
+  /**
+   * The name it belongs under: `vacation`, the old name while a script the
+   * responder did not write holds `vacation`, and null when such scripts
+   * hold both.
+   */
+  target: string | null;
+}
+
+/**
+ * Whether the script `name` is the responder's, with its body. A script is
+ * the responder's by its marker line, not by its name: another client may
+ * have stored one under either name. One that is listed but cannot be read
+ * is taken as the responder's.
+ */
+async function ownScript(
+  client: SieveClient,
+  list: SieveScriptInfo[],
+  name: string,
+): Promise<{ exists: boolean; owned: boolean; body: string | null; unreadable?: unknown }> {
+  if (!list.some((s) => s.name === name)) return { exists: false, owned: false, body: null };
+  try {
+    const body = await client.getScript(name);
+    return { exists: true, owned: isResponderScript(body), body };
+  } catch (e) {
+    if (isNonexistent(e)) return { exists: false, owned: false, body: null };
+    return { exists: true, owned: true, body: null, unreadable: e };
+  }
+}
+
+/** Finds the responder's script in a listing. Names are compared as the server stores them, case included. */
+export async function findResponder(client: SieveClient, list: SieveScriptInfo[]): Promise<Responder> {
+  const reserved = await ownScript(client, list, VACATION_SCRIPT_NAME);
+  if (reserved.owned) {
+    return { name: VACATION_SCRIPT_NAME, body: reserved.body, unreadable: reserved.unreadable, target: VACATION_SCRIPT_NAME };
+  }
+  const legacy = await ownScript(client, list, LEGACY_VACATION_SCRIPT_NAME);
+  if (legacy.owned) {
+    return {
+      name: LEGACY_VACATION_SCRIPT_NAME,
+      body: legacy.body,
+      unreadable: legacy.unreadable,
+      target: reserved.exists ? LEGACY_VACATION_SCRIPT_NAME : VACATION_SCRIPT_NAME,
+    };
+  }
+  const target = !reserved.exists ? VACATION_SCRIPT_NAME : !legacy.exists ? LEGACY_VACATION_SCRIPT_NAME : null;
+  return { name: null, body: null, target };
+}
+
+/**
+ * Moves the responder's script from its old name to `vacation` when that
+ * name is free, active if it was, and returns the listing and the responder
+ * as they then stand. Without RENAMESCRIPT (a server that announces no
+ * VERSION, RFC 5804 §1.7) the script is copied, activated and the old one
+ * deleted, as §2.11 describes. A move the server refuses leaves the script
+ * where it is, which the returned responder says; `wrote` tells whether the
+ * account's scripts were touched.
+ */
+export async function moveLegacyResponder(
+  client: SieveClient,
+  list: SieveScriptInfo[],
+): Promise<{ list: SieveScriptInfo[]; responder: Responder; wrote: boolean }> {
+  const responder = await findResponder(client, list);
+  if (responder.name !== LEGACY_VACATION_SCRIPT_NAME || responder.target !== VACATION_SCRIPT_NAME) {
+    return { list, responder, wrote: false };
+  }
+  let wrote = false;
+  try {
+    if (client.supportsRename()) {
+      await client.renameScript(LEGACY_VACATION_SCRIPT_NAME, VACATION_SCRIPT_NAME);
+      wrote = true;
+    } else if (responder.body !== null) {
+      await client.putScript(VACATION_SCRIPT_NAME, responder.body);
+      wrote = true;
+      try {
+        if (list.some((s) => s.name === LEGACY_VACATION_SCRIPT_NAME && s.active)) await activateScript(client, VACATION_SCRIPT_NAME);
+      } catch (e) {
+        // Two copies with the old one still running would read as a responder that is off.
+        await client.deleteScript(VACATION_SCRIPT_NAME).catch(() => undefined);
+        throw e;
+      }
+      await client.deleteScript(LEGACY_VACATION_SCRIPT_NAME);
+    }
+    if (wrote) await scriptRenamed(client, LEGACY_VACATION_SCRIPT_NAME, VACATION_SCRIPT_NAME);
+  } catch (e) {
+    if (!(e instanceof SieveCommandError)) throw e;
+    if (!isNonexistent(e)) log.warn({ err: e.message }, "vacation: the responder's script stays under its old name");
+  }
+  const now = await listScripts(client);
+  return { list: now, responder: await findResponder(client, now), wrote };
+}
+
+/**
+ * The listing and the responder as a write finds them: the responder's
+ * script under `vacation` where that is free (see moveLegacyResponder),
+ * and out of the active slot where the server offers `include`. A script
+ * that holds the slot there is given a master that includes it and the
+ * script it took the slot from, so that both run.
+ */
+export async function settleResponder(
+  client: SieveClient,
+  list: SieveScriptInfo[],
+): Promise<{ list: SieveScriptInfo[]; responder: Responder; wrote: boolean }> {
+  const moved = await moveLegacyResponder(client, list);
+  const { name, body } = moved.responder;
+  if (name === null || !moved.list.some((s) => s.active && s.name === name)) return moved;
+  if (!(await leaveSlot(client, name, body === null ? null : readMarker(body, "previous")))) return moved;
+  const now = await listScripts(client);
+  return { list: now, responder: await findResponder(client, now), wrote: true };
+}
 
 // The instants a UTC date part can write as "yyyy-mm-dd": years 0000 to 9999.
 const MIN_DATE_MS = Date.parse("0000-01-01T00:00:00.000Z");
@@ -71,9 +223,9 @@ export function generateScript(
   // Markers are stored on dedicated comment lines so re-reading the script
   // can recover what the user typed even when the autoresponder is disabled.
   // We only emit the actual `vacation` action when enabled; otherwise the
-  // script contains markers + a no-op and isn't the active one. `previous`
-  // is the script that was active before ours, put back when the responder
-  // is switched off.
+  // script contains markers + a no-op and doesn't answer. `previous` is the
+  // script ours took the active slot from, put back when the responder is
+  // switched off.
   const markers = [
     markerLine("subject", v.subject),
     markerLine("from", v.fromDate),
@@ -156,30 +308,29 @@ function escape(s: string): string {
   return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
+const BLANK: VacationProps = { isEnabled: false, subject: null, textBody: null, htmlBody: null, fromDate: null, toDate: null };
+
 /**
  * The stored response. `forWrite` is for a caller that writes the result
  * back: a script that is listed but cannot be read then fails the call
  * instead of reading as blank, unless the server says it is gone.
  */
 export async function readVacation(client: SieveClient, forWrite = false): Promise<VacationProps> {
-  const list = await client.listScripts();
-  const ours = list.find((s) => s.name === SCRIPT_NAME);
-  if (!ours) {
-    return { isEnabled: false, subject: null, textBody: null, htmlBody: null, fromDate: null, toDate: null };
-  }
-  let body = "";
-  try {
-    body = await client.getScript(SCRIPT_NAME);
-  } catch (e) {
-    const gone = /^NO\s+\(NONEXISTENT\)/i.test((e as Error).message);
-    if (forWrite && !gone) throw e;
+  const list = await listScripts(client);
+  const ours = await findResponder(client, list);
+  if (ours.name === null) return { ...BLANK };
+  const active = list.some((s) => s.name === ours.name && s.active);
+  const body = ours.body;
+  if (body === null) {
+    if (forWrite) throw ours.unreadable;
     // Some servers return NO if the script is empty. Treat as a blank
-    // autoresponder so /get doesn't error out. A script gone since the
-    // listing is a blank one for a write as well, and not an enabled one.
-    return { isEnabled: ours.active && !forWrite, subject: null, textBody: null, htmlBody: null, fromDate: null, toDate: null };
+    // autoresponder so /get doesn't error out.
+    return { ...BLANK, isEnabled: active };
   }
   return {
-    isEnabled: ours.active,
+    // A script that does not hold the slot answers when it carries the
+    // action and something that runs includes it.
+    isEnabled: active || (carriesAction(body) && (await runsIncluded(client, ours.name))),
     subject: readMarker(body, "subject"),
     textBody: readMarker(body, "text"),
     htmlBody: readMarker(body, "html"),
@@ -188,35 +339,72 @@ export async function readVacation(client: SieveClient, forWrite = false): Promi
   };
 }
 
-/** The script that was active before ours, as our stored script records it; null when it can't be read. */
-async function previousScript(client: SieveClient): Promise<string | null> {
-  try {
-    return readMarker(await client.getScript(SCRIPT_NAME), "previous");
-  } catch {
-    return null;
-  }
+/**
+ * Follows a rename of the script the responder gives its place back to: the
+ * responder's script records it by name.
+ */
+export async function followRename(client: SieveClient, responder: string, from: string, to: string): Promise<void> {
+  const body = await client.getScript(responder);
+  if (!isResponderScript(body) || readMarker(body, "previous") !== from) return;
+  await client.putScript(responder, body.replace(/^#\s*bulwark\.previous=.*$/m, () => markerLine("previous", to)));
 }
 
 /**
- * Writes the response. A server runs one script at a time (RFC 5804), so
+ * Writes the response. Where the server offers `include`, the responder's
+ * script runs beside the active script and takes nobody's place (see
+ * ./scripts.ts). Elsewhere a server runs one script at a time (RFC 5804), so
  * switching the responder on makes ours the active one, and the script that
  * was active before it (filters another client manages) is recorded in ours.
  * Switching it off gives that script its place back. When ours isn't the
  * active script, switching off leaves whatever is active alone.
+ *
+ * A `vacation` script this module did not write belongs to someone else and
+ * is not overwritten: the responder's script then keeps its old name, and
+ * the write is refused as forbidden only when that name is taken the same
+ * way. A script that cannot be read is taken as ours, with nothing recorded
+ * to give its place back to.
  */
 export async function writeVacation(client: SieveClient, v: VacationProps): Promise<void> {
   const extensions = serverExtensions(client);
   generateScript(v, extensions); // refuse a bad date before anything is written
-  const scripts = await client.listScripts();
-  const active = scripts.find((s) => s.active)?.name ?? null;
-  const oursActive = active === SCRIPT_NAME;
-  const previous = oursActive ? await previousScript(client) : active;
-  await client.putScript(SCRIPT_NAME, generateScript(v, extensions, previous));
-  if (v.isEnabled) {
-    if (!oursActive) await client.setActive(SCRIPT_NAME);
-  } else if (oursActive) {
-    // RFC 5804 §2.8: SETACTIVE with an empty name deactivates the active script.
-    const back = previous && scripts.some((s) => s.name === previous) ? previous : "";
-    await client.setActive(back);
+  const { list: scripts, responder } = await settleResponder(client, await listScripts(client));
+  const name = responder.name ?? responder.target;
+  if (name === null) {
+    log.warn("vacation: scripts this proxy did not write hold both of the responder's names; left alone");
+    throw new JmapError("forbidden", "Sieve scripts that the responder did not write hold its names");
   }
+  if (await storeIncluded(client, name, generateScript(v, extensions), v.isEnabled)) return;
+  const active = scripts.find((s) => s.active)?.name ?? null;
+  const oursActive = active === name;
+  const previous = oursActive ? (responder.body === null ? null : readMarker(responder.body, "previous")) : active;
+  await client.putScript(name, generateScript(v, extensions, previous));
+  if (v.isEnabled) {
+    if (!oursActive) await activateScript(client, name);
+  } else if (oursActive) {
+    const back = previous && scripts.some((s) => s.name === previous) ? previous : null;
+    await activateScript(client, back);
+  }
+}
+
+/**
+ * Switches the responder on with the response it holds, as
+ * VacationResponse/set does. Answers whether it was off.
+ */
+export async function switchResponderOn(client: SieveClient): Promise<boolean> {
+  const v = await readVacation(client, true);
+  if (v.isEnabled) return false;
+  await writeVacation(client, { ...v, isEnabled: true });
+  return true;
+}
+
+/**
+ * Has the responder, when it is on, run once after the active script
+ * changed or got another body: from the master, unless the active script
+ * includes the responder's script on its own.
+ */
+export async function followActiveScript(client: SieveClient): Promise<void> {
+  if (!canInclude(client)) return;
+  const responder = await findResponder(client, await listScripts(client));
+  if (responder.name === null || responder.body === null) return;
+  await keepIncluded(client, responder.name, carriesAction(responder.body));
 }

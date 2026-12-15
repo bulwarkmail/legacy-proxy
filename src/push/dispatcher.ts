@@ -28,6 +28,7 @@ const KIND_TO_JMAP_TYPES: Record<string, readonly string[]> = {
   identity: ["Identity"],
   submission: ["EmailSubmission"],
   vacation: ["VacationResponse"],
+  sieve: ["SieveScript"],
 };
 
 // Encode the counter the same way the corresponding /get response would, so a

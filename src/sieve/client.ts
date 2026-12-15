@@ -1,9 +1,11 @@
 // Minimal ManageSieve client (RFC 5804). Implements the verbs we need:
 // CAPABILITY, AUTHENTICATE PLAIN, LISTSCRIPTS, GETSCRIPT, PUTSCRIPT,
-// SETACTIVE, DELETESCRIPT, LOGOUT.
+// CHECKSCRIPT, SETACTIVE, DELETESCRIPT, RENAMESCRIPT, LOGOUT.
 //
 // The protocol is line-oriented, NUL-clean, with literals declared as
-// `{N+}` (LITERAL+) or `{N}\r\n`. We support both literal forms.
+// `{N+}` (LITERAL+) or `{N}\r\n`. We support both literal forms, in both
+// directions: Dovecot answers a failed PUTSCRIPT / CHECKSCRIPT with a
+// multi-line compile log carried as a `{N}` literal on the NO line.
 
 import { TLSSocket, connect as tlsConnect } from "node:tls";
 import { Socket, connect as netConnect } from "node:net";
@@ -18,7 +20,8 @@ interface SieveOpts {
   allowPlaintext?: boolean;
   /** Log in with the part of the user name before the `@`. */
   localPartLogin?: boolean;
-  creds: Credentials;
+  /** Not needed to read the capabilities (see greet). */
+  creds?: Credentials;
   servername?: string;
   /** How long one command, connecting included, may wait for its answer. */
   timeoutMs?: number;
@@ -34,7 +37,50 @@ export interface SieveScriptInfo {
 // that script plus room for its status lines.
 const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_SCRIPT_BYTES = 1024 * 1024;
+/** Script names, in octets: RFC 9661 §1.2.1 asks for at least 512, as ManageSieve does. */
+export const MAX_SCRIPT_NAME_BYTES = 512;
 const MAX_ANSWER_BYTES = MAX_SCRIPT_BYTES + 64 * 1024;
+
+/** What the server announced in its greeting (RFC 5804 §1.7). */
+export interface SieveServerCapabilities {
+  implementation: string | null;
+  /** Sieve extensions from the SIEVE capability line, e.g. ["fileinto", "vacation"]. */
+  extensions: string[];
+  /** Notification methods from NOTIFY, e.g. ["mailto"]. */
+  notify: string[];
+  maxRedirects: number | null;
+}
+
+/** A NO / BYE answer, with the server's explanation (compile log, quota…). */
+export class SieveCommandError extends Error {
+  readonly verb: string;
+  readonly response: string;
+  /** RFC 5804 §1.3 response code, e.g. "QUOTA/MAXSCRIPTS", "NONEXISTENT", "ACTIVE". */
+  readonly code: string | null;
+  constructor(verb: string, response: string) {
+    const code = /^(?:NO|BYE)\s+\(([^)]*)\)/.exec(response)?.[1] ?? null;
+    super(`${verb}: ${humanText(response)}`);
+    this.verb = verb;
+    this.response = response;
+    this.code = code;
+  }
+}
+
+/**
+ * Strip the status word, the optional response code and the quotes around a
+ * server message: `NO (QUOTA) "Too many scripts"` → `Too many scripts`.
+ */
+export function humanText(response: string): string {
+  let s = response.replace(/^(?:OK|NO|BYE)\b\s*/, "").replace(/^\([^)]*\)\s*/, "");
+  const m = /^"((?:[^"\\]|\\.)*)"\s*$/.exec(s);
+  if (m && m[1] !== undefined) s = m[1].replace(/\\(.)/g, "$1");
+  return s.trim();
+}
+
+/** Whether the server refused because the script it was asked about does not exist. */
+export function isNonexistent(e: unknown): boolean {
+  return e instanceof SieveCommandError && e.code === "NONEXISTENT";
+}
 
 export class SieveClient {
   private sock!: Socket | TLSSocket;
@@ -55,7 +101,29 @@ export class SieveClient {
   }
 
   connect(): Promise<void> {
-    return this.withDeadline("connect", () => this.open());
+    return this.opened(async () => {
+      await this.open();
+      await this.authenticate();
+    });
+  }
+
+  /**
+   * Connects and reads the capabilities without logging in. RFC 5804 §1.7
+   * has a server announce SIEVE, IMPLEMENTATION and VERSION in every state,
+   * and §2.2 has it announce them again once STARTTLS completed.
+   */
+  greet(): Promise<void> {
+    return this.opened(() => this.open());
+  }
+
+  /** A connection that does not come up leaves no socket behind. */
+  private async opened(run: () => Promise<void>): Promise<void> {
+    try {
+      await this.withDeadline("connect", run);
+    } catch (e) {
+      this.sock?.destroy();
+      throw e;
+    }
   }
 
   private async open(): Promise<void> {
@@ -82,7 +150,31 @@ export class SieveClient {
       await this.startTls();
       if (!(this.sock instanceof TLSSocket)) throw new Error("ManageSieve: STARTTLS did not complete");
     }
-    await this.authenticate();
+  }
+
+  /**
+   * RENAMESCRIPT and CHECKSCRIPT: a server without the VERSION capability
+   * predates RFC 5804 and has neither (§1.7).
+   */
+  supportsRename(): boolean {
+    return this.capabilities.has("VERSION");
+  }
+
+  supportsCheck(): boolean {
+    return this.capabilities.has("VERSION");
+  }
+
+  /** Capabilities announced in the (post-STARTTLS) greeting. */
+  serverCapabilities(): SieveServerCapabilities {
+    const split = (s: string | undefined) => (s ?? "").split(/\s+/).map((x) => x.trim()).filter(Boolean);
+    const maxRaw = this.capabilities.get("MAXREDIRECTS");
+    const max = maxRaw !== undefined && /^\d+$/.test(maxRaw) ? Number(maxRaw) : null;
+    return {
+      implementation: this.capabilities.get("IMPLEMENTATION") ?? null,
+      extensions: split(this.capabilities.get("SIEVE")),
+      notify: split(this.capabilities.get("NOTIFY")),
+      maxRedirects: max,
+    };
   }
 
   private tryReadLine(): string | null {
@@ -96,6 +188,38 @@ export class SieveClient {
   private async readLine(): Promise<string> {
     await this.wait(() => this.buf.indexOf("\r\n") >= 0);
     return this.tryReadLine()!;
+  }
+
+  private async readBytes(n: number): Promise<Buffer> {
+    await this.wait(() => this.buf.length >= n);
+    const out = this.buf.subarray(0, n);
+    this.buf = this.buf.subarray(n);
+    return Buffer.from(out);
+  }
+
+  /**
+   * Read one response line, folding in a trailing `{N}` literal when the
+   * server continues its message on the following lines. Returns the line
+   * with the literal's text substituted for the `{N}` marker so callers can
+   * treat the result as a single string.
+   */
+  private async readResponseLine(): Promise<string> {
+    return this.foldLiteral(await this.readLine());
+  }
+
+  private async foldLiteral(line: string): Promise<string> {
+    const lit = /^(.*)\{(\d+)\+?\}$/.exec(line);
+    if (!lit || lit[2] === undefined) return line;
+    const n = Number(lit[2]);
+    const body = (await this.readBytes(n)).toString("utf8");
+    // The literal is followed by CRLF before the next line (or end of response).
+    await this.consumeCrlf();
+    return `${lit[1] ?? ""}"${body.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+
+  private async consumeCrlf(): Promise<void> {
+    await this.wait(() => this.buf.length >= 2);
+    if (this.buf[0] === 0x0d && this.buf[1] === 0x0a) this.buf = this.buf.subarray(2);
   }
 
   private wait(ready: () => boolean): Promise<void> {
@@ -201,15 +325,29 @@ export class SieveClient {
 
   private async authenticate(): Promise<void> {
     const c = this.opts.creds;
-    if (c.mech === "PLAIN" && c.password) {
+    if (c?.mech === "PLAIN" && c.password) {
       const user = loginName(this.opts, c.username);
       const blob = Buffer.from(`\x00${user}\x00${c.password}`).toString("base64");
       this.sock.write(`AUTHENTICATE "PLAIN" {${blob.length}+}\r\n${blob}\r\n`);
     } else {
-      throw new Error(`unsupported sieve auth mech: ${c.mech}`);
+      throw new Error(`unsupported sieve auth mech: ${c?.mech ?? "none"}`);
     }
     const line = await this.readLine();
     if (!line.startsWith("OK")) throw new Error(`AUTH failed: ${line}`);
+  }
+
+  /** Send a verb and read its final OK/NO/BYE line (folding any literal). */
+  private simple(verb: string, wire: string, payload?: Buffer): Promise<string> {
+    return this.withDeadline(verb, async () => {
+      this.sock.write(wire);
+      if (payload) {
+        this.sock.write(payload);
+        this.sock.write("\r\n");
+      }
+      const line = await this.readResponseLine();
+      if (!line.startsWith("OK")) throw new SieveCommandError(verb, line);
+      return line;
+    });
   }
 
   listScripts(): Promise<SieveScriptInfo[]> {
@@ -217,41 +355,56 @@ export class SieveClient {
       this.sock.write("LISTSCRIPTS\r\n");
       const out: SieveScriptInfo[] = [];
       while (true) {
-        const line = await this.readLine();
+        const first = await this.readLine();
+        // A name sent as a literal: its octets follow, then the rest of its
+        // line (RFC 5804 §4, response-listscripts). Cyrus writes a name
+        // holding a quote or a backslash that way.
+        const lit = /^\{(\d+)\+?\}$/.exec(first);
+        if (lit) {
+          const name = (await this.readBytes(Number(lit[1]))).toString("utf8");
+          out.push({ name, active: isActiveFlag(await this.readLine()) });
+          continue;
+        }
+        const line = await this.foldLiteral(first);
         if (line.startsWith("OK")) return out;
-        if (line.startsWith("NO") || line.startsWith("BYE")) throw new Error(line);
-        const m = /^"([^"]+)"(?:\s+(\S+))?/.exec(line);
-        if (m && m[1]) out.push({ name: m[1], active: m[2] === "ACTIVE" });
+        if (line.startsWith("NO") || line.startsWith("BYE")) throw new SieveCommandError("LISTSCRIPTS", line);
+        const m = /^"((?:[^"\\]|\\.)*)"(.*)$/.exec(line);
+        if (m && m[1] !== undefined) out.push({ name: m[1].replace(/\\(.)/g, "$1"), active: isActiveFlag(m[2] ?? "") });
       }
     });
   }
 
-  putScript(name: string, body: string): Promise<void> {
-    return this.withDeadline("PUTSCRIPT", async () => {
-      const buf = Buffer.from(body, "utf8");
-      this.sock.write(`PUTSCRIPT "${name}" {${buf.length}+}\r\n`);
-      this.sock.write(buf);
-      this.sock.write("\r\n");
-      const line = await this.readLine();
-      if (!line.startsWith("OK")) throw new Error(`PUTSCRIPT: ${line}`);
-    });
+  async putScript(name: string, body: string): Promise<void> {
+    const buf = Buffer.from(body, "utf8");
+    await this.simple("PUTSCRIPT", `PUTSCRIPT ${quote(name)} {${buf.length}+}\r\n`, buf);
   }
 
-  setActive(name: string): Promise<void> {
-    return this.withDeadline("SETACTIVE", async () => {
-      this.sock.write(`SETACTIVE "${name}"\r\n`);
-      const line = await this.readLine();
-      if (!line.startsWith("OK")) throw new Error(`SETACTIVE: ${line}`);
-    });
+  /** CHECKSCRIPT (RFC 5804 §2.12): compile without storing. Throws on error. */
+  async checkScript(body: string): Promise<void> {
+    const buf = Buffer.from(body, "utf8");
+    await this.simple("CHECKSCRIPT", `CHECKSCRIPT {${buf.length}+}\r\n`, buf);
+  }
+
+  /** SETACTIVE; an empty name deactivates whatever is active (RFC 5804 §2.8). */
+  async setActive(name: string): Promise<void> {
+    await this.simple("SETACTIVE", `SETACTIVE ${quote(name)}\r\n`);
+  }
+
+  async deleteScript(name: string): Promise<void> {
+    await this.simple("DELETESCRIPT", `DELETESCRIPT ${quote(name)}\r\n`);
+  }
+
+  async renameScript(from: string, to: string): Promise<void> {
+    await this.simple("RENAMESCRIPT", `RENAMESCRIPT ${quote(from)} ${quote(to)}\r\n`);
   }
 
   getScript(name: string): Promise<string> {
     return this.withDeadline("GETSCRIPT", async () => {
-      this.sock.write(`GETSCRIPT "${name}"\r\n`);
+      this.sock.write(`GETSCRIPT ${quote(name)}\r\n`);
       const first = await this.readLine();
       const lit = /^\{(\d+)\+?\}$/.exec(first);
       if (!lit || !lit[1]) {
-        if (first.startsWith("NO")) throw new Error(first);
+        if (first.startsWith("NO") || first.startsWith("BYE")) throw new SieveCommandError("GETSCRIPT", first);
         throw new Error(`GETSCRIPT unexpected: ${first}`);
       }
       const n = Number(lit[1]);
@@ -260,13 +413,10 @@ export class SieveClient {
         this.fail(err);
         throw err;
       }
-      await this.wait(() => this.buf.length >= n);
-      const body = this.buf.subarray(0, n).toString("utf8");
-      this.buf = this.buf.subarray(n);
-      // consume trailing CRLF
-      this.tryReadLine();
-      const ok = await this.readLine();
-      if (!ok.startsWith("OK")) throw new Error(`GETSCRIPT tail: ${ok}`);
+      const body = (await this.readBytes(n)).toString("utf8");
+      await this.consumeCrlf();
+      const ok = await this.readResponseLine();
+      if (!ok.startsWith("OK")) throw new SieveCommandError("GETSCRIPT", ok);
       return body;
     });
   }
@@ -279,4 +429,14 @@ export class SieveClient {
     }
     this.sock.destroy();
   }
+}
+
+/** What follows a name in a LISTSCRIPTS line; the example of RFC 5804 §2.7 has the atom in lowercase too. */
+function isActiveFlag(rest: string): boolean {
+  return rest.trim().toUpperCase() === "ACTIVE";
+}
+
+/** Quote a script name as a ManageSieve string (RFC 5804 §4, `quoted`). */
+function quote(s: string): string {
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
