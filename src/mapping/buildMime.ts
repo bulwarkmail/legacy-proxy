@@ -313,8 +313,11 @@ const RESERVED_HEADERS = new Set([
   "references",
   "mime-version",
 ]);
+// RFC 5322 §3.6.8 field-name: printable US-ASCII except colon.
+const HEADER_NAME = /^[!-9;-~]+$/;
+
 export function isReservedHeader(name: string): boolean {
-  const lower = name.toLowerCase();
+  const lower = name.replace(/[\s\x00-\x20\x7f:]/g, "").toLowerCase();
   return RESERVED_HEADERS.has(lower) || lower.startsWith("content-");
 }
 
@@ -542,6 +545,12 @@ export function checkEmailCreate(create: unknown): asserts create is JmapEmailCr
     if (!Array.isArray(create.headers) || create.headers.some((h) => !isObject(h) || typeof h.name !== "string" || typeof h.value !== "string")) {
       throw invalid("headers", "must be a list of name and value strings");
     }
+    for (const h of create.headers as { name: string; value: string }[]) {
+      const name = h.name.trim();
+      if (name && !HEADER_NAME.test(name)) {
+        throw invalid("headers", "must use valid header field names");
+      }
+    }
   }
 }
 
@@ -717,9 +726,9 @@ export async function buildRfc822(
   // Verbatim headers (e.g. List-* additions). Skip headers we already set
   // so the explicit JMAP fields win. A name given twice is written twice.
   for (const h of create.headers ?? []) {
-    if (!h?.name) continue;
-    if (isReservedHeader(h.name)) continue;
-    root.addHeader(h.name, foldLongRuns(h.value ?? ""));
+    const name = h?.name?.trim() ?? "";
+    if (!name || isReservedHeader(name)) continue;
+    root.addHeader(name, foldLongRuns(h.value ?? ""));
   }
 
   // MimeNode drops Bcc from the output by default. Keep it: the stored draft

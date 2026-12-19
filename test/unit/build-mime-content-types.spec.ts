@@ -10,7 +10,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildRfc822, checkEmailCreate, type JmapEmailCreate } from "../../src/mapping/buildMime.js";
+import { buildRfc822, checkEmailCreate, headerValues, isReservedHeader, type JmapEmailCreate } from "../../src/mapping/buildMime.js";
 import type { JmapError } from "../../src/jmap/errors.js";
 
 const MARKER = "local-file-marker-7f3a";
@@ -103,4 +103,41 @@ describe("other properties that reach nodemailer", () => {
       expect.objectContaining({ type: "invalidProperties" }),
     );
   });
+});
+
+describe("header name normalization and validation", () => {
+  it("treats padded or malformed reserved header names as reserved", () => {
+    for (const name of [" From ", "\tBcc", "Content-Type ", "CONTENT-TRANSFER-ENCODING\t", "F rom", "Fr:om"]) {
+      expect(isReservedHeader(name), JSON.stringify(name)).toBe(true);
+    }
+    expect(isReservedHeader(" X-Custom ")).toBe(false);
+  });
+
+  it("drops padded reserved headers instead of letting MimeNode normalize them", async () => {
+    const mime = await buildRfc822(
+      {
+        ...base,
+        headers: [
+          { name: " From ", value: "other@example.net" },
+          { name: "Content-Type ", value: "text/html" },
+          { name: "\tBcc", value: "hidden@example.net" },
+          { name: " X-Custom ", value: "ok" },
+        ],
+      },
+      "example.org",
+    );
+    expect(headerValues(mime, "from")).toEqual([" a@example.org"]);
+    expect(headerValues(mime, "bcc")).toEqual([]);
+    expect(headerValues(mime, "content-type")).toHaveLength(1);
+    expect(headerValues(mime, "x-custom")).toEqual([" ok"]);
+  });
+
+  it.each(["F rom", "Fr:om", "X-Bad\r\nFrom: other@example.net", "X-Ü"])(
+    "refuses invalid header field name %j",
+    async (name) => {
+      const e = await refusal({ ...base, headers: [{ name, value: "v" }] });
+      expect(e.type).toBe("invalidProperties");
+      expect(e.properties?.properties).toEqual(["headers"]);
+    },
+  );
 });
