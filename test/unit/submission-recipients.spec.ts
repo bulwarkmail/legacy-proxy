@@ -496,10 +496,24 @@ describe("the client envelope and the sender", () => {
   });
 
   it("takes MAIL FROM from the Sender header when there is one", async () => {
-    draft = mail(`From: Alice <alice@corp.example>\r\nSender: Desk <desk@corp.example>\r\nTo: bob@corp.example`);
-    const res = await send();
-    expect(res.created?.s?.envelope.mailFrom).toEqual({ email: "desk@corp.example" });
-    expect(mailFroms()).toEqual(["MAIL FROM:<desk@corp.example>"]);
+    const deskId = `i-${account.id}-desk`;
+    store.putExtraIdentity(account.id, {
+      id: deskId,
+      email: "desk@corp.example",
+      displayName: "Desk",
+      replyTo: null,
+      bcc: null,
+      textSignature: null,
+      htmlSignature: null,
+    });
+    try {
+      draft = mail(`From: Alice <alice@corp.example>\r\nSender: Desk <desk@corp.example>\r\nTo: bob@corp.example`);
+      const res = await send();
+      expect(res.created?.s?.envelope.mailFrom).toEqual({ email: "desk@corp.example" });
+      expect(mailFroms()).toEqual(["MAIL FROM:<desk@corp.example>"]);
+    } finally {
+      store.deleteExtraIdentity(account.id, deskId);
+    }
   });
 
   it("takes MAIL FROM from Sender when From names several authors", async () => {

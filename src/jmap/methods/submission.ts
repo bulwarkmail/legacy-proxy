@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { domainToASCII } from "node:url";
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
@@ -10,6 +11,7 @@ import { submit } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
 import { applyEmailUpdate } from "./email.js";
+import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { encodeEmailState } from "../../state/states.js";
 import { log } from "../../util/log.js";
@@ -246,6 +248,99 @@ async function resolveEnvelope(
   return checkedEnvelope(fromAddr, to);
 }
 
+/** The same mailbox, matching local part and domain case-insensitively and across IDN forms. */
+function sameMailbox(a: string, b: string): boolean {
+  const split = (s: string): [string, string] => {
+    const at = s.lastIndexOf("@");
+    return [s.slice(0, at), s.slice(at + 1)];
+  };
+  const domain = (d: string) => domainToASCII(d.toLowerCase()) || d.toLowerCase();
+  const [la, da] = split(a);
+  const [lb, db] = split(b);
+  return la.toLowerCase() === lb.toLowerCase() && domain(da) === domain(db);
+}
+
+/**
+ * Bind identityId, MAIL FROM, and the message's From/Sender headers to the
+ * authenticated account's identities. Returns the resolved identityId.
+ */
+function verifySubmissionIdentity(
+  raw: Buffer,
+  mailFrom: string,
+  requestedIdentityId: unknown,
+  identities: { id: string; email: string }[],
+): string {
+  let selected: { id: string; email: string } | null = null;
+  if (requestedIdentityId !== undefined && requestedIdentityId !== null) {
+    if (typeof requestedIdentityId !== "string") {
+      throw new JmapError("invalidProperties", "identityId must be a string", { properties: ["identityId"] });
+    }
+    selected = identities.find((i) => i.id === requestedIdentityId) ?? null;
+    if (!selected) {
+      throw new JmapError("invalidProperties", `unknown identityId: ${requestedIdentityId}`, {
+        properties: ["identityId"],
+      });
+    }
+  }
+
+  const allowedMailboxes = selected ? [selected.email] : identities.map((i) => i.email);
+  const accountMailboxes = identities.map((i) => i.email);
+  const matchesAny = (addr: string, list: string[]) => list.some((m) => sameMailbox(addr, m));
+
+  if (!matchesAny(mailFrom, allowedMailboxes)) {
+    throw new JmapError(
+      "forbiddenMailFrom",
+      `the sender ${JSON.stringify(mailFrom)} is not permitted for this identity`,
+      { mailFrom },
+    );
+  }
+
+  const senderFields = headerValues(raw, "sender");
+  const nonEmptySenderFields = senderFields.filter((v) => v.trim() !== "");
+  const fromFields = headerValues(raw, "from");
+  const fromEntries = fromFields.flatMap(parseAddressList);
+
+  if (nonEmptySenderFields.length > 0) {
+    const senderEntries = nonEmptySenderFields.flatMap(parseAddressList);
+    if (senderFields.length > 1 || senderEntries.length !== 1) {
+      throw new JmapError("invalidEmail", "the message must have one Sender address when Sender is set");
+    }
+    const senderAddr = senderEntries[0]!.address;
+    if (!senderAddr || !isPlainAddress(senderAddr)) {
+      throw new JmapError("forbiddenFrom", "the Sender header is not one plain email address");
+    }
+    if (!matchesAny(senderAddr, allowedMailboxes)) {
+      throw new JmapError(
+        "forbiddenFrom",
+        `the Sender header ${JSON.stringify(senderAddr)} is not permitted for this identity`,
+      );
+    }
+    if (fromFields.length !== 1 || fromEntries.length === 0 || fromEntries.some((e) => !e.address || !isPlainAddress(e.address))) {
+      throw new JmapError("invalidEmail", "the message must have a valid From header");
+    }
+    if (!fromEntries.some((e) => matchesAny(e.address!, accountMailboxes))) {
+      throw new JmapError("forbiddenFrom", "the From header does not match an identity of this account");
+    }
+  } else {
+    if (fromFields.length !== 1 || fromEntries.length !== 1) {
+      throw new JmapError("invalidEmail", "the message must have exactly one From address");
+    }
+    const fromAddr = fromEntries[0]!.address;
+    if (!fromAddr || !isPlainAddress(fromAddr)) {
+      throw new JmapError("forbiddenFrom", "the From header is not one plain email address");
+    }
+    if (!matchesAny(fromAddr, allowedMailboxes)) {
+      throw new JmapError(
+        "forbiddenFrom",
+        `the From header ${JSON.stringify(fromAddr)} is not permitted for this identity`,
+      );
+    }
+  }
+
+  if (selected) return selected.id;
+  return (identities.find((i) => sameMailbox(mailFrom, i.email)) ?? identities[0]!).id;
+}
+
 export async function emailSubmissionSet(
   args: EmailSubmissionSetArgs,
   ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store },
@@ -260,6 +355,7 @@ export async function emailSubmissionSet(
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
   const gmail = ctx.account.kind === "gmail";
+  const identities = allIdentities(ctx.account, ctx.store);
 
   const created: Record<string, SubmissionResult> = {};
   const notCreated: Record<string, SetError> = {};
@@ -270,6 +366,15 @@ export async function emailSubmissionSet(
   for (const [tempId, payload] of Object.entries(args.create ?? {})) {
     try {
       if (!payload.emailId) throw invalidArguments("emailId is required");
+      if (payload.identityId !== undefined && payload.identityId !== null) {
+        if (typeof payload.identityId !== "string" || !identities.some((i) => i.id === payload.identityId)) {
+          throw new JmapError(
+            "invalidProperties",
+            typeof payload.identityId !== "string" ? "identityId must be a string" : `unknown identityId: ${payload.identityId}`,
+            { properties: ["identityId"] },
+          );
+        }
+      }
       const { raw } = await fetchRfc822(ctx.client, payload.emailId, ctx.store, ctx.account.id);
       // Whatever envelope is used, the message goes out as stored: a header
       // block that readers could split differently (and so a Bcc that stays
@@ -281,6 +386,7 @@ export async function emailSubmissionSet(
         );
       }
       const env = await resolveEnvelope(raw, payload.envelope ?? null);
+      const identityId = verifySubmissionIdentity(raw, env.from, payload.identityId, identities);
       const outgoing = gmail ? withFreshMessageId(stripBccHeader(raw)) : stripBccHeader(raw);
       const result = await submit({
         provider,
@@ -309,7 +415,7 @@ export async function emailSubmissionSet(
       const sub: SubmissionResult = {
         id,
         emailId: payload.emailId,
-        identityId: payload.identityId ?? `i-${ctx.account.id}`,
+        identityId,
         threadId: null,
         envelope: {
           mailFrom: { email: env.from },

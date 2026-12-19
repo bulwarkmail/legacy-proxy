@@ -73,7 +73,7 @@ function projectExtra(e: ExtraIdentity): IdentityJson {
 }
 
 /** The login's identity, then those the user created. */
-function allIdentities(account: AccountRow, store: Store): IdentityJson[] {
+export function allIdentities(account: AccountRow, store: Store): IdentityJson[] {
   return [projectIdentity(account, store), ...store.listExtraIdentities(account.id).map(projectExtra)];
 }
 
