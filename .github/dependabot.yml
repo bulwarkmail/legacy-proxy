@@ -1,0 +1,20 @@
+version: 2
+updates:
+  # Workflows reference actions by tag (or commit SHA with tag comment);
+  # Dependabot keeps them current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Runtime and dev dependencies in package.json / package-lock.json.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Base image tags and digests in Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
