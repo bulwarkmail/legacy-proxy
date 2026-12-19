@@ -15,7 +15,7 @@
 import crypto from "node:crypto";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
-import { CardDavClient, davOptions, CardDavConflict, type AddressBookInfo } from "../../carddav/client.js";
+import { CardDavClient, davOptions, CardDavConflict, canWriteContent, type AddressBookInfo } from "../../carddav/client.js";
 import { parseVCards, serializeVCard, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
@@ -102,15 +102,23 @@ function splitCardId(id: string): { bookHref: string; resourceHref: string } | n
   }
 }
 
-function projectAddressBook(b: AddressBookInfo, isFirst: boolean): AddressBookJson {
+/**
+ * The default book: the first one the server lists that can be written to,
+ * so that a card created without addressBookIds has somewhere to go.
+ */
+function defaultBook(books: AddressBookInfo[]): AddressBookInfo | undefined {
+  return books.find((b) => canWriteContent(b.privileges)) ?? books[0];
+}
+
+function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBookJson {
   return {
     id: bookId(b.href),
     name: b.displayName,
     description: b.description,
     sortOrder: 0,
-    isDefault: isFirst,
+    isDefault,
     isSubscribed: true,
-    myRights: { mayRead: true, mayWrite: true, mayShare: false, mayDelete: true },
+    myRights: { mayRead: true, mayWrite: canWriteContent(b.privileges), mayShare: false, mayDelete: canWriteContent(b.privileges) },
   };
 }
 
@@ -137,7 +145,8 @@ export async function addressBookGet(
 
   const client = makeClient(ctx);
   const books = await client.listAddressBooks();
-  const projected = books.map((b, i) => projectAddressBook(b, i === 0));
+  const preferred = defaultBook(books);
+  const projected = books.map((b) => projectAddressBook(b, b === preferred));
   const list = args.ids ? projected.filter((b) => args.ids!.includes(b.id)) : projected;
   const notFound = args.ids ? args.ids.filter((id) => !projected.some((b) => b.id === id)) : [];
   return { accountId: args.accountId, state: combinedState(books), list, notFound };
@@ -304,6 +313,15 @@ interface SetResponse<Created> {
   notDestroyed: Record<string, SetError> | null;
 }
 
+/**
+ * Cards in a book the server reports read-only are refused before any
+ * request: the server's own refusal reaches the client as serverFail.
+ */
+function readOnlyBook(book: AddressBookInfo): SetError | null {
+  if (canWriteContent(book.privileges)) return null;
+  return setError("forbidden", `the address book "${book.displayName}" is read-only`);
+}
+
 /** Fields the server owns or that this backend cannot change post-creation. */
 const CARD_IMMUTABLE = new Set(["id", "addressBookIds", "uid"]);
 
@@ -328,14 +346,14 @@ function resolveBook(
   if (books.length === 0) {
     return { error: setError("invalidProperties", "no address book exists on the CardDAV server", ["addressBookIds"]) };
   }
-  if (addressBookIds == null) return { book: books[0]! };
+  if (addressBookIds == null) return { book: defaultBook(books)! };
   if (typeof addressBookIds !== "object") {
     return { error: setError("invalidProperties", "addressBookIds must be an object", ["addressBookIds"]) };
   }
   const ids = Object.entries(addressBookIds as Record<string, unknown>)
     .filter(([, on]) => on === true)
     .map(([id]) => id);
-  if (ids.length === 0) return { book: books[0]! };
+  if (ids.length === 0) return { book: defaultBook(books)! };
   if (ids.length > 1) {
     return { error: setError("invalidProperties", "a CardDAV card can only live in one address book", ["addressBookIds"]) };
   }
@@ -383,6 +401,11 @@ export async function contactCardSet(
         (out.notCreated ??= {})[tempId] = picked.error;
         continue;
       }
+      const createDenied = readOnlyBook(picked.book);
+      if (createDenied) {
+        (out.notCreated ??= {})[tempId] = createDenied;
+        continue;
+      }
       delete input["addressBookIds"];
       delete input["id"];
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
@@ -410,6 +433,11 @@ export async function contactCardSet(
         continue;
       }
       if (!patch || typeof patch !== "object") throw new JmapError("invalidPatch", "update entry must be an object");
+      const updateDenied = readOnlyBook(book);
+      if (updateDenied) {
+        (out.notUpdated ??= {})[id] = updateDenied;
+        continue;
+      }
       const [existing] = await client.multiGet(book.href, [parts.resourceHref]);
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
@@ -458,6 +486,11 @@ export async function contactCardSet(
       const book = parts ? books.find((b) => b.href === parts.bookHref) : undefined;
       if (!parts || !book || !client.isInBook(book.href, parts.resourceHref)) {
         (out.notDestroyed ??= {})[id] = setError("notFound");
+        continue;
+      }
+      const destroyDenied = readOnlyBook(book);
+      if (destroyDenied) {
+        (out.notDestroyed ??= {})[id] = destroyDenied;
         continue;
       }
       await client.deleteResource(parts.resourceHref);
@@ -552,8 +585,8 @@ export async function addressBookSet(
       const home = await client.addressBookHome();
       const href = `${home}${collectionSlug(name, books)}/`;
       await client.makeAddressBook(href, { displayName: name, description });
-      const info: AddressBookInfo = { href, displayName: name, description, ctag: null };
-      const projected = projectAddressBook(info, books.length === 0);
+      const info: AddressBookInfo = { href, displayName: name, description, ctag: null, privileges: null };
+      const projected = projectAddressBook(info, defaultBook([...books, info]) === info);
       const { name: _n, ...serverSet } = projected;
       (out.created ??= {})[tempId] = serverSet;
       books = [...books, info];

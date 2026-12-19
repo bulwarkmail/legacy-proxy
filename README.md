@@ -181,6 +181,11 @@ Backends:
   A CardDAV account with no collections at all (a fresh Radicale user, for
   example) gets a `Contacts` address book created on the first
   `ContactCard/set`.
+  An address book's `myRights` follow the `DAV:current-user-privilege-set`
+  the server reports (RFC 3744 §5.4): without `write-content`, `write` or
+  `all`, `mayWrite` and `mayDelete` are false, `ContactCard/set` refuses
+  writes into the book as `forbidden`, and the default book is the first
+  writable one. A server that reports no privileges keeps full rights.
   Requests, and the user's credentials, go only to the configured `carddav`
   host, port and scheme. An href or a redirect that points anywhere else is
   not followed, during discovery too; a redirect on the same host is (at most

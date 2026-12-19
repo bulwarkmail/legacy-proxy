@@ -27,6 +27,8 @@ interface Book {
   displayName: string;
   description: string | null;
   resources: Map<string, Resource>;
+  /** Reported as current-user-privilege-set when set. */
+  privileges?: string[];
 }
 
 const HOME = "/books/u/";
@@ -86,6 +88,7 @@ class FakeDav {
       <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
       <D:displayname>${esc(b.displayName)}</D:displayname>
       ${b.description ? `<C:addressbook-description>${esc(b.description)}</C:addressbook-description>` : ""}
+      ${b.privileges ? `<D:current-user-privilege-set>${b.privileges.map((p) => `<D:privilege><D:${p}/></D:privilege>`).join("")}</D:current-user-privilege-set>` : ""}
       <CS:getctag>"${esc(ctag)}"</CS:getctag>
     </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
   }
@@ -586,6 +589,61 @@ describe("AddressBook/set", () => {
     const ok = await addressBookSet({ accountId: "7", destroy: [id], onDestroyRemoveContents: true }, ctx);
     expect(ok.destroyed).toEqual([id]);
     expect(dav.books.has(href)).toBe(false);
+  });
+});
+
+describe("read-only address book", () => {
+  const idOf = (href: string) => Buffer.from(href).toString("base64url");
+
+  it("announces myRights from the reported privileges", async () => {
+    const ro = dav.addBook("ro", "RO");
+    dav.books.get(ro)!.privileges = ["read"];
+    const rw = dav.addBook("rw", "RW");
+    dav.books.get(rw)!.privileges = ["read", "write-content"];
+    dav.addBook("plain", "Plain");
+    const books = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(books.list.map((b) => [b.name, b.myRights.mayWrite, b.myRights.mayDelete])).toEqual([
+      ["RO", false, false],
+      ["RW", true, true],
+      ["Plain", true, true],
+    ]);
+  });
+
+  it("takes the first writable book as the default", async () => {
+    const system = dav.addBook("a-system", "Accounts");
+    dav.books.get(system)!.privileges = ["read"];
+    const own = dav.addBook("contacts", "Contacts");
+    dav.books.get(own)!.privileges = ["read", "write"];
+    const books = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(books.list.map((b) => [b.name, b.isDefault])).toEqual([
+      ["Accounts", false],
+      ["Contacts", true],
+    ]);
+    const res = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+    expect(res.created?.c).toBeDefined();
+    expect(dav.calls.filter((c) => c.method === "PUT").map((c) => c.path.startsWith(own))).toEqual([true]);
+  });
+
+  it("keeps the first book as the default when none can be written to", async () => {
+    const ro = dav.addBook("ro", "RO");
+    dav.books.get(ro)!.privileges = ["read"];
+    const books = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(books.list.map((b) => b.isDefault)).toEqual([true]);
+    const res = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+    expect(res.notCreated?.c?.type).toBe("forbidden");
+  });
+
+  it("refuses writes into a read-only book before they reach the server", async () => {
+    const system = dav.addBook("z-server-generated--system", "Accounts", [["alice.vcf", ALICE]]);
+    dav.books.get(system)!.privileges = ["read"];
+    const [cardId] = (await contactCardGet({ accountId: "7", ids: null }, ctx)).list.map((c) => c.id as string);
+    const create = await contactCardSet({ accountId: "7", create: { c: { addressBookIds: { [idOf(system)]: true }, name: { full: "Bob" } } } }, ctx);
+    const update = await contactCardSet({ accountId: "7", update: { [cardId!]: { "name/full": "Al" } } }, ctx);
+    const destroy = await contactCardSet({ accountId: "7", destroy: [cardId!] }, ctx);
+    expect(create.notCreated?.c?.type).toBe("forbidden");
+    expect(update.notUpdated?.[cardId!]?.type).toBe("forbidden");
+    expect(destroy.notDestroyed?.[cardId!]?.type).toBe("forbidden");
+    expect(dav.calls.filter((c) => c.method === "PUT" || c.method === "DELETE")).toEqual([]);
   });
 });
 
