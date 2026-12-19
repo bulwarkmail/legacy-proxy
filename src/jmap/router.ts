@@ -241,6 +241,10 @@ async function runCall(
   let shape: Record<string, unknown> | undefined;
   try {
     const args = resolveArgs(rawArgs, prior, createdIds) as Record<string, unknown>;
+    // RFC 8620 §5.1: an id asked for more than once comes back once, in
+    // "list" or in "notFound". A result reference such as /list/*/threadId
+    // repeats an id as a matter of course.
+    if (name.endsWith("/get") && Array.isArray(args.ids)) args.ids = [...new Set(args.ids)];
     shape = describeArgs(args);
     const handler = Object.hasOwn(ctx.methods, name) ? ctx.methods[name] : undefined;
     if (!handler) throw unknownMethod(name);

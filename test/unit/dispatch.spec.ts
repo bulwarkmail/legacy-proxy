@@ -95,6 +95,47 @@ describe("dispatch", () => {
     expect(out.methodResponses[3]![1]).toEqual({ copied: "first" });
   });
 
+  it("hands a /get each requested id once", async () => {
+    const seen: unknown[] = [];
+    const get = async (args: Record<string, unknown>) => {
+      seen.push(args.ids);
+      return { list: [], notFound: args.ids };
+    };
+    const res = await dispatch(
+      {
+        using: [CORE],
+        methodCalls: [
+          ["Core/echo", { list: [{ threadId: "t1" }, { threadId: "t2" }, { threadId: "t1" }] }, "a"],
+          ["Foo/get", { "#ids": { resultOf: "a", name: "Core/echo", path: "/list/*/threadId" } }, "b"],
+          ["Foo/get", { ids: ["x", "y", "x", "x"] }, "c"],
+          ["Foo/get", { ids: null }, "d"],
+        ],
+      },
+      { ...ctx, methods: { ...ctx.methods, "Foo/get": get } },
+    );
+
+    expect(seen).toEqual([["t1", "t2"], ["x", "y"], null]);
+    expect(res.methodResponses[2]![1]).toEqual({ list: [], notFound: ["x", "y"] });
+  });
+
+  it("counts a repeated id once against maxObjectsInGet", async () => {
+    const res = await dispatch(
+      { using: [CORE], methodCalls: [["Foo/get", { ids: ["x", "x", "y"] }, "a"]] },
+      { ...ctx, maxObjectsInGet: 2, methods: { "Foo/get": async () => ({ list: [], notFound: [] }) } },
+    );
+
+    expect(res.methodResponses[0]![0]).toBe("Foo/get");
+  });
+
+  it("leaves the ids of a /set or /query call as sent", async () => {
+    const res = await dispatch(
+      { using: [CORE], methodCalls: [["Core/echo", { ids: ["x", "x"] }, "a"]] },
+      ctx,
+    );
+
+    expect(res.methodResponses[0]![1]).toEqual({ ids: ["x", "x"] });
+  });
+
   it("reports a broken reference as an error on that call alone", async () => {
     const out = await dispatch(
       {
