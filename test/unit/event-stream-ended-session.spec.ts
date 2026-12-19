@@ -111,7 +111,11 @@ describe("an event stream of a session that ends", () => {
     imap.users["xia@test.local"] = ["pw-1", "pw-2"];
     const first = await login("xia@test.local", "pw-1");
     const streamFirst = openStream(`Bearer ${first.token}`);
-    await settle();
+    // Long enough for the worker's connect-time state change to have gone out.
+    await settle(1500);
+    // Only what reaches the stream once the generation moved counts: before that it is a live
+    // session, and may get the states its IDLE worker bumps when it connects.
+    const before = streamFirst.text.length;
     // The stored credentials can't be opened any more (another vault key wrote them): the next
     // sign-in replaces them at once, without a check, and the generation moves.
     const { Store } = await import("../../src/state/store.js");
@@ -129,7 +133,7 @@ describe("an event stream of a session that ends", () => {
     streamFirst.close();
     streamSecond.close();
     expect(streamFirst.ended).toBe(true);
-    expect(streamFirst.text).not.toContain("event: state");
+    expect(streamFirst.text.slice(before)).not.toContain("event: state");
     expect(streamSecond.ended).toBe(false);
     expect(streamSecond.text).toContain("event: state");
   }, 30_000);

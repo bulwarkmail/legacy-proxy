@@ -56,6 +56,10 @@ export class PushIdleManager {
   private workers = new Map<number, Worker>();
   // Accounts whose last event stream closed less than STREAM_GRACE_MS ago.
   private lingering = new Map<number, NodeJS.Timeout>();
+  // INBOX as the last connection of each account opened it. Mail that lands
+  // while no worker watches moves nothing here, so a connection that finds
+  // INBOX otherwise than its predecessor left it bumps the states itself.
+  private inboxSeen = new Map<number, string>();
 
   constructor(
     private cfg: AppConfig,
@@ -244,7 +248,8 @@ export class PushIdleManager {
     // Open INBOX. imapflow returns a lock that other ops would normally need;
     // we hold it for the lifetime of the connection so IDLE never gets
     // interrupted by a mid-flight FETCH on this socket.
-    await client.mailboxOpen("INBOX");
+    const inbox = await client.mailboxOpen("INBOX");
+    this.noteInbox(account.id, inbox);
 
     worker.client = client;
     worker.backoffMs = RECONNECT_MIN_MS;
@@ -254,6 +259,22 @@ export class PushIdleManager {
     // connection is otherwise quiet, but we explicitly cycle it before the
     // RFC 2177 30-minute server-side timeout would kill us.
     this.scheduleIdleRefresh(account, worker);
+  }
+
+  // Nobody watched INBOX before this connection (first since start-up) or it
+  // moved since the last one: whatever happened in between never reached the
+  // change log. Bumping drops the log, so `Email/changes` from an older state
+  // answers `cannotCalculateChanges` and the client reloads its lists, instead
+  // of an empty diff that would keep a stale list forever.
+  private noteInbox(accountId: number, inbox: unknown): void {
+    const m = (inbox ?? {}) as { uidValidity?: unknown; uidNext?: unknown; highestModseq?: unknown; exists?: unknown };
+    const seen = [m.uidValidity, m.uidNext, m.highestModseq, m.exists].map((v) => String(v ?? "")).join(":");
+    const before = this.inboxSeen.get(accountId);
+    this.inboxSeen.set(accountId, seen);
+    if (before === seen) return;
+    log.info({ accountId, first: before === undefined }, "idle: INBOX moved while unwatched; bumping states");
+    this.store.bumpState(accountId, "email");
+    this.store.bumpState(accountId, "mailbox");
   }
 
   private scheduleIdleRefresh(account: AccountRow, worker: Worker): void {
