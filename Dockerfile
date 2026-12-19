@@ -11,9 +11,12 @@ WORKDIR /app
 ENV NODE_ENV=production \
     DATA_DIR=/data \
     PORT=8080
+# Fixed ids: auto-assigned ones depend on the system users of the base image
+# (busybox 1.38.0-r13 adds klogd, 100/101), so a rebuild could move the proxy
+# user and leave an existing /data unreadable.
 RUN apk add --no-cache sqlite-libs tini \
- && addgroup -S proxy \
- && adduser -S proxy -G proxy \
+ && addgroup -S -g 10001 proxy \
+ && adduser -S -u 10001 -G proxy proxy \
  && mkdir -p /data \
  && chown -R proxy:proxy /data
 COPY package.json package-lock.json* ./
