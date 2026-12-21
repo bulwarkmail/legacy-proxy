@@ -62,24 +62,38 @@ export function compileFilter(filter: Filter, opts: CompileOpts = {}): ImapSearc
   return compileLeaf(filter as FilterCondition, opts);
 }
 
-// `Object.assign({}, ...parts)` clobbers earlier keys; that's wrong when two
-// AND branches both contribute (say) `gmraw` — the second wins and the first
-// is dropped. Combine duplicate scalar keys into a single space-joined string,
-// which is how Gmail X-GM-RAW expects multiple terms anded together.
+// ImapFlow ANDs distinct keys. Repeated keys need an explicit conjunction
+// because a SearchObject can hold only one value per key.
+function allOf(terms: ImapSearch[]): ImapSearch {
+  return { not: { or: terms.map((term) => ({ not: term })) } };
+}
+
 function mergeAnd(parts: ImapSearch[]): ImapSearch {
   const out: ImapSearch = {};
-  for (const p of parts) {
-    for (const [k, v] of Object.entries(p)) {
-      if (k === "gmraw" && typeof out[k] === "string" && typeof v === "string") {
-        out[k] = `${out[k]} ${v}`;
-      } else if (out[k] !== undefined && Array.isArray(out[k]) && Array.isArray(v)) {
-        out[k] = [...(out[k] as unknown[]), ...v];
-      } else {
-        out[k] = v;
+  const values = new Map<string, unknown[]>();
+  for (const part of parts) {
+    for (const [key, value] of Object.entries(part)) {
+      if (key === "gmraw" && typeof value === "string") {
+        appendGmRaw(out, value);
+        continue;
       }
+      const group = values.get(key);
+      if (group) group.push(value);
+      else values.set(key, [value]);
     }
   }
-  return out;
+  const repeated: ImapSearch[] = [];
+  for (const [key, group] of values) {
+    if (group.length === 1) out[key] = group[0];
+    else for (const value of group) repeated.push({ [key]: value });
+  }
+  if (!repeated.length) return out;
+  // The conjunction itself occupies the NOT key.
+  if (out.not) {
+    repeated.push({ not: out.not });
+    delete out.not;
+  }
+  return { ...out, ...allOf(repeated) };
 }
 
 function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
@@ -96,27 +110,22 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
   if (c.hasKeyword) applyKeywordSearch(out, c.hasKeyword, true);
   if (c.notKeyword) applyKeywordSearch(out, c.notKeyword, false);
   if (c.text) {
-    if (gmail) {
-      // Gmail's X-GM-RAW understands the same operators its web UI does;
-      // the user's typed terms go through verbatim and hit the index.
-      out.gmraw = quoteGmail(c.text);
-    } else {
-      // JMAP `text` matches across from/to/cc/bcc/subject/body — IMAP TEXT,
-      // not BODY. Multi-word queries become per-token TEXT criteria ANDed
-      // together; otherwise the server hunts for the literal string (incl.
-      // spaces and *), scans the whole mailbox, and returns nothing.
-      Object.assign(out, compileTextTokens(c.text));
+    // Bulwark sends each quoted phrase as its own condition, while bare
+    // words share a condition and may occur anywhere in the message.
+    const terms = searchTerms(c.text, gmail);
+    if (terms.length) {
+      if (gmail) out.gmraw = terms.map(quoteGmail).join(" ");
+      else if (terms.length === 1) out.text = terms[0];
+      else Object.assign(out, allOf(terms.map((text) => ({ text }))));
     }
   }
-  if (c.from) gmail ? appendGmRaw(out, `from:${quoteGmail(c.from)}`) : (out.from = c.from);
-  if (c.to) gmail ? appendGmRaw(out, `to:${quoteGmail(c.to)}`) : (out.to = c.to);
-  if (c.cc) gmail ? appendGmRaw(out, `cc:${quoteGmail(c.cc)}`) : (out.cc = c.cc);
-  if (c.bcc) gmail ? appendGmRaw(out, `bcc:${quoteGmail(c.bcc)}`) : (out.bcc = c.bcc);
-  if (c.subject)
-    gmail
-      ? appendGmRaw(out, `subject:${quoteGmail(c.subject)}`)
-      : (out.subject = c.subject);
-  if (c.body) gmail ? appendGmRaw(out, quoteGmail(c.body)) : (out.body = c.body);
+  for (const field of ["from", "to", "cc", "bcc", "subject", "body"] as const) {
+    const value = c[field];
+    if (!value) continue;
+    const term = unquote(value) ?? value;
+    if (gmail) appendGmRaw(out, (field === "body" ? "" : field + ":") + quoteGmail(term));
+    else out[field] = term;
+  }
   if (c.header) {
     const [name, value] = c.header;
     out.header = { [name]: value ?? "" };
@@ -157,24 +166,23 @@ function applyKeywordSearch(out: ImapSearch, keyword: string, has: boolean): voi
   else out.unKeyword = keywordToFlag(keyword);
 }
 
-// Wrap a value in quotes if it contains whitespace or Gmail operator chars.
-// Gmail accepts `"foo bar"` literally; bare strings work for single tokens.
-function quoteGmail(s: string): string {
-  if (/[\s":()]/.test(s)) {
-    return `"${s.replace(/"/g, '\\"')}"`;
-  }
-  return s;
+// Strip only a matching pair around the whole condition.
+function unquote(s: string): string | undefined {
+  return /^"([^"]+)"$/.exec(s.trim())?.[1];
 }
 
-function compileTextTokens(s: string): ImapSearch {
-  // IMAP SEARCH does substring matching with no wildcard support; `*` and `?`
-  // are sent literally and never match. Strip them and split on whitespace so
-  // each remaining token becomes its own TEXT criterion.
-  const tokens = s.split(/\s+/).map((t) => t.replace(/[*?]/g, "")).filter(Boolean);
-  if (tokens.length === 0) return {};
-  if (tokens.length === 1) return { text: tokens[0] };
-  // A SearchObject can only carry one `text` key, so we can't AND multiple TEXT
-  // criteria directly. De Morgan: A ∧ B ∧ … = ¬(¬A ∨ ¬B ∨ …), which imapflow's
-  // not/or compiler emits correctly.
-  return { not: { or: tokens.map((t) => ({ not: { text: t } })) } };
+function searchTerms(s: string, gmail: boolean): string[] {
+  const phrase = unquote(s);
+  if (phrase) return [phrase];
+  if (gmail) return s.split(/\s+/).filter(Boolean);
+  // IMAP TEXT matches substrings and would search for wildcards literally.
+  return s.split(/\s+/).map((word) => word.replace(/[*?]/g, "")).filter(Boolean);
+}
+
+// Keep words from the input literal in Gmail's query language.
+function quoteGmail(s: string): string {
+  if (/[\s":(){}\\]|^[-+]|^(OR|AROUND)$/.test(s)) {
+    return '"' + s.replace(/["\\]/g, "\\$&") + '"';
+  }
+  return s;
 }
