@@ -301,6 +301,10 @@ export async function refreshMailboxCounts(
         .get(idx, account.id) as { id: number; name: string } | undefined;
       if (!row) continue;
       const st = await client.status(row.name, { messages: true, unseen: true });
+      if (st === false) {
+        invalidateListCache(account.id);
+        return;
+      }
       const total = st.messages ?? 0;
       const unread = st.unseen ?? 0;
       updateCounts.run(total, unread, idx, account.id);
