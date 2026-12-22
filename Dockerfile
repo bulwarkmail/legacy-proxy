@@ -14,7 +14,10 @@ ENV NODE_ENV=production \
 # Fixed ids: auto-assigned ones depend on the system users of the base image
 # (busybox 1.38.0-r13 adds klogd, 100/101), so a rebuild could move the proxy
 # user and leave an existing /data unreadable.
-RUN apk add --no-cache sqlite-libs tini \
+# apk upgrade picks up Alpine security fixes published since the node base
+# image was built.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache sqlite-libs tini \
  && addgroup -S -g 10001 proxy \
  && adduser -S -u 10001 -G proxy proxy \
  && mkdir -p /data \
