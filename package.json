@@ -32,7 +32,7 @@
     "fastify": "^5.1.0",
     "google-auth-library": "^11.0.2",
     "imapflow": "^2.15.0",
-    "libqp": "^2.1.1",
+    "libqp": "^3.0.2",
     "mailparser": "^3.15.5",
     "nodemailer": "^10.6.7",
     "pino": "^9.5.0"
