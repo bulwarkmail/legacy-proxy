@@ -31,7 +31,7 @@
     "better-sqlite3": "^11.5.0",
     "fastify": "^5.1.0",
     "google-auth-library": "^11.0.2",
-    "imapflow": "^2.15.0",
+    "imapflow": "^2.15.1",
     "libqp": "^2.1.1",
     "mailparser": "^3.15.5",
     "nodemailer": "^10.6.7",
