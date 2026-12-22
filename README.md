@@ -1269,11 +1269,8 @@ Windows mounts), the proxy logs one warning naming the files and starts anyway;
 restrict access to `DATA_DIR` there in another way. On Windows the folder's
 permissions decide.
 
-In the Docker image the proxy runs as `proxy`, uid and gid 10001. A `DATA_DIR`
-created by an earlier image belongs to the ids that image picked (uid 100 and
-gid 101 so far): give it to the new user once, before starting the new image,
-e.g. `docker run --rm -v <volume>:/data alpine chown -R 10001:10001 /data`, or
-`chown -R 10001:10001 ./data` for a bind mount.
+In the Docker image the proxy runs as `proxy`, uid 100 and gid 101, in every
+version. A `DATA_DIR` you create or restore yourself has to belong to these ids.
 
 Protect `DATA_DIR` and its backups anyway, because not everything in them is
 sealed.

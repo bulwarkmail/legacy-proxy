@@ -11,15 +11,18 @@ WORKDIR /app
 ENV NODE_ENV=production \
     DATA_DIR=/data \
     PORT=8080
-# Fixed ids: auto-assigned ones depend on the system users of the base image
-# (busybox 1.38.0-r13 adds klogd, 100/101), so a rebuild could move the proxy
-# user and leave an existing /data unreadable.
 # apk upgrade picks up Alpine security fixes published since the node base
 # image was built.
+# The proxy keeps uid 100 and gid 101, the ids every released image has used
+# and existing /data volumes belong to. busybox 1.38.0-r13 and later give them
+# to klogd, a user nothing here runs as, so that one goes first. The build
+# fails if anything else holds one of the two ids.
 RUN apk upgrade --no-cache \
  && apk add --no-cache sqlite-libs tini \
- && addgroup -S -g 10001 proxy \
- && adduser -S -u 10001 -G proxy proxy \
+ && if getent passwd klogd >/dev/null; then deluser klogd; fi \
+ && if getent group klogd >/dev/null; then delgroup klogd; fi \
+ && addgroup -S -g 101 proxy \
+ && adduser -S -D -H -u 100 -G proxy proxy \
  && mkdir -p /data \
  && chown -R proxy:proxy /data
 COPY package.json package-lock.json* ./
