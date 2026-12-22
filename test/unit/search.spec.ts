@@ -108,6 +108,18 @@ describe("Bulwark search terms", () => {
     });
   });
 
+  it("splits a field's bare words like free text, and keeps its phrases together", () => {
+    expect(compileFilter({ subject: "project plan" }, gmail)).toEqual({ gmraw: "subject:project subject:plan" });
+    expect(compileFilter({ body: "project plan" }, gmail)).toEqual({ gmraw: "project plan" });
+    expect(compileFilter({ subject: "invo*" })).toEqual({ subject: "invo" });
+    expect(compileFilter({ subject: "project plan", from: "Alice Smith" })).toEqual({
+      not: { or: [
+        { not: { from: "Alice" } }, { not: { from: "Smith" } },
+        { not: { subject: "project" } }, { not: { subject: "plan" } },
+      ] },
+    });
+  });
+
   it("keeps repeated subject conditions separate", () => {
     expect(compileFilter({ operator: "AND", conditions: [
       { subject: '"project plan"' }, { subject: "draft" },

@@ -109,23 +109,24 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
   // keywords still go through KEYWORD/UNKEYWORD.
   if (c.hasKeyword) applyKeywordSearch(out, c.hasKeyword, true);
   if (c.notKeyword) applyKeywordSearch(out, c.notKeyword, false);
-  if (c.text) {
-    // Bulwark sends each quoted phrase as its own condition, while bare
-    // words share a condition and may occur anywhere in the message.
-    const terms = searchTerms(c.text, gmail);
-    if (terms.length) {
-      if (gmail) out.gmraw = terms.map(quoteGmail).join(" ");
-      else if (terms.length === 1) out.text = terms[0];
-      else Object.assign(out, allOf(terms.map((text) => ({ text }))));
-    }
-  }
-  for (const field of ["from", "to", "cc", "bcc", "subject", "body"] as const) {
+  // Bulwark sends each quoted phrase and each `word*` as a condition of its
+  // own, while bare words share one and may occur anywhere, in any order. The
+  // address, subject and body fields follow the same rules as `text`.
+  const conjunctions: ImapSearch[] = [];
+  for (const field of ["text", "from", "to", "cc", "bcc", "subject", "body"] as const) {
     const value = c[field];
     if (!value) continue;
-    const term = unquote(value) ?? value;
-    if (gmail) appendGmRaw(out, (field === "body" ? "" : field + ":") + quoteGmail(term));
-    else out[field] = term;
+    const terms = searchTerms(value, gmail);
+    if (gmail) {
+      const prefix = field === "text" || field === "body" ? "" : `${field}:`;
+      for (const term of terms) appendGmRaw(out, prefix + quoteGmail(term));
+    } else if (terms.length === 1) {
+      out[field] = terms[0];
+    } else {
+      conjunctions.push(...terms.map((term) => ({ [field]: term })));
+    }
   }
+  if (conjunctions.length) Object.assign(out, allOf(conjunctions));
   if (c.header) {
     const [name, value] = c.header;
     out.header = { [name]: value ?? "" };
@@ -175,7 +176,7 @@ function searchTerms(s: string, gmail: boolean): string[] {
   const phrase = unquote(s);
   if (phrase) return [phrase];
   if (gmail) return s.split(/\s+/).filter(Boolean);
-  // IMAP TEXT matches substrings and would search for wildcards literally.
+  // IMAP SEARCH matches substrings and would search for wildcards literally.
   return s.split(/\s+/).map((word) => word.replace(/[*?]/g, "")).filter(Boolean);
 }
 
