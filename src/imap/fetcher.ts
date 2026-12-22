@@ -1,8 +1,5 @@
 import type { FetchMessageObject, ImapFlow } from "imapflow";
-// libqp ships no types; we only use `decode(string) => Buffer`.
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-expect-error no declaration file
-import libqp from "libqp";
+import { decode as decodeQuotedPrintable } from "libqp";
 import { selectBodies, structureToBodyParts, type EmailBodyPart } from "../mapping/structure.js";
 import { flagsToKeywords } from "../mapping/flags.js";
 import { encodeBlobId, encodeEmailId, encodeMailboxId } from "../mapping/ids.js";
@@ -94,7 +91,7 @@ function decodeTransferEncoding(buf: Buffer, encoding: string | null): Buffer {
   const enc = (encoding ?? "").toLowerCase();
   if (enc === "quoted-printable") {
     try {
-      return libqp.decode(buf.toString("binary"));
+      return decodeQuotedPrintable(buf.toString("binary"));
     } catch {
       return buf;
     }
