@@ -119,10 +119,10 @@ const client = {
 export const rcpts = () =>
   smtpLines.filter((l) => /^RCPT TO:/i.test(l)).map((l) => l.replace(/^RCPT TO:<(.*?)>.*$/i, "$1"));
 export const mailFroms = () => smtpLines.filter((l) => /^MAIL FROM:/i.test(l));
-export const send = (envelope?: Record<string, unknown>) =>
+export const send = (envelope?: Record<string, unknown>, imap = client) =>
   emailSubmissionSet(
     { accountId: String(account.id), create: { s: { emailId, ...(envelope ? { envelope } : {}) } } },
-    { cfg, account, client, store },
+    { cfg, account, client: imap, store },
   );
 
 export type Addr = { name?: string; email: string };

@@ -50,6 +50,7 @@ function fakeServer(folders: Record<string, Folder>) {
   const searched: string[] = [];
   let held: Promise<void> = Promise.resolve();
   const client = {
+    enabled: new Set<string>(),
     mailbox: false as unknown,
     list: async () =>
       Object.entries(folders).map(([p, f]) => ({
