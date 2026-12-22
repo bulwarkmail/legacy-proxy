@@ -156,7 +156,15 @@ async function cachedSearch(
     return cached.uids;
   }
   if (wasOpen) await client.noop();
-  const searchResult = await client.search(imapFilter, { uid: true });
+  let searchResult;
+  try {
+    searchResult = await client.search(imapFilter, { uid: true });
+  } catch (e) {
+    // An OR or NOT over a condition IMAP can't express (hasAttachment, a text
+    // of wildcards only) leaves the operator without an operand.
+    if ((e as { code?: unknown }).code === "InvalidSearchQuery") throw unsupportedFilter((e as Error).message);
+    throw e;
+  }
   const uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
   onSearched?.(uids);
   searchCache.set(cacheKey, {
@@ -1561,7 +1569,7 @@ async function applyEmailDestroysBatched(
     const uids = g.entries.map((e) => e.uid);
     try {
       await withMailbox(ctx.client, g.mbox.name, async () => {
-        await ctx.client.messageDelete(uids, { uid: true });
+        await deleteMessages(ctx.client, uids);
       });
       ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
       for (const e of g.entries) out.destroyed.push(e.id);
@@ -1787,6 +1795,14 @@ async function applyEmailCreate(
   };
 }
 
+// imapflow answers false both when the server refused the STORE or EXPUNGE and
+// when the folder is empty, where the messages are gone already.
+async function deleteMessages(client: ImapFlow, uids: number[]): Promise<void> {
+  const deleted = await client.messageDelete(uids, { uid: true });
+  const exists = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : null;
+  if (deleted === false && exists !== 0) throw new JmapError("serverFail", "the mail server refused to delete the message");
+}
+
 async function applyEmailDestroy(
   id: string,
   ctx: MailCtx,
@@ -1796,7 +1812,7 @@ async function applyEmailDestroy(
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
   await withMailbox(ctx.client, mbox.name, async () => {
-    await ctx.client.messageDelete(`${parts.uid}`, { uid: true });
+    await deleteMessages(ctx.client, [parts.uid]);
   });
 }
 
