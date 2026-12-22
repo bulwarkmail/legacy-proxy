@@ -48,7 +48,7 @@ describe("Email/query filter compiler", () => {
   });
   it("routes Gmail text through X-GM-RAW", () => {
     expect(compileFilter({ text: "tax 2024" }, { dialect: "gmail" })).toEqual({
-      gmraw: '"tax 2024"',
+      gmraw: 'tax 2024',
     });
   });
   it("combines Gmail header criteria into a single X-GM-RAW query", () => {
@@ -69,5 +69,60 @@ describe("Email/query filter compiler", () => {
     expect(compileFilter({ hasAttachment: false }, { dialect: "gmail" })).toEqual({
       gmraw: "-has:attachment",
     });
+  });
+});
+
+describe("Bulwark search terms", () => {
+  const gmail = { dialect: "gmail" } as const;
+
+  it("keeps an explicitly quoted phrase as one term, without searching for the quotes", () => {
+    expect(compileFilter({ text: '"annual report"' })).toEqual({ text: "annual report" });
+    expect(compileFilter({ text: '"annual report"' }, gmail)).toEqual({ gmraw: '"annual report"' });
+    expect(compileFilter({ subject: '"annual report"' })).toEqual({ subject: "annual report" });
+    expect(compileFilter({ subject: '"annual report"' }, gmail)).toEqual({ gmraw: 'subject:"annual report"' });
+  });
+
+  it("keeps Gmail operators literal when splitting plain text", () => {
+    expect(compileFilter({ text: "report OR from:alice -draft" }, gmail)).toEqual({
+      gmraw: 'report "OR" "from:alice" "-draft"',
+    });
+  });
+
+  it("retains each text condition regardless of the order of a prefix and a word", () => {
+    for (const [a, b] of [["invo*", "paid"], ["paid", "invo*"]] as const) {
+      const filter = { operator: "AND" as const, conditions: [{ text: a }, { text: b }, { notKeyword: "$seen" }] };
+      expect(compileFilter(filter)).toEqual({
+        unseen: true,
+        not: { or: [a, b].map(word => ({ not: { text: word.replace("*", "") } })) },
+      });
+    }
+  });
+
+  it("combines a phrase, a multi-word condition and a folder exclusion", () => {
+    const filter = { operator: "AND" as const, conditions: [
+      { text: '"annual report"' }, { text: "tax paid" }, { inMailboxOtherThan: ["trash"] },
+    ] };
+    expect(compileFilter(filter, gmail)).toEqual({ gmraw: '"annual report" tax paid' });
+    expect(compileFilter(filter)).toEqual({
+      text: "annual report", not: { or: [{ not: { text: "tax" } }, { not: { text: "paid" } }] },
+    });
+  });
+
+  it("keeps repeated subject conditions separate", () => {
+    expect(compileFilter({ operator: "AND", conditions: [
+      { subject: '"project plan"' }, { subject: "draft" },
+    ] })).toEqual({ not: { or: [{ not: { subject: "project plan" } }, { not: { subject: "draft" } }] } });
+  });
+});
+
+it("preserves an existing NOT alongside repeated text criteria", () => {
+  expect(compileFilter({ operator: "AND", conditions: [
+    { text: "one" }, { text: "two" }, { text: "three four" },
+  ] })).toEqual({
+    not: { or: [
+      { not: { text: "one" } },
+      { not: { text: "two" } },
+      { not: { not: { or: [{ not: { text: "three" } }, { not: { text: "four" } }] } } },
+    ] },
   });
 });
