@@ -1267,8 +1267,16 @@ the proxy's user only (mode 0600): they are created that way and set to it at
 every start. Where the volume doesn't support file modes (some network or
 Windows mounts), the proxy logs one warning naming the files and starts anyway;
 restrict access to `DATA_DIR` there in another way. On Windows the folder's
-permissions decide. Protect `DATA_DIR` and its backups anyway, because not
-everything in them is sealed.
+permissions decide.
+
+In the Docker image the proxy runs as `proxy`, uid and gid 10001. A `DATA_DIR`
+created by an earlier image belongs to the ids that image picked (uid 100 and
+gid 101 so far): give it to the new user once, before starting the new image,
+e.g. `docker run --rm -v <volume>:/data alpine chown -R 10001:10001 /data`, or
+`chown -R 10001:10001 ./data` for a bind mount.
+
+Protect `DATA_DIR` and its backups anyway, because not everything in them is
+sealed.
 
 Sealed with AES-256-GCM: the stored mail credentials of each IMAP account, and on
 the Gmail bridge the Google grant, the cache and uploaded files. Each table has a
