@@ -1,12 +1,12 @@
-FROM node:22-alpine AS build
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 WORKDIR /app
 RUN apk add --no-cache python3 make g++ sqlite-dev
-COPY package.json package-lock.json* tsconfig.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --no-audit --no-fund
 COPY src ./src
 RUN npx tsc -p tsconfig.json
 
-FROM node:22-alpine AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     DATA_DIR=/data \
@@ -25,11 +25,11 @@ RUN apk upgrade --no-cache \
  && adduser -S -D -H -u 100 -G proxy proxy \
  && mkdir -p /data /run/legacy-proxy \
  && chown -R proxy:proxy /data /run/legacy-proxy
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 # npm/corepack/yarn are dropped once the deps are installed: the runtime
 # only needs node, and they carry their own vulnerable bundled deps.
 RUN apk add --no-cache --virtual .build python3 make g++ sqlite-dev \
- && npm install --omit=dev --no-audit --no-fund \
+ && npm ci --omit=dev --no-audit --no-fund \
  && apk del .build \
  && npm cache clean --force \
  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
