@@ -330,9 +330,9 @@ export async function readVacation(client: SieveClient, forWrite = false): Promi
     return { ...BLANK, isEnabled: active };
   }
   return {
-    // A script that does not hold the slot answers when it carries the
-    // action and something that runs includes it.
-    isEnabled: active || (carriesAction(body) && (await runsIncluded(client, ours.name))),
+    // The script answers when it carries the action, and holds the slot or
+    // something that runs includes it.
+    isEnabled: carriesAction(body) && (active || (await runsIncluded(client, ours.name))),
     subject: readMarker(body, "subject"),
     textBody: readMarker(body, "text"),
     htmlBody: readMarker(body, "html"),

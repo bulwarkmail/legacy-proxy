@@ -237,6 +237,8 @@ describe("SieveScript state", () => {
     const after = await vacationGet({ accountId }, ctx);
     expect(after.list[0]).toMatchObject({ isEnabled: true, textBody: "Away." });
     expect(after.state).not.toBe(before.state);
+    expect(fake.active).toBe("vacation");
+    expect(fake.scripts.get("vacation")).toMatch(/^vacation :days 1 "Away\."/m);
 
     // A write that leaves the active script alone leaves the response alone.
     await set({ create: { c1: { name: "other", blobId: upload(FILTERS) } } });
@@ -729,6 +731,16 @@ describe("the responder's script", () => {
     await set({ update: { [await idOf("filters")]: { name: "rules" } } });
     await vacation({ isEnabled: false });
     expect(fake.active).toBe("rules");
+  });
+
+  it("reads as off in the active slot without the action, and is switched on by its activation", async () => {
+    fake.scripts.set("vacation", responder("disabled", "Away"));
+    fake.active = "vacation";
+    expect(await stored()).toMatchObject({ isEnabled: false, textBody: "Away" });
+    await set({ onSuccessActivateScript: await idOf("vacation") });
+    expect(fake.active).toBe("vacation");
+    expect(fake.scripts.get("vacation")).toMatch(/^vacation :days 1 "Away"/m);
+    expect(await stored()).toMatchObject({ isEnabled: true, textBody: "Away" });
   });
 
   it("is read under its old name without being moved", async () => {

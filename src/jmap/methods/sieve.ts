@@ -15,7 +15,8 @@
 // Which script is the active one is ../../sieve/scripts.ts's to say. Where
 // the server offers `include`, the responder's script is never it: the
 // responder runs beside the active script, and activating its script
-// switches the responder on without deactivating any other.
+// switches the responder on without deactivating any other. Elsewhere it
+// takes the active script's place, switched on as well.
 
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
@@ -645,13 +646,18 @@ async function setInTurn(args: SetArgs, ctx: SieveCtx): Promise<SetResponse> {
         active = null;
         changed = switched = true;
       }
-      if (target?.responder && canInclude(c)) {
-        // The responder runs beside the active script: nothing is
-        // deactivated, and its script, written anew, has another blobId.
+      if (target?.responder) {
+        // Its script, written anew, has another blobId. Where the server
+        // offers `include` it runs beside the active script, and nothing is
+        // deactivated.
         if (await switchResponderOn(c)) {
+          changed = switched = true;
           const id = ids.get(target.name)!;
           (out.updated ??= {})[id] = { ...(out.updated?.[id] ?? {}), blobId: blobIdOf(id, await bodyOf(c, target.stored)) };
-          changed = switched = true;
+          if (!canInclude(c) && target !== active) {
+            if (active !== null) report(active, false);
+            report(target, true);
+          }
         }
       } else if (target !== null && target !== active) {
         await activateScript(c, target.stored);
