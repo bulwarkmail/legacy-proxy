@@ -327,6 +327,19 @@ describe("participant details", () => {
   });
 });
 
+describe("quote marks in names", () => {
+  it.each([['Tom 5"', "Tom 5'"], ['Robert "Bob" Smith', "Robert 'Bob' Smith"], ['Smith, Robert "Bob"', "Smith, Robert 'Bob'"]])("keeps the participant %s", (name, read) => {
+    const ics = eventToIcal({
+      uid: "q", start: "2026-10-28T11:00:00", timeZone: "Etc/UTC", duration: "PT1H",
+      participants: { a: { name, email: "tom@example.org", roles: { attendee: true } } },
+      virtualLocations: { v: { uri: "https://meet.example/1", name } },
+    });
+    const ev = icalToEvent(ics, "e", "c")!;
+    expect(Object.values(ev.participants as object)).toMatchObject([{ name: read, email: "tom@example.org" }]);
+    expect(Object.values(ev.virtualLocations as object)).toMatchObject([{ name: read, uri: "https://meet.example/1" }]);
+  });
+});
+
 describe("overrides that differ only in what the master also has", () => {
   const accepted = [
     "BEGIN:VCALENDAR",

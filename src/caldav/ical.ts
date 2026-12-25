@@ -888,6 +888,8 @@ function rawLine(p: ParsedLine): string {
   return `${p.name}${params}:${p.value}`;
 }
 
+/** A parameter value as written. RFC 5545 §3.2 has no way to put a double quote in one. */
 function quoteParam(v: string): string {
-  return /[:;,]/.test(v) ? `"${v.replace(/"/g, "")}"` : v;
+  const s = v.replace(/"/g, "'");
+  return /[:;,]/.test(s) ? `"${s}"` : s;
 }
