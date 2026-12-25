@@ -99,10 +99,29 @@ for _ in $(seq 1 20); do
 done
 check "and arrives" 1 "${got}"
 
-# Pointing the server elsewhere must not take the stored passwords along.
-moved="$(api GET /servers | jq -c '.servers[0] | .imap.host = "wrong-name.example.test"')"
-check "a new host is announced as signing people out" 2 "$(api POST /servers/mail-example-test/preview "${moved}" | jq -r .signedOut)"
-check "and does" "2 0" "$(api PUT /servers/mail-example-test "${moved}" | jq -r .signedOut) $(api GET /servers | jq -r '.servers[0].accounts')"
+# Changing the server signs people out, and nothing they made here is lost.
+IDENTITIES="{${USING},\"methodCalls\":[[\"Identity/get\",{\"accountId\":\"${me}\"},\"0\"],[\"Mailbox/get\",{\"accountId\":\"${me}\"},\"1\"],[\"Email/query\",{\"accountId\":\"${me}\"},\"2\"]]}"
+jmap anna@example.test "{${USING},\"methodCalls\":[[\"Identity/set\",{\"accountId\":\"${me}\",\"update\":{\"${identity}\":{\"textSignature\":\"Anna\"}},\"create\":{\"a\":{\"name\":\"Shop\",\"email\":\"shop@example.test\",\"textSignature\":\"The shop\"}}},\"0\"]]}" >/dev/null
+made() { jmap anna@example.test "${IDENTITIES}" | jq -c '[[.methodResponses[0][1].list[] | [.id, .email, .textSignature]], [.methodResponses[1][1].list[].id], .methodResponses[2][1].ids]'; }
+before="$(made)"
+check "an identity and two signatures are there" '[["anna@example.test","Anna"],["shop@example.test","The shop"]]' "$(jq -c '[.[0][] | .[1:]]' <<<"${before}")"
+saved="$(api GET /servers | jq -c '.servers[0]')"
+change() { # change <what> <jq filter>
+  local next; next="$(jq -c "$2" <<<"${saved}")"
+  check "$1: the API says how many are signed out" 2 "$(api POST /servers/mail-example-test/preview "${next}" | jq -r .signedOut)"
+  check "$1: they are, and keep their accounts" "2 2" "$(api PUT /servers/mail-example-test "${next}" | jq -r .signedOut) $(api GET /servers | jq -r '.servers[0].accounts')"
+}
+again() { # again <what>: everybody signs in again and finds everything
+  check "$1: identities, signatures, folders and mails are the same" "${before}" "$(made)"
+  jmap ben@example.test "{${USING},\"methodCalls\":[]}" >/dev/null
+}
+change "another port for sending" '.smtp.port = 587 | .smtp.security = "starttls"'
+again "another port for sending"
+change "another port for reading" '.smtp.port = 587 | .smtp.security = "starttls" | .imap.port = 143 | .imap.security = "starttls"'
+again "another port for reading"
+change "another host" '.smtp.port = 587 | .smtp.security = "starttls" | .imap.host = "wrong-name.example.test"'
+check "no stored login reaches a host with a wrong certificate" "tls_name" "$(api POST /check '{}' | jq -r '.servers[0].services[0].code')"
+moved="${saved}"
 check "a metadata address is refused" "imap.host address_blocked" \
   "$(api PUT /servers/mail-example-test "$(jq -c '.imap.host = "169.254.169.254"' <<<"${moved}")" | jq -r '.error.fields[0] | "\(.field) \(.code)"')"
 echo "all good${KEEP:+, still running at ${URL}}"
