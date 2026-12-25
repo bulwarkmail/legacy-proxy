@@ -70,7 +70,7 @@ type Parsed = {
 async function parseRaw(raw: Buffer): Promise<Parsed> {
   const id = `Uparse${++serial}`;
   store.putUpload({ id, accountId: account.id, ctype: "message/rfc822", body: raw });
-  const res = await emailParse({ accountId: String(account.id), blobIds: [id] }, { account, store });
+  const res = await emailParse({ accountId: String(account.id), blobIds: [id] }, { account, store, maxUploadStorage: Infinity });
   expect(Object.keys(res.parsed ?? {}), "the mail was parsed").toEqual([id]);
   return (res.parsed as unknown as Record<string, Parsed>)[id]!;
 }
@@ -144,6 +144,76 @@ describe("Email/parse still returns the bodies", () => {
     const parsed = await parseRaw(Buffer.from(raw));
     expect(parsed.bodyValues?.["1"]?.value).toContain("Plain see https://example.com/");
     expect(parsed.bodyValues?.["2"]?.value).toContain("<p>Rich</p>");
+  });
+});
+
+describe("Email/parse returns the attachments", () => {
+  const raw = Buffer.from(
+    [
+      "From: a@b.example",
+      "Subject: x",
+      "X-Note: kept",
+      'Content-Type: multipart/mixed; boundary="m"',
+      "",
+      "--m",
+      'Content-Type: multipart/related; boundary="r"',
+      "",
+      "--r",
+      "Content-Type: text/html",
+      "",
+      '<p>Hello <img src="cid:logo@b"></p>',
+      "--r",
+      "Content-Type: image/png",
+      "Content-ID: <logo@b>",
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("picture").toString("base64"),
+      "--r--",
+      "--m",
+      'Content-Type: application/pdf; name="bill.pdf"',
+      'Content-Disposition: attachment; filename="bill.pdf"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("the bill").toString("base64"),
+      "--m--",
+      "",
+    ].join("\r\n"),
+  );
+  const properties = ["hasAttachment", "attachments", "preview", "headers", "htmlBody", "bodyValues"];
+
+  async function parseIt(id: string, room: number) {
+    const res = await emailParse(
+      { accountId: String(account.id), blobIds: [id], properties },
+      { account, store, maxUploadStorage: store.uploadBytes(account.id) + room },
+    );
+    return res.parsed[id]!;
+  }
+
+  it("with a blob for each, stored once however often the mail is parsed", async () => {
+    store.putUpload({ id: "Uattached", accountId: account.id, ctype: "message/rfc822", body: raw });
+    const parsed = await parseIt("Uattached", 100);
+    expect(parsed).toMatchObject({ hasAttachment: true, preview: "Hello" });
+    expect(parsed.headers).toContainEqual({ name: "X-Note", value: " kept" });
+    expect(parsed.bodyValues?.["2"]?.value).toContain('src="cid:logo@b"');
+    expect(parsed.attachments).toMatchObject([
+      { type: "image/png", name: null, size: 7, cid: "logo@b", disposition: null },
+      { type: "application/pdf", name: "bill.pdf", size: 8, cid: null, disposition: "attachment" },
+    ]);
+    const stored = parsed.attachments!.map((a) => store.getUpload(a.blobId!, account.id));
+    expect(stored.map((u) => u?.body.toString())).toEqual(["picture", "the bill"]);
+
+    const before = store.uploadBytes(account.id);
+    expect((await parseIt("Uattached", 0)).attachments).toEqual(parsed.attachments);
+    expect(store.uploadBytes(account.id)).toBe(before);
+  });
+
+  it("and names those the upload storage has no room for", async () => {
+    store.putUpload({ id: "Ufull", accountId: account.id, ctype: "message/rfc822", body: raw });
+    const before = store.uploadBytes(account.id);
+    const parsed = await parseIt("Ufull", 0);
+    expect(parsed.hasAttachment).toBe(true);
+    expect(parsed.attachments!.map((a) => [a.name, a.blobId])).toEqual([[null, null], ["bill.pdf", null]]);
+    expect(store.uploadBytes(account.id)).toBe(before);
   });
 });
 

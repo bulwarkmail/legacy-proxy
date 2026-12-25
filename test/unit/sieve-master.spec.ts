@@ -635,7 +635,12 @@ describe("on a server without include", () => {
     expect(fake.active).toBe("filters");
 
     const res = await set({ onSuccessActivateScript: await idOf("vacation") });
-    expect(res.updated).toEqual({ [await idOf("filters")]: { isActive: false }, [await idOf("vacation")]: { isActive: true } });
+    const { id, blobId } = (await scripts()).find((s) => s.name === "vacation")!;
+    expect(res.updated).toEqual({ [await idOf("filters")]: { isActive: false }, [id]: { blobId, isActive: true } });
     expect(fake.active).toBe("vacation");
+    expect(fake.scripts.get("vacation")).toMatch(/^vacation :days 1 "Away\."/m);
+    // The filters get their place back.
+    await vacation({ isEnabled: false });
+    expect(fake.active).toBe("filters");
   });
 });

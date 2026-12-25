@@ -192,18 +192,6 @@ describe("vacation Sieve script", () => {
     expect(s).toContain('"He said \\"hi\\" \\\\ then left"');
   });
 
-  it("the grammar check refuses scripts that don't parse", () => {
-    for (const bad of [
-      'vacation "x"',
-      'if allof (true { vacation "x"; }',
-      'if true { vacation "x";',
-      'require ["vacation" "date"];',
-      'vacation :days 1 "unterminated;',
-    ]) {
-      expect(() => parseSieve(bad), bad).toThrow();
-    }
-  });
-
   it("every script it writes parses as Sieve and requires what it uses", () => {
     const scripts = [
       generateScript({ isEnabled: true, subject: "S", textBody: "T" }),

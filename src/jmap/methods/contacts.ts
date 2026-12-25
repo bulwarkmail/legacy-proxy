@@ -652,7 +652,7 @@ const BOOK_WRITABLE = new Set(["name", "description"]);
 const BOOK_IGNORED = new Set(["isSubscribed", "sortOrder", "isDefault", "color"]);
 
 export async function addressBookSet(
-  args: SetArgs & { onDestroyRemoveContents?: boolean },
+  args: SetArgs & { onDestroyRemoveContents?: boolean; onSuccessSetIsDefault?: string | null },
   ctx: ContactCtx,
 ): Promise<SetResponse<Omit<AddressBookJson, "name">>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
@@ -660,6 +660,11 @@ export async function addressBookSet(
   let books = await client.listAddressBooks();
   const oldState = combinedState(books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
+  // CardDAV has no way to change which address book is the default.
+  const preferred = defaultBook(books);
+  if (args.onSuccessSetIsDefault != null && args.onSuccessSetIsDefault !== (preferred ? bookId(preferred.href) : null)) {
+    throw new JmapError("invalidArguments", "the default address book can't be changed on this server");
+  }
 
   const out: SetResponse<Omit<AddressBookJson, "name">> = {
     accountId: args.accountId,

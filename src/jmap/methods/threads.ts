@@ -16,7 +16,7 @@ import { decodeEmailState, encodeEmailState } from "../../state/states.js";
 import { accountNotFound, cannotCalculateChanges } from "../errors.js";
 import { withMailbox } from "../../imap/client.js";
 import { fetchByUid } from "../../imap/uids.js";
-import { listMailboxes, liveMailboxStatus, type LiveMailboxStatus } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, mailboxesListedAt, type LiveMailboxStatus } from "./mailbox.js";
 import { parseHeaderBlock, computeThreadIdFromHeaders } from "../../imap/headers.js";
 import { THREAD_HEADER_FIELDS, dateMs } from "../../imap/fetcher.js";
 import { log } from "../../util/log.js";
@@ -55,6 +55,7 @@ export interface ThreadCtx {
 
 interface CachedIndex {
   expiresAt: number;
+  builtAt: number;
   emailState: number;
   hasFlags: boolean;
   index: ThreadIndex;
@@ -62,6 +63,8 @@ interface CachedIndex {
 
 const indexCache = new Map<number, CachedIndex>();
 const INDEX_TTL_MS = 5_000;
+// A build that follows another caller's LIST this closely takes its answer.
+const LIST_REUSE_MS = 2_000;
 const inflight = new Map<number, Promise<ThreadIndex>>();
 
 // A folder this large makes `SEARCH ALL` return hundreds of thousands of UIDs.
@@ -282,9 +285,14 @@ function copyEmailId(ctx: ThreadCtx, row: GmailCopy): string {
   });
 }
 
+/**
+ * `sinceList` is for a caller that found a folder changed in the list
+ * listMailboxes keeps: an index from before that list doesn't do, and the
+ * list, just read, is not read again.
+ */
 export async function buildThreadIndex(
   ctx: ThreadCtx,
-  opts: { withFlags?: boolean } = {},
+  opts: { withFlags?: boolean; sinceList?: boolean } = {},
 ): Promise<ThreadIndex> {
   const wantFlags = opts.withFlags === true;
   const cached = indexCache.get(ctx.account.id);
@@ -294,6 +302,7 @@ export async function buildThreadIndex(
     cached &&
     cached.expiresAt > now &&
     cached.emailState === curState &&
+    (!opts.sinceList || cached.builtAt >= mailboxesListedAt(ctx.account.id)) &&
     (!wantFlags || cached.hasFlags)
   ) {
     return cached.index;
@@ -306,7 +315,7 @@ export async function buildThreadIndex(
     await running.catch(() => {});
     return buildThreadIndex(ctx, opts);
   }
-  const build = rebuildThreadIndex(ctx, wantFlags, curState, now);
+  const build = rebuildThreadIndex(ctx, wantFlags, opts.sinceList === true, curState, now);
   inflight.set(ctx.account.id, build);
   try {
     return await build;
@@ -318,6 +327,7 @@ export async function buildThreadIndex(
 async function rebuildThreadIndex(
   ctx: ThreadCtx,
   wantFlags: boolean,
+  sinceList: boolean,
   curState: number,
   now: number,
 ): Promise<ThreadIndex> {
@@ -332,7 +342,9 @@ async function rebuildThreadIndex(
     // round trip (LIST-STATUS); only folders where those moved get SELECTed.
     // Before, each build SELECTed every non-empty folder, and on Gmail, where
     // every label is a folder, that alone took tens of seconds.
-    const all = await listMailboxes(client, ctx.account, ctx.store, { force: true });
+    const reuse = sinceList && Date.now() - mailboxesListedAt(ctx.account.id) < LIST_REUSE_MS;
+    const all = await listMailboxes(client, ctx.account, ctx.store, reuse ? { matchEmailState: true } : { force: true });
+    const builtAt = Date.now();
     const rows = ctx.store
       .prep(`SELECT id, name, uidvalidity FROM mailbox WHERE account_id = ?`)
       .all(ctx.account.id) as { id: number; name: string; uidvalidity: number }[];
@@ -403,6 +415,7 @@ async function rebuildThreadIndex(
 
     indexCache.set(ctx.account.id, {
       expiresAt: now + INDEX_TTL_MS,
+      builtAt,
       emailState: curState,
       hasFlags: wantFlags,
       index,
@@ -425,6 +438,24 @@ function accountHasBeenScanned(ctx: ThreadCtx): boolean {
     .prep(`SELECT COUNT(*) AS n FROM mailbox_scan WHERE account_id = ?`)
     .get(ctx.account.id) as { n: number };
   return scans.n > 0 && missing.n === 0;
+}
+
+/**
+ * Whether every folder still is as its last scan left it, by a LIST that is
+ * at most 30 seconds old and not older than the Email state. IDLE watches
+ * only INBOX, so mail filed elsewhere shows in the LIST alone.
+ */
+async function foldersAsScanned(ctx: ThreadCtx): Promise<boolean> {
+  await listMailboxes(ctx.client, ctx.account, ctx.store, { matchEmailState: true });
+  const rows = ctx.store
+    .prep(`SELECT id, name, total FROM mailbox WHERE account_id = ?`)
+    .all(ctx.account.id) as { id: number; name: string; total: number }[];
+  return rows.every((row) => {
+    const scan = ctx.store.getMailboxScan(ctx.account.id, row.id);
+    if (row.total === 0 && (scan?.messages ?? 0) === 0) return true;
+    const live = liveMailboxStatus(ctx.account.id, row.name);
+    return live !== undefined && scan !== undefined && sameAsLastScan(live, scan);
+  });
 }
 
 function cachedThreadMembers(ctx: ThreadCtx, threadId: string): string[] | null {
@@ -454,9 +485,10 @@ export async function threadGet(
   const notFound: string[] = [];
   const ids = args.ids ?? [];
   // Rows written by Email/get are not a full account scan. Use them only
-  // after every non-empty folder has a scan row. A known thread is then
-  // answered from those rows and is not rechecked against the server.
-  const scanned = accountHasBeenScanned(ctx);
+  // after every non-empty folder has a scan row, and while no folder has
+  // changed since: a reply may have landed in one nobody has opened.
+  const known = accountHasBeenScanned(ctx);
+  const scanned = known && ids.length > 0 && (await foldersAsScanned(ctx));
   const unresolved: string[] = [];
   for (const id of ids) {
     const cached = scanned ? cachedThreadMembers(ctx, id) : null;
@@ -474,7 +506,7 @@ export async function threadGet(
       notFound,
     };
   }
-  const idx = await buildThreadIndex(ctx);
+  const idx = await buildThreadIndex(ctx, { sinceList: known });
   for (const id of unresolved) {
     const members = idx.members.get(id);
     if (members && members.length > 0) {
