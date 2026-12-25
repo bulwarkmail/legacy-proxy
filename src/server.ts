@@ -1041,7 +1041,17 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // route returns.
     const lease = await pool.acquire(account, "bulk");
     const client = lease.client;
-    const lock = await client.getMailboxLock(mbox.name);
+    let lock;
+    try {
+      lock = await client.getMailboxLock(mbox.name);
+    } catch (e) {
+      // The folder can't be opened (deleted or renamed elsewhere, or refused).
+      lease.release();
+      log.warn({ mailbox: mbox.name, ...imapErrorDetails(e) }, "download: the folder could not be opened");
+      return (e as { mailboxMissing?: boolean }).mailboxMissing
+        ? reply.code(404).send({ error: "mailbox gone" })
+        : reply.code(502).send({ error: "download failed" });
+    }
     let released = false;
     const release = () => {
       if (released) return;
