@@ -29,6 +29,8 @@ interface Book {
   resources: Map<string, Resource>;
   /** Reported as current-user-privilege-set when set. */
   privileges?: string[];
+  /** Answers displayname, getctag and sync-token as a server that has none: empty, in a 404 propstat. */
+  bare?: boolean;
 }
 
 const HOME = "/books/u/";
@@ -83,6 +85,13 @@ class FakeDav {
   }
 
   private bookResponse(href: string, b: Book): string {
+    if (b.bare) {
+      return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
+        <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+      </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop>
+        <D:displayname/><CS:getctag/><D:sync-token/>
+      </D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>`;
+    }
     const ctag = Array.from(b.resources.values()).map((r) => r.etag).join("");
     return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
       <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
@@ -330,6 +339,18 @@ describe("CardDAV request caching", () => {
 
     const made = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } }, destroy: [alice!.id] }, ctx);
     expect((await contactCardQuery({ accountId: "7" }, ctx)).ids).toEqual([made.created!["c"]!.id]);
+  });
+
+  it("names a book by its folder and notices changes when the server offers neither name nor ctag", async () => {
+    const href = dav.addBook("synced", "", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.bare = true;
+    const first = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(first.list.map((b) => b.name)).toEqual(["synced"]);
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).toBe(first.state);
+    dav.books.get(href)!.resources.get(href + "alice.vcf")!.etag = dav.nextEtag();
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).not.toBe(first.state);
   });
 
   it("answers a change made elsewhere together with the state that has it", async () => {

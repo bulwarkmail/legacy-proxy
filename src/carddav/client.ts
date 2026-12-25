@@ -10,12 +10,14 @@
 // at element local-names. CardDAV servers (Stalwart, Radicale, SOGo, Baikal,
 // Apple Contacts Server, …) all emit predictable XML for these requests.
 
+import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Credentials } from "../auth/credentials.js";
 import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
 import type { DavConfig } from "../util/config.js";
 import { checkedFetch } from "../util/checkedFetch.js";
+import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 
 export interface CardDavOpts {
@@ -54,7 +56,7 @@ export interface AddressBookInfo {
   href: string;
   displayName: string;
   description: string | null;
-  /** ctag or sync-token, when offered. Used to derive a JMAP state string. */
+  /** ctag or sync-token, when offered, else a digest of the cards' etags. Used to derive a JMAP state string. */
   ctag: string | null;
   /** The current user's privileges on the book, null when not reported. */
   privileges: string[] | null;
@@ -337,15 +339,22 @@ export class CardDavClient {
       if (!href) continue;
       books.push({
         href,
-        displayName: textOf(r, "displayname") ?? leafName(href),
-        description: textOf(r, "addressbook-description"),
-        ctag: textOf(r, "getctag") ?? textOf(r, "sync-token"),
+        // A property the server doesn't have comes back empty in a 404 propstat.
+        displayName: textOf(r, "displayname") || leafName(href),
+        description: textOf(r, "addressbook-description") || null,
+        ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         privileges: currentUserPrivileges(r),
       });
     }
     // The state comes from these books, so no listing older than them may be
     // answered under it.
     this.forgetLists();
+    // Neither getctag nor sync-token is required by RFC 6352. For a book with
+    // neither, the etags of its cards tell whether something changed. Left
+    // null if that fails too.
+    await mapWithConcurrency(books.filter((b) => !b.ctag), 4, async (b) => {
+      b.ctag = await this.listResources(b.href).then(etagDigest, () => null);
+    });
     if (writes === before) rememberEntry(bookListCache, this.cacheKey, { books, at: Date.now() }, BOOK_LIST_TTL_MS);
     return books;
   }
@@ -792,10 +801,17 @@ function isDotSegment(p: string): boolean {
 // encoder writes and some servers decode to a dot or a slash.
 const OVERLONG_UTF8 = /%(?:c0|c1)|%e0%[89][0-9a-f]|%f0%8[0-9a-f]/i;
 
-function leafName(href: string): string {
+/** The last segment of a collection's path, its name when it has no other. */
+export function leafName(href: string): string {
   const trimmed = href.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return decodeURIComponent(idx >= 0 ? trimmed.slice(idx + 1) : trimmed);
+  return decodeSegment(trimmed.slice(trimmed.lastIndexOf("/") + 1));
+}
+
+/** Stands in for the ctag of a collection without one; null when a member has no etag. */
+export function etagDigest(members: Array<{ href: string; etag: string | null }>): string | null {
+  if (members.some((m) => !m.etag)) return null;
+  const lines = members.map((m) => `${m.href}\u0000${m.etag}`).sort();
+  return "etags:" + crypto.createHash("sha1").update(lines.join("\u0000")).digest("base64url");
 }
 
 export function escapeXml(s: string): string {
