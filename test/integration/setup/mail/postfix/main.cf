@@ -1,0 +1,14 @@
+compatibility_level = 3.6
+myhostname = mail.example.test
+mydestination =
+virtual_mailbox_domains = example.test
+virtual_transport = lmtp:inet:127.0.0.1:24
+# Nothing leaves this network.
+default_transport = error:no mail to other servers from the test
+inet_interfaces = all
+smtpd_tls_cert_file = /certs/mail.crt
+smtpd_tls_key_file = /certs/mail.key
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = inet:127.0.0.1:12345
+smtpd_tls_auth_only = yes
+maillog_file = /dev/stdout

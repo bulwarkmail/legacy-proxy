@@ -1,0 +1,83 @@
+# Bulwark for an IMAP mail server: the webmail, the proxy and a web server that
+# puts both behind one address. Saved as compose.yml in a folder of its own:
+#
+#   echo "DOMAIN=mail.example.com" > .env
+#   docker compose up -d
+#
+# DOMAIN is a name that points to this server; the certificate comes from
+# Let's Encrypt. Without it everything runs over plain HTTP, for trying it out:
+# http://bulwark.localhost on this machine, http://<address> on your network.
+#
+# Then open /proxy/ to set up the mail server and /setup for the webmail. The
+# codes for both are in `docker compose logs`.
+name: bulwark
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+    networks:
+      default:
+        aliases:
+          # Bulwark checks each sign-in at the public address, from inside this network.
+          - ${DOMAIN:-bulwark.localhost}
+    depends_on:
+      - webmail
+      - legacy-proxy
+
+  webmail:
+    image: ghcr.io/bulwarkmail/webmail:1
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      JMAP_INTERNAL_SERVER_URL: http://legacy-proxy:8080
+      # Bulwark's setup uses the proxy through these.
+      LEGACY_PROXY_URL: http://legacy-proxy:8080
+      LEGACY_PROXY_TOKEN_FILE: /run/legacy-proxy/token
+    volumes:
+      - bulwark-data:/app/data
+      - proxy-token:/run/legacy-proxy:ro
+    depends_on:
+      # First, because it makes the token.
+      legacy-proxy:
+        condition: service_healthy
+
+  legacy-proxy:
+    image: ghcr.io/bulwarkmail/legacy-proxy:1
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: ${DOMAIN:+https://}${DOMAIN:-}
+      ADMIN_API_TOKEN_FILE: /run/legacy-proxy/token
+      # No port is published, so only the two services above get here.
+      TRUST_PROXY: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+    volumes:
+      - proxy-data:/data
+      - proxy-token:/run/legacy-proxy
+
+configs:
+  caddyfile:
+    content: |
+      ${DOMAIN:-:80} {
+      	encode
+      	@proxy path /.well-known/jmap /jmap /jmap/* /proxy /proxy/*
+      	reverse_proxy @proxy legacy-proxy:8080
+      	reverse_proxy webmail:3000
+      }
+
+volumes:
+  caddy-data:
+  bulwark-data:
+  proxy-data:
+  proxy-token:
