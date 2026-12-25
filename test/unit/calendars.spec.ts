@@ -184,6 +184,18 @@ it("lists calendars and reads events in a time range with separate DAV credentia
   expect(reports.length).toBe(before);
 });
 
+it("leaves out an event that can't be converted and keeps the others", async () => {
+  const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
+  const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };
+  // Ends after the last instant a date can hold.
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2").replace("DTEND:20261007T130000Z", "DURATION:P999999999D"), etag: `"9"` });
+
+  const { list, notFound } = await calendarEventGet({ accountId: "1" }, ctx);
+  expect(list.map((e) => e.uid)).toEqual(["u1"]);
+  expect(notFound).toHaveLength(1);
+  expect((await calendarEventQuery({ accountId: "1", filter: { text: "lunch" } }, ctx)).ids).toHaveLength(1);
+});
+
 it("filters by uid and refuses filters it can't evaluate", async () => {
   const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
   const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };

@@ -461,6 +461,19 @@ function restrictCalendars(plan: EventQueryPlan, ids: Set<string>): void {
   plan.calendars = plan.calendars ? new Set([...plan.calendars].filter((id) => ids.has(id))) : ids;
 }
 
+/**
+ * A resource as an event, or null when it holds none or can't be converted:
+ * one broken event must not take the others of its calendar with it.
+ */
+function readEvent(data: string, id: string, calendarId: string): JsEvent | null {
+  try {
+    return icalToEvent(data, id, calendarId);
+  } catch (e) {
+    log.warn({ err: (e as Error).message, id }, "calendar event can't be converted; left out");
+    return null;
+  }
+}
+
 async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: string): Promise<{ ids: string[]; state: string }> {
   const client = makeClient(ctx);
   const cals = await client.listCalendars();
@@ -483,7 +496,7 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
       const res = await client.multiGetEvents(c.href, hrefs);
       hrefs = res
         .filter((r) => {
-          const ev = icalToEvent(r.data, "", "");
+          const ev = readEvent(r.data, encodeId(`${c.href}\n${r.href}`), encodeId(c.href));
           return !!ev && (plan.uid === undefined || ev.uid === plan.uid) && plan.texts.every((t) => matchesText(ev, t.key, t.value));
         })
         .map((r) => r.href);
@@ -564,7 +577,7 @@ export async function calendarEventGet(args: { accountId: string; ids?: string[]
     for (const r of await client.multiGetEvents(calHref, [...hrefs.keys()])) {
       const id = hrefs.get(r.href);
       if (!id) continue;
-      const ev = icalToEvent(r.data, id, encodeId(calHref));
+      const ev = readEvent(r.data, id, encodeId(calHref));
       if (ev) {
         list.push(ev);
         found.add(r.href);
@@ -844,7 +857,12 @@ export async function calendarEventParse(
       notParsable.push(blobId);
       continue;
     }
-    const events = icalToEvents(blob.body.toString("utf8"));
+    let events: JsEvent[] = [];
+    try {
+      events = icalToEvents(blob.body.toString("utf8"));
+    } catch (e) {
+      log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
+    }
     if (events.length) parsed[blobId] = events;
     else notParsable.push(blobId);
   }

@@ -98,7 +98,10 @@ const OVERRIDE_KEYS = [
 
 function veventsToEvent(vevents: Component[], id: string | null, calendarId: string | null): JsEvent | null {
   const master = vevents.find((v) => !prop(v, "RECURRENCE-ID"));
-  if (!master) return vevents[0] ? instanceToEvent(vevents[0], id, calendarId) : null;
+  if (!master) {
+    const instance = vevents.find((v) => parseDate(prop(v, "RECURRENCE-ID"))) ?? vevents[0];
+    return instance ? instanceToEvent(instance, id, calendarId) : null;
+  }
 
   const ev = eventProps(master);
   const tz = (ev.timeZone as string | null) ?? null;
@@ -153,16 +156,17 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
 // A resource can hold single occurrences of a series without its master
 // (RFC 6638 §3.2.6: an attendee invited to only some instances). The first is
 // the event, with its recurrenceId (RFC 8984 §4.3.1); eventToIcal keeps the
-// others as they are.
+// others as they are. One whose RECURRENCE-ID can't be read is an event of
+// its own.
 function instanceToEvent(v: Component, id: string | null, calendarId: string | null): JsEvent {
-  const rid = parseDate(prop(v, "RECURRENCE-ID"))!;
+  const rid = parseDate(prop(v, "RECURRENCE-ID"));
   return {
     id,
     "@type": "Event",
     calendarIds: calendarId === null ? null : { [calendarId]: true },
     ...eventProps(v),
-    recurrenceId: rid.local,
-    recurrenceIdTimeZone: rid.tz ?? null,
+    recurrenceId: rid?.local ?? null,
+    recurrenceIdTimeZone: rid?.tz ?? null,
     recurrenceRule: null,
     recurrenceOverrides: null,
     excludedRecurrenceRule: null,
@@ -481,10 +485,13 @@ function rdateKeys(master: Component, tz: string | null): string[] {
   return keys;
 }
 
+/** The date a property holds, or null when there is none: no property, a month 13, a year 0. */
 function parseDate(p: ParsedLine | undefined): IcalDate | null {
   const m = p && /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/.exec(p.value.trim());
-  if (!p || !m) return null;
-  const local = `${m[1]}-${m[2]}-${m[3]}T${m[4] ?? "00"}:${m[5] ?? "00"}:${m[6] ?? "00"}`;
+  if (!p || !m || m[1] === "0000") return null;
+  // RFC 5545 §3.3.12 allows a leap second, which JavaScript has no time for.
+  const local = `${m[1]}-${m[2]}-${m[3]}T${m[4] ?? "00"}:${m[5] ?? "00"}:${m[6] === "60" ? "59" : m[6] ?? "00"}`;
+  if (Number.isNaN(Date.parse(local + "Z"))) return null;
   if (!m[4]) return { local, tz: null, date: true };
   if (m[7]) return { local, tz: "Etc/UTC", date: false };
   const tzid = p.params.TZID?.[0];
@@ -525,24 +532,32 @@ function validZone(tz: string): boolean {
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-export function utcToLocal(ms: number, tz: string): string {
+/** The wall clock in `tz` at an instant, as the time at which UTC reads the same. */
+function wallClock(ms: number, tz: string): number {
   let f = formatters.get(tz);
   if (!f) {
     f = new Intl.DateTimeFormat("en-CA", {
       timeZone: tz, hourCycle: "h23",
-      year: "numeric", month: "2-digit", day: "2-digit",
+      era: "short", year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit",
     });
     formatters.set(tz, f);
   }
   const p = Object.fromEntries(f.formatToParts(ms).map((x) => [x.type, x.value]));
-  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
+  const wall = new Date(0);
+  // The year before 1 AD is 1 BC, year 0 in ISO 8601.
+  wall.setUTCFullYear(p.era?.startsWith("B") ? 1 - Number(p.year) : Number(p.year), Number(p.month) - 1, Number(p.day));
+  return wall.setUTCHours(Number(p.hour), Number(p.minute), Number(p.second));
+}
+
+export function utcToLocal(ms: number, tz: string): string {
+  return isoUtc(wallClock(ms, tz)).slice(0, -1);
 }
 
 /** Instant at which the wall clock in `tz` reads `local`. */
 export function localToUtc(local: string, tz: string): number {
   const naive = Date.parse(local + "Z");
-  const offsetAt = (t: number) => Date.parse(utcToLocal(t, tz) + "Z") - t;
+  const offsetAt = (t: number) => wallClock(t, tz) - t;
   // Second pass settles instants near a DST switch.
   return naive - offsetAt(naive - offsetAt(naive));
 }
@@ -805,7 +820,7 @@ function addSeconds(local: string, secs: number, tz: string | null, allDay: bool
  * servers resolve on their own.
  */
 function vtimezone(tz: string, year: number): string[] {
-  const off = (ms: number) => Math.round((Date.parse(utcToLocal(ms, tz) + "Z") - ms) / 60_000);
+  const off = (ms: number) => Math.round((wallClock(ms, tz) - ms) / 60_000);
   const fmtOff = (m: number) => `${m < 0 ? "-" : "+"}${String(Math.floor(Math.abs(m) / 60)).padStart(2, "0")}${String(Math.abs(m) % 60).padStart(2, "0")}`;
   const out = ["BEGIN:VTIMEZONE", `TZID:${tz}`];
   const from = Date.UTC(year, 0, 1), to = Date.UTC(year + 1, 0, 1);

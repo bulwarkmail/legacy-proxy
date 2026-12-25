@@ -108,6 +108,16 @@ describe("icalToEvent", () => {
     expect(icalToEvent("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=/vendor/Nowhere/Atlantis:20261030T110000\r\nEND:VEVENT\r\nEND:VCALENDAR", "e", "c")!.timeZone).toBeNull();
   });
 
+  it("reads an event with an early or impossible date", () => {
+    const event = (...lines: string[]) => icalToEvent(["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", ...lines, "END:VEVENT", "END:VCALENDAR"].join("\r\n"), "e", "c");
+    const start = "DTSTART:20261028T110000Z";
+    expect(event(start, "CREATED:00001231T000000Z")).toMatchObject({ created: null, utcStart: "2026-10-28T11:00:00Z" });
+    expect(event(start, "CREATED:00010101T000000Z")).toMatchObject({ created: "0001-01-01T00:00:00Z" });
+    expect(event(start, "LAST-MODIFIED:20261301T000000Z")).toMatchObject({ updated: null });
+    expect(event("DTSTART:20261301T110000Z")).toMatchObject({ start: null, utcStart: null });
+    expect(event(start, "RECURRENCE-ID:20261301T110000Z")).toMatchObject({ uid: "d", recurrenceId: null, start: "2026-10-28T11:00:00" });
+  });
+
   it("leaves floating time without a UTC instant", () => {
     const floating = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:f\nDTSTART:20261028T110000\nDTEND:20261028T120000\nEND:VEVENT\nEND:VCALENDAR";
     expect(icalToEvent(floating, "e", "c")).toMatchObject({
@@ -142,6 +152,14 @@ describe("time zone helpers", () => {
     const t = localToUtc("2026-10-25T12:00:00", "Europe/Berlin");
     expect(new Date(t).toISOString()).toBe("2026-10-25T11:00:00.000Z");
     expect(utcToLocal(Date.parse("2026-07-01T08:00:00Z"), "Europe/Berlin")).toBe("2026-07-01T10:00:00");
+  });
+
+  it("reads the first and the last year a date can have", () => {
+    for (const tz of ["Etc/UTC", "Europe/Berlin", "America/New_York", "Asia/Tokyo"]) {
+      for (const local of ["0001-01-01T00:00:00", "0800-01-01T00:00:00", "9999-12-31T23:59:59"]) {
+        expect(utcToLocal(localToUtc(local, tz), tz), tz).toBe(local);
+      }
+    }
   });
 });
 
