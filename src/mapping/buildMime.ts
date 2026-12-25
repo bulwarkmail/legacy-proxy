@@ -321,6 +321,40 @@ export function isReservedHeader(name: string): boolean {
   return RESERVED_HEADERS.has(lower) || lower.startsWith("content-");
 }
 
+/**
+ * The header fields a create names as `header:<Name>` properties (RFC 8621
+ * §4.1.3), as asText or asRaw and one or `:all`, for headers buildRfc822
+ * doesn't write itself. Any other form, a header it does write and a value
+ * that isn't one line of text refuse the create, naming the property.
+ */
+export function headerProperties(create: Record<string, unknown>): { name: string; value: string }[] {
+  const out: { name: string; value: string }[] = [];
+  const seen = new Set<string>();
+  for (const [property, given] of Object.entries(create)) {
+    if (!property.startsWith("header:")) continue;
+    const [, name, form = "Raw", all] = /^header:([!-9;-~]+)(?::as(Text|Raw))?(:all)?$/.exec(property) ?? [];
+    if (!name) throw invalid(property, "is not a supported header property");
+    if (isReservedHeader(name)) throw invalid(property, "is a header with a property of its own");
+    if (seen.has(name.toLowerCase())) throw invalid(property, "names a header that is given twice");
+    seen.add(name.toLowerCase());
+    if (given == null) continue;
+    if (all && !Array.isArray(given)) throw invalid(property, "must be a list of strings");
+    for (const v of all ? (given as unknown[]) : [given]) {
+      if (typeof v !== "string") throw invalid(property, "must be a string");
+      const value = form === "Raw" ? v.replace(/\r?\n(?=[ \t])/g, "").trim() : v;
+      if (/[\r\n\0]/.test(value)) throw invalid(property, "must be one line of text");
+      if (name.toLowerCase() === "disposition-notification-to") {
+        const entries = parseAddressList(value);
+        if (entries.length === 0 || entries.some((e) => !e.address || !isPlainAddress(e.address))) {
+          throw invalid(property, "must be an email address");
+        }
+      }
+      out.push({ name, value });
+    }
+  }
+  return out;
+}
+
 // A header line may not be longer than 998 characters (RFC 5322 §2.1.1),
 // and MimeNode folds only at whitespace. A run without whitespace that long,
 // such as Autocrypt keydata, gets a space every 76 characters so the line can

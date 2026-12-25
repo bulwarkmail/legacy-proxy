@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
-import { buildRfc822, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
+import { buildRfc822, headerProperties, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
 import type { JmapError } from "../../src/jmap/errors.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
@@ -154,5 +154,38 @@ describe("buildRfc822 addresses", () => {
       "other@evil.example",
     );
     await expect(build({ to: [{ email: "jane@corp.example" }] })).rejects.toMatchObject({ type: "invalidProperties" });
+  });
+});
+
+describe("header:<Name> properties of a create", () => {
+  it("writes them into the message", async () => {
+    const headers = headerProperties({
+      "header:Disposition-Notification-To:asText": "a@example.org",
+      "header:X-Priority:asText": "1 (Highest)",
+      "header:X-Label:asRaw": 'marking="C";\r\n fgcolor=#000000',
+      "header:X-Tag:asText:all": ["one", "two"],
+      "header:X-None:asText": null,
+      subject: "s",
+    });
+    const raw = await buildRfc822({ ...base, headers }, "example.org");
+    const read = (name: string) => headerValues(raw, name).map((v) => v.trim());
+    expect(read("disposition-notification-to")).toEqual(["a@example.org"]);
+    expect(read("x-priority")).toEqual(["1 (Highest)"]);
+    expect(read("x-label")).toEqual(['marking="C"; fgcolor=#000000']);
+    expect(read("x-tag")).toEqual(["one", "two"]);
+  });
+
+  it.each<[string, unknown]>([
+    ["header:X-A:asDate", "2026-01-01T00:00:00Z"],
+    ["header:Subject:asText", "s"],
+    ["header:X-A:asText", "v\r\nX-B: 1"],
+    ["header:X-A:asRaw", "v\nX-B: 1"],
+    ["header:X-A:asText", 1],
+    ["header:X-A:asText:all", "v"],
+    ["header:Disposition-Notification-To:asText", "nobody"],
+  ])("refuses %s with %j, naming the property", (property, value) => {
+    expect(() => headerProperties({ [property]: value })).toThrow(
+      expect.objectContaining({ type: "invalidProperties", properties: { properties: [property] } }),
+    );
   });
 });

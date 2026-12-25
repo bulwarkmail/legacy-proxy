@@ -16,7 +16,7 @@ import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
-import { buildRfc822, checkEmailCreate, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
+import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
 import { currentEmailId, rememberMove } from "../movedEmails.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
@@ -1794,6 +1794,7 @@ async function applyEmailCreate(
 
   // Before any blob is read: blobIds and bodyValues must be strings.
   checkEmailCreate(payload);
+  const headers = [...((payload as JmapEmailCreate).headers ?? []), ...headerProperties(payload as Record<string, unknown>)];
 
   // buildRfc822 looks blobs up synchronously, so load them first. Besides
   // uploads these can be parts of existing mail: a re-opened draft or a
@@ -1816,7 +1817,7 @@ async function applyEmailCreate(
   let mime: Buffer;
   try {
     mime = await buildRfc822(
-      payload as JmapEmailCreate,
+      { ...payload, headers },
       ctx.account.host || "localhost",
       (blobId) => blobs.get(blobId) ?? null,
     );
