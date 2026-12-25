@@ -110,10 +110,10 @@ function decodeTransferEncoding(buf: Buffer, encoding: string | null): Buffer {
 
 function htmlToPlain(html: string): string {
   return html
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?(?:<\/style>|$)/gi, " ")
+    .replace(/<script[\s\S]*?(?:<\/script>|$)/gi, " ")
     .replace(/<\/(p|div|br|h[1-6]|li|tr)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<[^<>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")

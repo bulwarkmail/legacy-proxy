@@ -109,7 +109,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
     token = "";
     if (!t) return;
     // Match `Display Name <foo@bar>` or just `foo@bar`.
-    const angle = /^(.*)<([^>]+)>\s*$/.exec(t);
+    const angle = /^(.*)<([^<>]+)>\s*$/.exec(t);
     if (angle) {
       const name = angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1");
       buf.addresses.push({ name: name ? decodeWords(name) : null, email: angle[2]!.trim() });
@@ -204,7 +204,7 @@ export function asMessageIds(headers: ParsedHeader[], name: string): string[] | 
   if (matches.length === 0) return null;
   const ids: string[] = [];
   for (const h of matches) {
-    const re = /<([^>]+)>/g;
+    const re = /<([^<>]+)>/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(h.rawValue)) !== null) ids.push(m[1]!);
   }
@@ -216,7 +216,7 @@ export function asURLs(headers: ParsedHeader[], name: string): string[] | null {
   if (matches.length === 0) return null;
   const urls: string[] = [];
   for (const h of matches) {
-    const re = /<([^>]+)>/g;
+    const re = /<([^<>]+)>/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(h.rawValue)) !== null) urls.push(m[1]!.trim());
   }

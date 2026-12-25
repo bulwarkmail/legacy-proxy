@@ -54,6 +54,15 @@ describe("projectHeaderProp", () => {
   });
 });
 
+describe("header forms", () => {
+  it("reads a long field of unclosed brackets without delay", () => {
+    const parsed = parseHeaderBlock(`References: ${"<".repeat(200_000)}\r\nFrom: ${"<".repeat(200_000)}\r\n\r\n`);
+    expect(projectHeaderProp(parsed, "header:References:asMessageIds")).toBeNull();
+    expect(projectHeaderProp(parsed, "header:References:asURLs")).toBeNull();
+    expect(projectHeaderProp(parsed, "header:From:asAddresses")).toEqual([]);
+  });
+});
+
 describe("headersToEmailHeaders", () => {
   it("returns every header in order with Raw values, keeping parameters", () => {
     const parsed = parseHeaderBlock(
