@@ -80,6 +80,11 @@ export function liveMailboxStatus(accountId: number, path: string): LiveMailboxS
   return liveStatus.get(accountId)?.get(path);
 }
 
+/** When the list listMailboxes keeps for the account was read, 0 without one. */
+export function mailboxesListedAt(accountId: number): number {
+  return listCache.get(accountId)?.refreshedAt ?? 0;
+}
+
 function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store): void {
   if (listRefresh.has(account.id)) return;
   const job = (async () => {
