@@ -30,3 +30,8 @@ it("takes system folders from further down when there are none above", () => {
   const roles = assignRoles([folder("INBOX", "\\Inbox", "name"), folder("Mail"), folder("Mail/Sent", "\\Sent", "name")]);
   expect(roles.get("Mail/Sent")).toBe("sent");
 });
+
+it("gives no role to a folder called constructor", () => {
+  const roles = assignRoles([folder("INBOX", "\\Inbox", "name"), folder("constructor")]);
+  expect(Object.fromEntries(roles)).toEqual({ INBOX: "inbox" });
+});

@@ -63,7 +63,11 @@ export function assignRoles(folders: ListedFolder[]): Map<string, string> {
   for (const f of folders) if (f.specialUseSource !== "name") give(f, special(f));
   for (const level of [top, underInbox]) {
     for (const f of level) if (f.specialUseSource === "name") give(f, special(f));
-    for (const f of level) give(f, NAME_HEURISTICS[f.name.toLowerCase()]);
+    for (const f of level) {
+      const name = f.name.toLowerCase();
+      // Object.hasOwn: a folder may be called "constructor".
+      if (Object.hasOwn(NAME_HEURISTICS, name)) give(f, NAME_HEURISTICS[name]);
+    }
   }
   if ([...taken].every((role) => role === "inbox")) for (const f of named) give(f, special(f));
   return roles;
