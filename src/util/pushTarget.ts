@@ -55,16 +55,19 @@ teredo.addSubnet("2001::", 32, "ipv6");
  */
 export function isPrivateAddress(address: string): boolean {
   if (!net.isIP(address)) return true;
-  if (net.isIPv6(address)) {
-    const g = ipv6Groups(address);
-    const v4 = (hi: number, lo: number) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
-    const embedded: string[] = [];
-    if (nat64.check(address, "ipv6")) embedded.push(v4(g[6]!, g[7]!));
-    if (sixToFour.check(address, "ipv6")) embedded.push(v4(g[1]!, g[2]!));
-    if (teredo.check(address, "ipv6")) embedded.push(v4(g[2]!, g[3]!), v4(g[6]! ^ 0xffff, g[7]! ^ 0xffff));
-    return embedded.some(isPrivateAddress) || blocked.check(address, "ipv6");
-  }
+  if (net.isIPv6(address)) return embeddedIPv4(address).some(isPrivateAddress) || blocked.check(address, "ipv6");
   return blocked.check(address, "ipv4");
+}
+
+/** The IPv4 addresses the packets of a NAT64, 6to4 or Teredo address end up at. */
+export function embeddedIPv4(address: string): string[] {
+  const g = ipv6Groups(address);
+  const v4 = (hi: number, lo: number) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+  const embedded: string[] = [];
+  if (nat64.check(address, "ipv6")) embedded.push(v4(g[6]!, g[7]!));
+  if (sixToFour.check(address, "ipv6")) embedded.push(v4(g[1]!, g[2]!));
+  if (teredo.check(address, "ipv6")) embedded.push(v4(g[2]!, g[3]!), v4(g[6]! ^ 0xffff, g[7]! ^ 0xffff));
+  return embedded;
 }
 
 /** The eight 16-bit groups of an IPv6 address, `::` and a dotted IPv4 tail expanded. */

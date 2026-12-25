@@ -19,12 +19,24 @@ export interface FakeImap {
   lines: string[];
   logins: number;
   failedLogins: number;
+  /** Connections open right now. */
+  readonly open: number;
   close(): Promise<void>;
 }
 
 export async function startFakeImap(users: Record<string, string | string[]>): Promise<FakeImap> {
-  const state: FakeImap = { port: 0, users, lines: [], logins: 0, failedLogins: 0, close: async () => {} };
   const sockets = new Set<net.Socket>();
+  const state: FakeImap = {
+    port: 0,
+    users,
+    lines: [],
+    logins: 0,
+    failedLogins: 0,
+    get open() {
+      return sockets.size;
+    },
+    close: async () => {},
+  };
   const server = net.createServer((sock) => {
     sockets.add(sock);
     sock.on("close", () => sockets.delete(sock));

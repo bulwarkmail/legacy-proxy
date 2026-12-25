@@ -125,6 +125,7 @@ export function toProvider(server: NewMailServer): ProviderConfig {
     // Chosen on the page, where it is said what it means.
     ...(s.security === "none" && !isLoopbackHost(s.host) ? { allowPlaintext: true } : {}),
     ...(s.login === "name" ? { localPartLogin: true } : {}),
+    checked: true,
   });
   const dav = (s: ServiceSettings | null): DavConfig | null => (s ? { ...entry(s), host: urlHost(s.host), basePath: s.path } : null);
   return {
@@ -135,6 +136,19 @@ export function toProvider(server: NewMailServer): ProviderConfig {
     carddav: dav(server.carddav),
     caldav: dav(server.caldav),
     auth: { mech: ["PLAIN", "LOGIN"] },
+  };
+}
+
+/** A saved server with every connection checked, whatever the settings file says about it. */
+export function withChecks(p: ProviderConfig): ProviderConfig {
+  const check = <T extends TransportEntry | DavConfig>(e: T): T => ({ ...e, checked: true });
+  return {
+    ...p,
+    imap: check(p.imap),
+    smtp: check(p.smtp),
+    sieve: p.sieve ? check(p.sieve) : null,
+    carddav: p.carddav ? check(p.carddav) : null,
+    caldav: p.caldav ? check(p.caldav) : null,
   };
 }
 

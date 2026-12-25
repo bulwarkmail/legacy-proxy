@@ -2,6 +2,7 @@
 // admin API have a text and a fix for (`problem.<code>`, `fix.<code>` in
 // web/messages).
 
+import { ADDRESS_BLOCKED } from "../util/allowedAddress.js";
 import type { Params } from "./messages.js";
 
 export type ProblemCode =
@@ -64,6 +65,7 @@ export function connectionProblem(e: unknown, host: string, port: number): Probl
   for (let i = 0; i < 4 && err && typeof err.code !== "string" && err.cause; i++) err = err.cause as typeof err;
   const code = typeof err?.code === "string" ? err.code : "";
   const at = { host, port };
+  if (code === ADDRESS_BLOCKED) return new Problem("address_blocked", { host });
   if (code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "EAI_NONAME" || code === "ENODATA") return new Problem("dns", { host });
   if (code === "ECONNREFUSED") return new Problem("refused", at);
   if (code === "ETIMEDOUT" || code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "UND_ERR_CONNECT_TIMEOUT") return new Problem("timeout", at);

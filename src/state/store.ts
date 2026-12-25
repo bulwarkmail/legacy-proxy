@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { planSealedValues, sealPlace, verifyVaultKey, type SealPlace } from "../auth/credentials.js";
+import { ownerOnly } from "../util/keys.js";
 import { log } from "../util/log.js";
 import type { Database as DB, Statement } from "better-sqlite3";
 
@@ -304,6 +305,14 @@ CREATE TABLE IF NOT EXISTS discovered_provider (
   config   TEXT    NOT NULL,
   saved_at INTEGER NOT NULL
 );
+
+-- Since when the accounts of a provider have no server: it was taken out of
+-- the providers file, or the file isn't there. Their logins are deleted after
+-- a while (deleteOrphans).
+CREATE TABLE IF NOT EXISTS orphaned_kind (
+  kind  TEXT    PRIMARY KEY,
+  since INTEGER NOT NULL
+);
 `;
 
 // Columns added to tables that existing databases already have.
@@ -323,31 +332,6 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
 ];
-
-/**
- * Makes database files readable and writable by their owner only (mode 0600).
- * Where the volume refuses (a mount without POSIX modes), one warning names the
- * files and the start goes on: the mode is a second line of defence behind the
- * data directory's own permissions.
- */
-export function ownerOnly(files: string[]): void {
-  const failed: string[] = [];
-  let reason = "";
-  for (const f of files) {
-    try {
-      fs.chmodSync(f, 0o600);
-    } catch (e) {
-      failed.push(f);
-      reason ||= (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-    }
-  }
-  if (failed.length) {
-    log.warn(
-      { files: failed, reason },
-      "could not make the database readable by its owner only (mode 0600); starting anyway. Restrict access to DATA_DIR another way.",
-    );
-  }
-}
 
 /** Logged once by a start that rewrote values an earlier version stored, with their counts. */
 export const SEALED_AGAIN_MESSAGE =
@@ -664,6 +648,33 @@ export class Store {
   /** How many accounts each provider has. */
   accountCounts(): { kind: string; accounts: number }[] {
     return this.prep(`SELECT kind, count(*) AS accounts FROM account GROUP BY kind`).all() as { kind: string; accounts: number }[];
+  }
+
+  /** Put the stored login of an account, and the one a check of it holds, in another sealed form. */
+  replaceVaults(accountId: number, vault: Buffer, checkVault: Buffer | null): void {
+    this.prep(`UPDATE account SET vault = ?, cred_check_vault = ? WHERE id = ?`).run(vault, checkVault, accountId);
+  }
+
+  /**
+   * Notes the providers whose accounts have no server now, and deletes the
+   * accounts of those that had none for `keepMs`. Returns every such provider
+   * with its number of accounts.
+   */
+  deleteOrphans(isConfigured: (kind: string) => boolean, keepMs: number, now = Date.now()): { kind: string; accounts: number; deleted: boolean }[] {
+    const orphans = this.accountCounts().filter(({ kind }) => !isConfigured(kind));
+    for (const { kind } of this.prep(`SELECT kind FROM orphaned_kind`).all() as { kind: string }[]) {
+      if (!orphans.some((o) => o.kind === kind)) this.prep(`DELETE FROM orphaned_kind WHERE kind = ?`).run(kind);
+    }
+    return orphans.map(({ kind, accounts }) => {
+      this.prep(`INSERT OR IGNORE INTO orphaned_kind(kind, since) VALUES(?,?)`).run(kind, now);
+      const { since } = this.prep(`SELECT since FROM orphaned_kind WHERE kind = ?`).get(kind) as { since: number };
+      const deleted = now - since >= keepMs;
+      if (deleted) {
+        for (const account of this.accountsOfKind(kind)) this.deleteAccount(account.id);
+        this.prep(`DELETE FROM orphaned_kind WHERE kind = ?`).run(kind);
+      }
+      return { kind, accounts, deleted };
+    });
   }
 
   /** Delete an account with everything kept for it: the sealed login, caches, uploads and subscriptions. */

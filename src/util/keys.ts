@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { log } from "./log.js";
 
 export const VAULT_KEY_FILE = "vault.key";
 export const SESSION_KEY_FILE = "session.key";
@@ -36,6 +37,7 @@ function readKeyFile(file: string): Buffer | null {
     if (code === "ENOENT") return null;
     throw new Error(`${file} can't be read (${code ?? (e as Error).message}). It must belong to the user the proxy runs as.`);
   }
+  ownerOnly([file]);
   return decode(text, file);
 }
 
@@ -58,12 +60,42 @@ export function createPrivateFile(file: string, text: string, mode = 0o600): boo
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
       // A volume without hard links.
-      if (fs.existsSync(file)) return false;
-      fs.renameSync(temp, file);
+      try {
+        fs.copyFileSync(temp, file, fs.constants.COPYFILE_EXCL);
+      } catch (e2) {
+        if ((e2 as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw e2;
+      }
+      fs.chmodSync(file, mode);
     }
     return true;
   } finally {
     fs.rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * Makes files readable and writable by their owner only (mode 0600), at every
+ * start. Where the volume refuses (a mount without POSIX modes), one warning
+ * names the files and the start goes on: the mode is a second line of defence
+ * behind the data directory's own permissions.
+ */
+export function ownerOnly(files: string[]): void {
+  const failed: string[] = [];
+  let reason = "";
+  for (const f of files) {
+    try {
+      fs.chmodSync(f, 0o600);
+    } catch (e) {
+      failed.push(f);
+      reason ||= (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+    }
+  }
+  if (failed.length) {
+    log.warn(
+      { files: failed, reason },
+      "could not make files readable by their owner only (mode 0600); starting anyway. Restrict access to DATA_DIR another way.",
+    );
   }
 }
 
@@ -114,9 +146,19 @@ export function loadKeys(dataDir: string, env: Record<string, string | undefined
     return createKeyFile(dataDir, VAULT_KEY_FILE);
   };
   // A new session key only signs people out, so it may replace a lost one.
-  const sessionKey = (): Buffer =>
-    env.SESSION_HMAC_KEY
-      ? decode(env.SESSION_HMAC_KEY, "SESSION_HMAC_KEY")
-      : (readKeyFile(path.join(dataDir, SESSION_KEY_FILE)) ?? createKeyFile(dataDir, SESSION_KEY_FILE));
+  const sessionKey = (): Buffer => {
+    if (env.SESSION_HMAC_KEY) return decode(env.SESSION_HMAC_KEY, "SESSION_HMAC_KEY");
+    const kept = readKeyFile(path.join(dataDir, SESSION_KEY_FILE));
+    if (kept) return kept;
+    const database = existingDatabase(dataDir);
+    const made = createKeyFile(dataDir, SESSION_KEY_FILE);
+    if (database) {
+      log.warn(
+        { file: path.join(dataDir, SESSION_KEY_FILE) },
+        "SESSION_HMAC_KEY is not set and there was no session.key next to the database: a new key was made, and everyone who is signed in with a token has to sign in again. If you did set the key before, it no longer reaches the proxy.",
+      );
+    }
+    return made;
+  };
   return { vaultKey: vaultKey(), sessionHmacKey: sessionKey() };
 }

@@ -12,7 +12,8 @@ import {
   verifyVaultKey,
   type Credentials,
 } from "../auth/credentials.js";
-import { ownerOnly, SEALED_AGAIN_MESSAGE } from "../state/store.js";
+import { SEALED_AGAIN_MESSAGE } from "../state/store.js";
+import { ownerOnly } from "../util/keys.js";
 import { log } from "../util/log.js";
 import type { EmailPushConfig } from "./emailpush.js";
 import { currentTrace } from "../jmap/trace.js";

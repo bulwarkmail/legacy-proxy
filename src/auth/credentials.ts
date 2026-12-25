@@ -9,6 +9,8 @@ export interface Credentials {
   /** OAuth access-token expiry in epoch milliseconds. */
   expiresAt?: number;
   scopes?: string[];
+  /** Where the login was accepted, for one that is stored (auth/storedLogin.ts). */
+  server?: string;
 }
 
 /**
@@ -225,7 +227,7 @@ export async function openCredentials(key: Buffer, place: SealPlace, vault: Buff
   return JSON.parse(unseal(key, place, vault).toString("utf8")) as Credentials;
 }
 
-/** The mail credentials stored in an IMAP backend account row. */
-export async function openAccountCredentials(key: Buffer, row: { slug: string; vault: Buffer }): Promise<Credentials> {
-  return openCredentials(key, sealPlace.account(row.slug), row.vault);
+/** The mail credentials stored in an IMAP backend account row. To sign in with them, see auth/storedLogin.ts. */
+export function openAccountCredentials(key: Buffer, row: { slug: string; vault: Buffer }): Credentials {
+  return JSON.parse(unseal(key, sealPlace.account(row.slug), row.vault).toString("utf8")) as Credentials;
 }

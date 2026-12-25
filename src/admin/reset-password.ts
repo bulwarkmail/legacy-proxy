@@ -8,9 +8,9 @@ import { SettingsFile } from "./settings.js";
 try {
   const settings = new SettingsFile(process.env.DATA_DIR ?? path.join(process.cwd(), "data"));
   if (!settings.get().adminPassword) {
-    fs.writeSync(1, "No admin password is set. The setup code is in the log of the last start.\n");
+    fs.writeSync(1, "No admin password is set. Restart the proxy for a setup code in its log.\n");
   } else {
-    settings.update({ adminPassword: undefined });
+    settings.update(() => ({ adminPassword: undefined }));
     fs.writeSync(1, "The admin password is removed. Restart the proxy and use the setup code from its log to set a new one.\n");
   }
 } catch (e) {

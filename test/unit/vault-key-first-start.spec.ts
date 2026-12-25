@@ -107,7 +107,7 @@ async function gmailWorks(dir: string, key: Buffer) {
 async function imapWorks(dir: string, key: Buffer) {
   const s = new Store(dir, key);
   try {
-    return (await openAccountCredentials(key, s.getAccount(SLUG)!)).password;
+    return openAccountCredentials(key, s.getAccount(SLUG)!).password;
   } finally {
     s.close();
   }

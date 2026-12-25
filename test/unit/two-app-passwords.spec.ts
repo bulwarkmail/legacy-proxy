@@ -44,7 +44,7 @@ async function storedPassword(username: string) {
   const store = new Store(dir);
   try {
     const row = store.getAccount(`generic:${username}`)!;
-    return (await openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), row)).password;
+    return openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), row).password;
   } finally {
     store.close();
   }

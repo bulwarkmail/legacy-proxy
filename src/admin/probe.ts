@@ -1,45 +1,30 @@
 // Asks one service of a mail server whether it is there, without a login:
 // connect, encryption, greeting, and what sign-in it offers. Every failure is
 // a Problem that says what to change. Nothing a server sends that isn't the
-// expected protocol is passed on, and link-local addresses, where clouds keep
-// their metadata service, are never contacted.
+// expected protocol is passed on. The connections check their address and try
+// every one of a name (util/allowedAddress.ts).
 
-import dns from "node:dns/promises";
 import net from "node:net";
 import tls from "node:tls";
 import type { ProviderService } from "../auth/providers.js";
+import { checkedConnection, isBlockedAddress, resolveHost, type Resolve } from "../util/allowedAddress.js";
 import { connectionProblem, Problem } from "./problems.js";
 import type { ServiceSettings } from "./servers.js";
 
 export const PROBE_TIMEOUT_MS = 8_000;
 const MAX_BYTES = 64 * 1024;
 
-const linkLocal = new net.BlockList();
-linkLocal.addSubnet("169.254.0.0", 16, "ipv4");
-linkLocal.addSubnet("0.0.0.0", 8, "ipv4");
-linkLocal.addSubnet("224.0.0.0", 3, "ipv4");
-linkLocal.addSubnet("fe80::", 10, "ipv6");
-linkLocal.addSubnet("ff00::", 8, "ipv6");
-linkLocal.addAddress("::", "ipv6");
-// AWS's metadata address over IPv6.
-linkLocal.addAddress("fd00:ec2::254", "ipv6");
-
-export type Resolve = (host: string) => Promise<{ address: string; family: number }[]>;
-export const resolveHost: Resolve = async (host) =>
-  net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : dns.lookup(host, { all: true });
-
-/** The address to connect to for `host`; a Problem when there is none or it is one the proxy never contacts. */
-export async function addressOf(host: string, resolve: Resolve = resolveHost): Promise<string> {
+/** The addresses of `host`; a Problem when there are none or one is of the kind the proxy never contacts. */
+export async function addressesOf(host: string, resolve: Resolve = resolveHost): Promise<string[]> {
   let answers: { address: string; family: number }[];
   try {
     answers = await inTime(resolve(host), 5_000, () => new Problem("dns", { host }));
   } catch (e) {
     throw e instanceof Problem ? e : new Problem("dns", { host });
   }
-  const first = answers[0];
-  if (!first) throw new Problem("dns", { host });
-  if (answers.some((a) => linkLocal.check(a.address, net.isIPv6(a.address) ? "ipv6" : "ipv4"))) throw new Problem("address_blocked", { host });
-  return first.address;
+  if (!answers.length) throw new Problem("dns", { host });
+  if (answers.some((a) => isBlockedAddress(a.address))) throw new Problem("address_blocked", { host });
+  return answers.map((a) => a.address);
 }
 
 export function inTime<T>(p: Promise<T>, ms: number, late: () => Error): Promise<T> {
@@ -135,12 +120,11 @@ const softwareIn = (text: string): string | null => {
 /** Connects to a service as configured and says goodbye; throws a Problem. */
 export async function probe(service: ProviderService, s: ServiceSettings, opts: ProbeOptions = {}): Promise<ProbeResult> {
   const { host, port, security } = s;
-  const address = await addressOf(host, opts.resolve);
   const sockets: net.Socket[] = [];
   const at: { stage: "connect" | "handshake" | "talk" } = { stage: "connect" };
   const encrypt = async (over: net.Socket | null): Promise<tls.TLSSocket> => {
     const sock = tls.connect({
-      ...(over ? { socket: over } : { host: address, port }),
+      ...(over ? { socket: over } : { host, port, ...checkedConnection(host, opts.resolve) }),
       ...serverName(host),
       // Judged below, so a caller that only looks for servers can go on.
       rejectUnauthorized: false,
@@ -168,7 +152,7 @@ export async function probe(service: ProviderService, s: ServiceSettings, opts: 
     let sock: net.Socket;
     if (security === "tls") sock = await encrypt(null);
     else {
-      sock = net.connect({ host: address, port });
+      sock = net.connect({ host, port, ...checkedConnection(host, opts.resolve) });
       sockets.push(sock);
       await connected(sock, "connect");
       at.stage = "talk";

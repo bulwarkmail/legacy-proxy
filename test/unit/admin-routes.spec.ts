@@ -56,11 +56,16 @@ async function page(b: Browser, method: "GET" | "POST" | "PUT" | "DELETE", url: 
     ...(payload ? { payload } : {}),
     headers: { ...(b.cookie ? { cookie: b.cookie } : {}), ...(b.csrf ? { "x-csrf-token": b.csrf } : {}), ...headers },
   });
-  const set = res.headers["set-cookie"];
-  if (typeof set === "string") b.cookie = set.split(";")[0]!;
+  const set = [res.headers["set-cookie"] ?? []].flat().map((c) => c.split(";")[0]!);
+  if (set.length) b.cookie = set.join("; ");
   const body = res.body ? res.json() : null;
   if (body?.csrf) b.csrf = body.csrf;
   return { status: res.statusCode, body, headers: res.headers };
+}
+/** The page's way to change a server: the password typed again, then the change with the proof of it. */
+async function change(b: Browser, method: "POST" | "PUT" | "DELETE", url: string, payload?: object) {
+  const { body } = await page(b, "POST", "confirm", { password: PASSWORD });
+  return page(b, method, url, payload, { "x-confirmation": body.confirmation });
 }
 const api = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: object, headers: Record<string, string> = {}) =>
   app.inject({ method, url: API + url, ...(payload ? { payload } : {}), headers: { authorization: `Bearer ${TOKEN}`, ...headers } });
@@ -120,11 +125,13 @@ describe("the page", () => {
   it("keeps its session in a cookie scripts and other sites don't get", async () => {
     const c: Browser = {};
     const plain = await page(c, "POST", "sign-in", { password: PASSWORD });
-    expect(plain.headers["set-cookie"]).toMatch(/^bulwark_proxy=[\w-]{43}; Path=\/proxy; HttpOnly; SameSite=Strict$/);
+    const [session, known] = plain.headers["set-cookie"] as unknown as string[];
+    expect(session).toMatch(/^bulwark_proxy=[\w-]{43}; Path=\/proxy; HttpOnly; SameSite=Strict$/);
+    expect(known).toMatch(/^bulwark_proxy_known=[\w-]+\.[\w-]+; Path=\/proxy; HttpOnly; SameSite=Strict; Max-Age=31536000$/);
     const https = await page({}, "POST", "sign-in", { password: PASSWORD }, { "x-forwarded-proto": "https" });
-    expect(https.headers["set-cookie"]).toMatch(/; Secure$/);
+    for (const cookie of https.headers["set-cookie"] as unknown as string[]) expect(cookie).toMatch(/; Secure/);
     expect((await page(c, "POST", "sign-out", {})).status).toBe(204);
-    c.cookie = String(plain.headers["set-cookie"]).split(";")[0]!;
+    c.cookie = session!.split(";")[0]!;
     expect((await page(c, "GET", "overview")).status).toBe(401);
   });
 
@@ -142,7 +149,8 @@ describe("the page", () => {
     expect((await page({ ...forged, csrf: "x".repeat(43) }, "POST", "servers", server())).status).toBe(403);
     expect((await page({ ...b }, "POST", "servers", server(), { "sec-fetch-site": "same-site" })).status).toBe(403);
     // A form can send text, not JSON.
-    const form = await app.inject({ method: "POST", url: "/proxy/api/servers", payload: JSON.stringify(server()), headers: { cookie: b.cookie!, "x-csrf-token": b.csrf!, "content-type": "text/plain" } });
+    const { confirmation } = (await page(b, "POST", "confirm", { password: PASSWORD })).body;
+    const form = await app.inject({ method: "POST", url: "/proxy/api/servers", payload: JSON.stringify(server()), headers: { cookie: b.cookie!, "x-csrf-token": b.csrf!, "x-confirmation": confirmation, "content-type": "text/plain" } });
     expect(form.statusCode).toBe(415);
     expect((await api("GET", "/state")).json().servers.count).toBe(0);
   });
@@ -183,8 +191,26 @@ describe("the page", () => {
     expect(res.body.results.map((r: { code: string }) => r.code)).toEqual(["address_blocked", "address_blocked"]);
   });
 
+  // Bulwark is at the same address (the token is set): a script of the webmail
+  // could use the cookie and read the second token, but has no password.
+  it("changes nothing without the password typed for that very change", async () => {
+    const session = { cookie: b.cookie!, csrf: (await page({ ...b }, "GET", "session")).body.csrf };
+    for (const [method, url] of [["POST", "servers"], ["PUT", "servers/x"], ["DELETE", "servers/x"]] as const) {
+      expect((await page({ ...session }, method, url, server())).body.error.code, url).toBe("confirm_password");
+    }
+    const { body } = await page({ ...session }, "POST", "confirm", { password: PASSWORD });
+    expect((await page({ ...session }, "PUT", "servers/x", server(), { "x-confirmation": body.confirmation })).status).toBe(404);
+    expect((await page({ ...session }, "PUT", "servers/x", server(), { "x-confirmation": body.confirmation })).status).toBe(403);
+    expect((await page({ ...session }, "POST", "confirm", { password: "wrong" })).status).toBe(401);
+  });
+
+  it("tells when a reverse proxy it doesn't know makes everyone one address", async () => {
+    expect((await page({}, "GET", "session")).body.sharedAddress).toBeUndefined();
+    expect((await page({}, "GET", "session", undefined, { "x-forwarded-for": "203.0.113.9" })).body.sharedAddress).toBe(true);
+  });
+
   it("puts a saved server in use at once, and signs people in through it", async () => {
-    const saved = await page(b, "POST", "servers", server());
+    const saved = await change(b, "POST", "servers", server());
     expect(saved.status).toBe(201);
     id = saved.body.id;
     const login = await signIn("uma@test.local", "pw", { host: "mail.example.com", "x-forwarded-proto": "https" });
@@ -197,20 +223,19 @@ describe("the page", () => {
   });
 
   it("keeps two servers apart by domain", async () => {
-    expect((await page(b, "POST", "servers", server())).body.error).toMatchObject({ code: "everyone_taken", serverId: id });
-    const second = await page(b, "POST", "servers", server(["other.test"]));
+    expect((await change(b, "POST", "servers", server())).body.error).toMatchObject({ code: "everyone_taken", serverId: id });
+    const second = await change(b, "POST", "servers", server(["other.test"]));
     expect(second.status).toBe(201);
-    expect((await page(b, "PUT", `servers/${id}`, server(["other.test"]))).body.error.code).toBe("domain_taken");
+    expect((await change(b, "PUT", `servers/${id}`, server(["other.test"]))).body.error.code).toBe("domain_taken");
     expect((await signIn("max@other.test", "pw2")).statusCode).toBe(200);
-    expect((await page(b, "DELETE", `servers/${second.body.id}`)).status).toBe(204);
+    expect((await change(b, "DELETE", `servers/${second.body.id}`)).status).toBe(204);
   });
 
   it("signs people out of a server that is removed, and forgets their logins", async () => {
     const token = (await signIn("uma@test.local", "pw")).json().token as string;
     const session = () => app.inject({ url: "/jmap/session", headers: { authorization: `Bearer ${token}` } });
-    expect((await page(b, "PUT", `servers/${id}`, { ...server(), smtp: { host: "127.0.0.1", port: 2, security: "none" } })).status).toBe(200);
     expect((await session()).statusCode).toBe(200);
-    expect((await page(b, "DELETE", `servers/${id}`)).status).toBe(204);
+    expect((await change(b, "DELETE", `servers/${id}`)).status).toBe(204);
     expect((await session()).statusCode).toBe(401);
     const { Store } = await import("../../src/state/store.js");
     const store = new Store(dir);

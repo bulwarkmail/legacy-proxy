@@ -1,6 +1,7 @@
 import { ImapFlow } from "imapflow";
 import type { Credentials } from "../auth/credentials.js";
 import { connectHost } from "../auth/discovery.js";
+import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
@@ -33,6 +34,8 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     port: provider.imap.port,
     secure,
     ...(starttls ? { doSTARTTLS: true } : {}),
+    // Handed to net.connect and tls.connect as it is.
+    ...(provider.imap.checked ? { tls: checkedConnection(provider.imap.host) as object } : {}),
     auth,
     logger: imapflowLogger,
   });

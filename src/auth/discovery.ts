@@ -344,7 +344,7 @@ export class ProviderDiscovery {
             dnsTimeoutMs: this.opts.dnsTimeoutMs,
             maxBytes: this.opts.maxBytes,
           })),
-      now: deps.now ?? Date.now,
+      now: deps.now ?? (() => Date.now()),
     };
   }
 

@@ -92,7 +92,7 @@ describe("a check past its 24 hours when the proxy starts", () => {
     try {
       const row = store.getAccountById(accountId)!;
       expect(row.cred_check_tag ?? null).toBeNull();
-      expect((await openAccountCredentials(vaultKey, row)).password).toBe("new-password");
+      expect(openAccountCredentials(vaultKey, row).password).toBe("new-password");
       expect(store.getPushSubscription("made-before", accountId)).toBeNull();
     } finally {
       store.close();

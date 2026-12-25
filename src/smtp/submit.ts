@@ -1,6 +1,8 @@
+import net from "node:net";
 import nodemailer from "nodemailer";
 import type { Credentials } from "../auth/credentials.js";
 import { connectHost } from "../auth/discovery.js";
+import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 
@@ -52,7 +54,9 @@ async function smtpTransport(provider: ProviderConfig, creds: Credentials) {
   const { secure, starttls } = transportOf("smtp", provider.smtp);
   const target = await connectHost(provider, provider.smtp);
   const user = loginName(provider.smtp, creds.username);
+  const { host, port, checked } = provider.smtp;
   return nodemailer.createTransport({
+    ...(checked ? { getSocket: checkedSocket(host, port) } : {}),
     host: target.host,
     ...(target.servername ? { servername: target.servername } : {}),
     port: provider.smtp.port,
@@ -65,4 +69,30 @@ async function smtpTransport(provider: ProviderConfig, creds: Credentials) {
       ? { type: "OAuth2", user, accessToken: creds.accessToken }
       : { user, pass: creds.password ?? "" },
   });
+}
+
+const CONNECT_TIMEOUT_MS = 30_000;
+
+/** Opens the connection for nodemailer, which has no lookup option; it adds TLS on top itself. */
+function checkedSocket(host: string, port: number) {
+  return (_options: unknown, done: (err: Error | null, opened?: { connection: net.Socket }) => void): void => {
+    let socket: net.Socket;
+    try {
+      socket = net.connect({ host, port, ...checkedConnection(host) });
+    } catch (e) {
+      return done(e as Error);
+    }
+    const failed = (e: Error) => {
+      socket.destroy();
+      done(Object.assign(e, { command: "CONN" }));
+    };
+    const late = setTimeout(() => socket.destroy(Object.assign(new Error("connection timed out"), { code: "ETIMEDOUT" })), CONNECT_TIMEOUT_MS);
+    socket.once("error", failed);
+    socket.once("close", () => clearTimeout(late));
+    socket.once("connect", () => {
+      clearTimeout(late);
+      socket.off("error", failed);
+      done(null, { connection: socket });
+    });
+  };
 }

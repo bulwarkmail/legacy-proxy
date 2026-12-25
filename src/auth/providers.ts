@@ -16,6 +16,12 @@ export interface TransportEntry {
    * that asks for `%EMAILLOCALPART%`.
    */
   localPartLogin?: boolean;
+  /**
+   * Typed on the proxy's page or sent to the admin API: every connection
+   * checks the address it goes to (util/allowedAddress.ts). Not set for a
+   * providers file.
+   */
+  checked?: boolean;
 }
 
 /** The user name to log in with at a server whose entry is `entry`. */

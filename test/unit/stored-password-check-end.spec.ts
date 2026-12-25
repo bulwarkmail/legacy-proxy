@@ -101,7 +101,7 @@ const row = (username: string) =>
     return {
       gen: r.cred_gen,
       open: !!r.cred_check_tag,
-      inRow: (await openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), r)).password,
+      inRow: openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), r).password,
       subscriptions: s.listPushSubscriptions(r.id).map((p) => p.id),
     };
   });

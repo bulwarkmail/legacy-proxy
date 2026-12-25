@@ -1,8 +1,6 @@
 import type { ImapFlow } from "imapflow";
-import type { Credentials } from "../auth/credentials.js";
 import type { AppConfig } from "../util/config.js";
-import { resolveProvider } from "../auth/providers.js";
-import { openAccountCredentials } from "../auth/credentials.js";
+import { storedLogin } from "../auth/storedLogin.js";
 import { isCredentialRefusal, openImap } from "./client.js";
 import { nextStoredAttemptAt, type Store, type AccountRow } from "../state/store.js";
 import { log } from "../util/log.js";
@@ -80,6 +78,9 @@ export class ImapPool {
   // and the chain of dials for those that have not (see takeFree).
   private verified = new Set<number>();
   private dialLocks = new Map<number, Promise<void>>();
+  // How often each account's connections were retired: a dial that was running
+  // meanwhile logged in with what was replaced, and is not kept.
+  private retired = new Map<number, number>();
   private reaper: NodeJS.Timeout;
 
   constructor(
@@ -182,17 +183,21 @@ export class ImapPool {
       if (Date.now() < nextStoredAttemptAt(current, requestedAt)) {
         throw new Error("stored credentials refused by the mail server; trying again later");
       }
-      const provider = resolveProvider(this.cfg, current.kind);
-      const creds: Credentials = await openAccountCredentials(this.cfg.vaultKey, current);
+      const login = storedLogin(this.cfg, current);
+      const generation = this.retired.get(account.id);
       let client: ImapFlow;
       try {
-        client = await openImap({ provider, creds });
+        client = await openImap(login);
       } catch (e) {
         if (isCredentialRefusal(e)) {
           this.verified.delete(account.id);
           this.store.noteCredentialRefusal(current.id, current.cred_gen);
         }
         throw e;
+      }
+      if (this.retired.get(account.id) !== generation) {
+        client.logout().catch(() => {});
+        throw new Error("the account's login changed meanwhile; try again");
       }
       if (current.cred_refusals > 0) this.store.noteCredentialSuccess(current.id);
       this.verified.add(account.id);
@@ -285,6 +290,7 @@ export class ImapPool {
    * connection logged in with the old ones keeps serving requests.
    */
   retire(accountId: number): void {
+    this.retired.set(accountId, (this.retired.get(accountId) ?? 0) + 1);
     // The new credentials have not opened a connection yet.
     this.verified.delete(accountId);
     for (const role of Object.keys(MAX_PER_ROLE) as PoolRole[]) {

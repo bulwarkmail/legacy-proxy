@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { validateProviders } from "../auth/providers.js";
+import { validateProviders, type TransportEntry } from "../auth/providers.js";
 import { parseLoginGrantSecret } from "../auth/loginGrant.js";
 import { loadKeys, writeProblem } from "./keys.js";
 
@@ -12,6 +12,8 @@ export interface DavConfig {
   allowPlaintext?: boolean;
   /** Log in with the part of the mail login before the `@`, as on IMAP. */
   localPartLogin?: boolean;
+  /** See TransportEntry in auth/providers.ts. */
+  checked?: boolean;
   basePath?: string;
   principalPath?: string;
   /**
@@ -37,9 +39,9 @@ export interface ProviderConfig {
   // the host is loopback or `allowPlaintext` is true (see auth/providers.ts).
   // `localPartLogin`: log in with the part of the user name before the `@`
   // (set by discovery or in providers.json, see auth/providers.ts loginName).
-  imap: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
-  smtp: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
-  sieve: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean } | null;
+  imap: TransportEntry;
+  smtp: TransportEntry;
+  sieve: TransportEntry | null;
   carddav: DavConfig | null;
   /** Optional; omitted or null means no calendars. */
   caldav?: DavConfig | null;

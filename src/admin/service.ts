@@ -6,12 +6,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveProvider, type ProviderService } from "../auth/providers.js";
+import { mustSignInAgain } from "../auth/storedLogin.js";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
 import { text, type Params } from "./messages.js";
-import { connectionProblem, type Problem } from "./problems.js";
-import { probe } from "./probe.js";
-import { fromProvider, newServerId, parseServer, SERVICES, toProvider, type FieldProblem, type MailServer, type NewMailServer } from "./servers.js";
+import { connectionProblem, Problem } from "./problems.js";
+import { addressesOf, probe } from "./probe.js";
+import { fromProvider, newServerId, parseServer, SERVICES, toProvider, withChecks, type FieldProblem, type MailServer, type NewMailServer } from "./servers.js";
 import type { SettingsFile } from "./settings.js";
 import { readQuery, suggest } from "./suggest.js";
 import { testServer, type TestResult } from "./test.js";
@@ -52,9 +53,12 @@ export class Budget {
 }
 
 export interface ServerHooks {
-  /** The settings of a saved server changed. */
-  changed(id: string, before: ProviderConfig): void;
-  /** A saved server is gone. */
+  /**
+   * The settings of a saved server changed: accounts whose logins would now go
+   * somewhere else are deleted (auth/storedLogin.ts). Returns how many.
+   */
+  changed(id: string, before: ProviderConfig): number;
+  /** A saved server is gone, and its accounts with it. */
   removed(id: string, before: ProviderConfig): void;
 }
 
@@ -69,18 +73,34 @@ export class AdminService {
   constructor(
     private readonly cfg: AppConfig,
     private readonly settings: SettingsFile,
-    private readonly options: { gmail: boolean; hooks: ServerHooks },
+    private readonly options: { gmail: boolean; hooks: ServerHooks; accounts: () => { kind: string; accounts: number }[] },
   ) {
-    this.apply();
+    this.use();
   }
 
-  /** Put the saved servers in use, unless they come from a file. */
-  private apply(): void {
-    if (this.cfg.providersFile) return;
-    const servers = this.settings.get().servers;
-    this.cfg.providers = { ...servers };
+  /**
+   * Put the servers of the settings file in use, unless they come from a
+   * providers file. Also called now and then, for what another container
+   * saved. Returns how many accounts were signed out per changed server.
+   */
+  use(): Map<string, number> {
+    const signedOut = new Map<string, number>();
+    if (this.cfg.providersFile) return signedOut;
+    const before = this.cfg.providers;
+    const { servers } = this.settings.get();
+    const after = Object.fromEntries(Object.entries(servers).map(([id, p]) => [id, withChecks(p)]));
+    this.cfg.providers = after;
     const named = process.env.DEFAULT_PROVIDER;
     this.cfg.defaultProvider = named && Object.hasOwn(servers, named) ? named : (this.everyoneServer() ?? "");
+    for (const [id, was] of Object.entries(before)) {
+      if (!Object.hasOwn(after, id)) this.options.hooks.removed(id, was);
+      else if (JSON.stringify(after[id]) !== JSON.stringify(was)) signedOut.set(id, this.options.hooks.changed(id, was));
+    }
+    return signedOut;
+  }
+
+  private accountsOf(id: string): number {
+    return this.options.accounts().find((a) => a.kind === id)?.accounts ?? 0;
   }
 
   private everyoneServer(except?: string): string | undefined {
@@ -114,10 +134,10 @@ export class AdminService {
     return shown.flatMap((name) => (process.env[name]?.trim() ? [{ name, value: process.env[name]!.trim() }] : []));
   }
 
-  servers(): MailServer[] {
+  servers(): (MailServer & { accounts: number })[] {
     return Object.entries(this.cfg.providers).flatMap(([id, raw]) => {
       if (!raw?.imap || !raw.smtp) return [];
-      return [fromProvider(id, resolveProvider(this.cfg, id), raw.domains ?? [])];
+      return [{ ...fromProvider(id, resolveProvider(this.cfg, id), raw.domains ?? []), accounts: this.accountsOf(id) }];
     });
   }
 
@@ -149,33 +169,45 @@ export class AdminService {
     return testServer({ server, username: username.trim(), password, services: wanted as ProviderService[] | undefined });
   }
 
-  create(raw: unknown): MailServer {
-    const server = this.checked(raw);
-    const { servers } = this.settings.get();
-    // An id an earlier file used still belongs to that file's accounts.
-    const id = newServerId(server, (name) => Object.hasOwn(servers, name));
-    this.save({ ...servers, [id]: toProvider(server) });
+  async create(raw: unknown): Promise<MailServer> {
+    const server = await this.checked(raw);
+    let id = "";
+    this.save((servers) => {
+      this.assertFree(server, servers);
+      // Not the name of accounts that lost their server either: their logins
+      // are for another one.
+      const taken = new Set([...Object.keys(servers), ...this.options.accounts().map((a) => a.kind)]);
+      id = newServerId(server, (name) => taken.has(name));
+      return { ...servers, [id]: toProvider(server) };
+    });
     log.info({ server: id }, "mail server added");
     return { id, ...server };
   }
 
-  replace(id: string, raw: unknown): MailServer {
-    this.assertEditable();
+  /** `signedOut`: the accounts whose stored logins were deleted, because they would have gone somewhere else. */
+  async replace(id: string, raw: unknown): Promise<MailServer & { signedOut: number }> {
+    this.saved(id);
+    const server = await this.checked(raw);
+    const signedOut = this.save((servers) => {
+      if (!Object.hasOwn(servers, id)) throw new ApiError(404, "not_found");
+      this.assertFree(server, servers, id);
+      return { ...servers, [id]: toProvider(server) };
+    }).get(id);
+    log.info({ server: id, signedOut: signedOut ?? 0 }, "mail server changed");
+    return { id, ...server, signedOut: signedOut ?? 0 };
+  }
+
+  /** What saving `raw` for the server would do to its accounts. */
+  async preview(id: string, raw: unknown): Promise<{ signedOut: number }> {
     const before = this.saved(id);
-    const server = this.checked(raw, id);
-    this.save({ ...this.settings.get().servers, [id]: toProvider(server) });
-    log.info({ server: id }, "mail server changed");
-    this.options.hooks.changed(id, before);
-    return { id, ...server };
+    const after = toProvider(await this.checked(raw));
+    return { signedOut: mustSignInAgain(before, after) ? this.accountsOf(id) : 0 };
   }
 
   remove(id: string): void {
-    this.assertEditable();
-    const before = this.saved(id);
-    const { [id]: _gone, ...rest } = this.settings.get().servers;
-    this.save(rest);
+    this.saved(id);
+    this.save(({ [id]: _gone, ...rest }) => rest);
     log.info({ server: id }, "mail server removed");
-    this.options.hooks.removed(id, before);
   }
 
   async check() {
@@ -201,6 +233,7 @@ export class AdminService {
   }
 
   private saved(id: string): ProviderConfig {
+    this.assertEditable();
     const { servers } = this.settings.get();
     if (!Object.hasOwn(servers, id)) throw new ApiError(404, "not_found");
     return servers[id]!;
@@ -211,31 +244,48 @@ export class AdminService {
     if (!source.editable) throw new ApiError(409, "read_only", { source: source.source, path: source.path, params: { path: source.path ?? "" } });
   }
 
-  private checked(raw: unknown, id?: string): NewMailServer {
+  /** The server in `raw`, with hosts the proxy would connect to. */
+  private async checked(raw: unknown): Promise<NewMailServer> {
     this.assertEditable();
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ApiError(400, "bad_request");
     const parsed = parseServer(raw);
     if ("problems" in parsed) throw new ApiError(422, "invalid", { fields: parsed.problems });
     const { server } = parsed;
-    if (!server.domains.length) {
-      const other = this.everyoneServer(id);
-      if (other) throw new ApiError(409, "everyone_taken", { serverId: other, fields: [{ field: "domains", code: "required" }] });
-    }
-    for (const [other, p] of Object.entries(this.settings.get().servers)) {
-      const taken = other === id ? undefined : server.domains.find((d) => p.domains?.includes(d));
-      if (taken) throw new ApiError(409, "domain_taken", { params: { domain: taken }, fields: [{ field: "domains", code: "domain" }] });
-    }
+    const blocked = await Promise.all(
+      SERVICES.map(async (service): Promise<FieldProblem[]> => {
+        const host = server[service]?.host;
+        if (!host) return [];
+        // A name that can't be looked up now may be saved; the connection checks again.
+        const e = await addressesOf(host).then(() => null, (e: unknown) => e);
+        return e instanceof Problem && e.code === "address_blocked" ? [{ field: `${service}.host`, code: "address_blocked" }] : [];
+      }),
+    );
+    if (blocked.flat().length) throw new ApiError(422, "invalid", { fields: blocked.flat() });
     return server;
   }
 
-  private save(servers: Record<string, ProviderConfig>): void {
+  /** Throws when another server than `id` already serves what `server` would. */
+  private assertFree(server: NewMailServer, servers: Record<string, ProviderConfig>, id?: string): void {
+    const others = Object.entries(servers).filter(([other]) => other !== id);
+    if (!server.domains.length) {
+      const other = others.find(([, p]) => !p.domains?.length)?.[0];
+      if (other) throw new ApiError(409, "everyone_taken", { serverId: other, fields: [{ field: "domains", code: "required" }] });
+    }
+    for (const [, p] of others) {
+      const taken = server.domains.find((d) => p.domains?.includes(d));
+      if (taken) throw new ApiError(409, "domain_taken", { params: { domain: taken }, fields: [{ field: "domains", code: "domain" }] });
+    }
+  }
+
+  private save(change: (servers: Record<string, ProviderConfig>) => Record<string, ProviderConfig>): Map<string, number> {
     try {
-      this.settings.update({ servers });
+      this.settings.update((current) => ({ servers: change(current.servers) }));
     } catch (e) {
+      if (e instanceof ApiError) throw e;
       log.error({ err: (e as Error).message }, "the mail servers could not be saved");
       throw new ApiError(500, "failed");
     }
-    this.apply();
+    return this.use();
   }
 }
 

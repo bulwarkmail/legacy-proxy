@@ -30,7 +30,11 @@ vi.mock("imapflow", () => ({
 const answers: Record<string, string[]> = {
   "imap.hoster.net": ["203.0.114.10"],
   "smtp.hoster.net": ["203.0.114.11"],
+  "imap.elsewhere.net": ["203.0.114.20"],
+  "smtp.elsewhere.net": ["203.0.114.21"],
 };
+/** The servers a domain's SRV records name. */
+const published: Record<string, string> = {};
 vi.mock("node:dns/promises", () => {
   const lookup = async (host: string) => {
     const list = answers[host];
@@ -38,7 +42,10 @@ vi.mock("node:dns/promises", () => {
     return list.map((address) => ({ address, family: 4 }));
   };
   class Resolver {
-    async resolveSrv(): Promise<never> {
+    async resolveSrv(name: string) {
+      const [, service, domain] = /^_(imaps|submissions)\._tcp\.(.+)$/.exec(name) ?? [];
+      const at = domain && published[domain];
+      if (at) return [{ name: `${service === "imaps" ? "imap" : "smtp"}.${at}`, port: service === "imaps" ? 993 : 465, priority: 0, weight: 0 }];
       throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
     }
   }
@@ -48,6 +55,7 @@ vi.mock("node:dns/promises", () => {
 let app: FastifyInstance;
 let dir: string;
 let warnings: string[];
+let sessionKey: Buffer;
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-proxy-discovery-"));
@@ -64,7 +72,14 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(dir, "providers.json"), JSON.stringify(providers));
   // A provider discovered and proved by a login before this start.
   const { Store } = await import("../../src/state/store.js");
-  const before = new Store(dir);
+  const vaultKey = crypto.randomBytes(32);
+  sessionKey = crypto.randomBytes(32);
+  const before = new Store(dir, vaultKey);
+  // And an account of it, whose login an earlier version stored.
+  const { sealCredentials, sealPlace } = await import("../../src/auth/credentials.js");
+  const slug = "discovered:kept.example:carol@kept.example";
+  const vault = await sealCredentials(vaultKey, sealPlace.account(slug), { mech: "PLAIN", username: "carol@kept.example", password: "pw" });
+  before.upsertAccount({ slug, kind: "discovered:kept.example", host: "imap.hoster.net", username: "carol@kept.example", vault });
   before.saveDiscoveredProvider(
     "kept.example",
     JSON.stringify({
@@ -85,8 +100,8 @@ beforeAll(async () => {
     PROVIDERS_FILE: path.join(dir, "providers.json"),
     DEFAULT_PROVIDER: "keiner",
     DISCOVERY: "autoconfig,srv",
-    VAULT_KEY: crypto.randomBytes(32).toString("base64"),
-    SESSION_HMAC_KEY: crypto.randomBytes(32).toString("base64"),
+    VAULT_KEY: vaultKey.toString("base64"),
+    SESSION_HMAC_KEY: sessionKey.toString("base64"),
     LOG_LEVEL: "silent",
   });
   delete process.env.GMAIL_OAUTH_CLIENT_FILE;
@@ -138,5 +153,39 @@ describe("a provider a login proved before the restart", () => {
     expect(imapOptions[0]).toMatchObject({ host: "203.0.114.10", servername: "imap.hoster.net", port: 993 });
     const session = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: `Bearer ${res.json().token}` } });
     expect(session.statusCode).toBe(200);
+  });
+
+  it("keeps the accounts an earlier version stored a login for", async () => {
+    const { makeSession, signSession } = await import("../../src/auth/session.js");
+    const token = signSession(sessionKey, makeSession({ accountSlug: "discovered:kept.example:carol@kept.example", username: "carol@kept.example" }));
+    expect((await app.inject({ url: "/jmap/session", headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(200);
+  });
+});
+
+describe("a domain that names other servers than before", () => {
+  it("doesn't get the stored logins of the people who signed in at the old ones", async () => {
+    const signIn = (username: string) => app.inject({ method: "POST", url: "/api/login", payload: { username, password: "pw" } });
+    published["moving.example"] = "hoster.net";
+    const alice = (await signIn("alice@moving.example")).json().token as string;
+    const session = () => app.inject({ url: "/jmap/session", headers: { authorization: `Bearer ${alice}` } });
+    expect((await session()).statusCode).toBe(200);
+
+    published["moving.example"] = "elsewhere.net";
+    // Past the hour discovery keeps an answer.
+    const real = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + 2 * 60 * 60_000);
+    imapOptions.length = 0;
+    expect((await signIn("bob@moving.example")).statusCode).toBe(200);
+    const mailboxes = await app.inject({
+      method: "POST",
+      url: "/jmap",
+      headers: { authorization: `Bearer ${alice}` },
+      payload: { using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], methodCalls: [["Mailbox/get", { accountId: "1" }, "0"]] },
+    });
+    expect(mailboxes.statusCode).toBe(401);
+    expect((await session()).statusCode).toBe(401);
+    expect(imapOptions.map((o) => [o.host, (o.auth as { user: string }).user])).toEqual([["203.0.114.20", "bob@moving.example"]]);
+    expect((await signIn("alice@moving.example")).statusCode).toBe(200);
+    clock.mockRestore();
   });
 });

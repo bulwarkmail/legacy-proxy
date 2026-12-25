@@ -15,6 +15,7 @@ import type { Credentials } from "../auth/credentials.js";
 import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
 import type { DavConfig } from "../util/config.js";
+import { checkedFetch } from "../util/checkedFetch.js";
 import { log } from "../util/log.js";
 
 export interface CardDavOpts {
@@ -24,6 +25,8 @@ export interface CardDavOpts {
   basePath?: string;        // e.g. "/dav" - root of the DAV namespace
   principalPath?: string;   // override discovery, e.g. "/dav/addressbook/user@x.io/"
   creds: Credentials;
+  /** Check the address of every connection (see TransportEntry). */
+  checked?: boolean;
   /** Discover calendar-home-set (RFC 4791) instead of addressbook-home-set. */
   caldav?: boolean;
 }
@@ -156,9 +159,9 @@ const isAbort = (e: unknown) =>
 const tooSlow = () => new JmapError("serverUnavailable", "the contacts server did not answer in time");
 const tooLarge = () => new JmapError("serverUnavailable", "the contacts server's answer is too large");
 
-async function fetchInTime(url: string, init: RequestInit): Promise<Response> {
+async function fetchInTime(url: string, init: RequestInit, checked = false): Promise<Response> {
   try {
-    return await fetch(url, init);
+    return await (checked ? checkedFetch : fetch)(url, init);
   } catch (e) {
     throw isAbort(e) ? tooSlow() : e;
   }
@@ -564,7 +567,7 @@ export class CardDavClient {
         ...(body === null ? {} : { body }),
         redirect: "manual",
         signal,
-      });
+      }, this.opts.checked);
       log.debug({ method, url, status: res.status }, "carddav request");
       const location = REDIRECT_STATUSES.has(res.status) ? res.headers.get("location") : null;
       if (!location) return res;
@@ -600,7 +603,7 @@ export class CardDavClient {
         body: '<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>',
         redirect: "manual",
         signal,
-      });
+      }, this.opts.checked);
       log.debug({ url, status: res.status }, "carddav discovery probe");
       // Only the status and Location are used.
       await res.body?.cancel().catch(() => {});

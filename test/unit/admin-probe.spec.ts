@@ -89,6 +89,12 @@ describe("a probe", () => {
     expect(await codeOf("imap", at(143, "none"), { resolve: async () => Promise.reject(new Error("no")) })).toBe("dns");
   });
 
+  it("tries every address of a name, as the mail clients do", async () => {
+    const port = await serve("* OK Dovecot ready.\r\n", imapAnswers("AUTH=PLAIN"));
+    const resolve = async () => [{ address: "127.0.0.2", family: 4 }, { address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
+    expect(await codeOf("imap", at(port, "none"), { resolve, timeoutMs: 3000 })).toBe("Dovecot");
+  });
+
   it("gives up on a server that sends without end", async () => {
     expect(await codeOf("imap", at(await serve("x".repeat(100_000), () => null), "none"))).toBe("failed");
   });

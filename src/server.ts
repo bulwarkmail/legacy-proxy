@@ -10,9 +10,10 @@ import { corsFor, fromBrowser } from "./util/cors.js";
 import { publicUrlFor } from "./util/publicUrl.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
-import { DISCOVERED_PREFIX, emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
+import { DISCOVERED_PREFIX, discoveredKind, emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
-import { sealCredentials, openCredentials, openAccountCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
+import { sealCredentials, openCredentials, seal, sealPlace, unseal, type Credentials } from "./auth/credentials.js";
+import { isTied, LoginForOtherServer, loginTargets, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
 import {
   credentialTag,
   generationValid,
@@ -45,7 +46,7 @@ import { GmailStore } from "./gmail/store.js";
 import { GmailConnection } from "./gmail/connection.js";
 import { isBridgeSecret, registerGmailBackend } from "./gmail/backend.js";
 import { registerGmailRoutes } from "./gmail/routes.js";
-import { Access, secretSetting } from "./admin/access.js";
+import { Access, secretSetting, type CodeUse } from "./admin/access.js";
 import { apiToken, PAGE, registerApi, registerPage } from "./admin/routes.js";
 import { AdminService, VERSION } from "./admin/service.js";
 import { SettingsFile } from "./admin/settings.js";
@@ -63,39 +64,39 @@ const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
 // takes the page away, for deployments that are configured by file only.
 const settings = settingOrExit(() => new SettingsFile(cfg.dataDir));
 const pageOn = settingOrExit(() => onOff("ADMIN_PAGE", true));
-const access = settingOrExit(() => new Access(settings, { setupCode: secretSetting("SETUP_CODE") }));
 const adminToken = settingOrExit(() => apiToken());
+// With the token shared, Bulwark and the page answer at one address.
+const together = adminToken !== null;
+const access = settingOrExit(
+  () => new Access(settings, { setupCode: secretSetting("SETUP_CODE"), strict: together, announce: printCode }),
+);
 // Puts the saved mail servers in use, before anything logs in anywhere.
 const service = new AdminService(cfg, settings, {
   gmail: !!gmailConfig,
-  hooks: {
-    // Connections opened with the old settings end; people stay signed in.
-    changed: (id, before) => {
-      forgetSieveCapabilities(before);
-      forgetSieveCapabilities(resolveProvider(cfg, id));
-      for (const account of store.accountsOfKind(id)) {
-        pool.retire(account.id);
-        idleManager.onCredentialsChanged(account.id);
-      }
-    },
-    removed: (id, before) => {
-      forgetSieveCapabilities(before);
-      for (const account of store.accountsOfKind(id)) {
-        checks.close(account.id);
-        store.deleteAccount(account.id);
-        hub.closeWhere(account.id, () => true);
-        pool.retire(account.id);
-        idleManager.onCredentialsChanged(account.id);
-      }
-    },
-  },
+  accounts: () => store.accountCounts(),
+  hooks: { changed: (id, before) => serverChanged(id, before, resolveProvider(cfg, id)), removed: (id, before) => dropAccounts(id, before) },
 });
+// What another container on the same volume saved, or the command that forgets the password.
+const settingsTimer = setInterval(() => service.use(), 5_000);
+settingsTimer.unref();
 configureBlobCache(cfg.blobCache);
-// A providers file that is no longer mounted, usually: its accounts are there but have no server.
-for (const { kind, accounts } of store.accountCounts()) {
-  if (kind.startsWith(DISCOVERED_PREFIX) || Object.hasOwn(cfg.providers, kind)) continue;
-  log.warn({ server: kind, accounts }, "accounts belong to a mail server that is not configured; they can't be used until it is again");
+// Accounts whose mail server is gone keep their stored logins for a month, in
+// case it comes back (a providers file that wasn't mounted, usually).
+const ORPHANS_KEPT_DAYS = 30;
+function sweepOrphans(): void {
+  const isConfigured = (kind: string) => kind.startsWith(DISCOVERED_PREFIX) || Object.hasOwn(cfg.providers, kind);
+  for (const { kind, accounts, deleted } of store.deleteOrphans(isConfigured, ORPHANS_KEPT_DAYS * 24 * 60 * 60_000)) {
+    log.warn(
+      { server: kind, accounts },
+      deleted
+        ? `deleted the stored logins of accounts whose mail server has not been configured for ${ORPHANS_KEPT_DAYS} days`
+        : `accounts belong to a mail server that is not configured; they can't be used until it is again, and their stored logins are deleted ${ORPHANS_KEPT_DAYS} days after it went missing`,
+    );
+  }
 }
+sweepOrphans();
+const orphanTimer = setInterval(sweepOrphans, 24 * 60 * 60_000);
+orphanTimer.unref();
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
@@ -161,9 +162,8 @@ const calendarWatcher = new CalendarWatcher({
   accounts: () => hub.accountIds(),
   accountById: (id) => store.getAccountById(id),
   stateOf: async (account) => {
-    const provider = resolveProvider(cfg, account.kind);
-    if (!calendarsAvailable(provider)) return null;
-    const creds = await openAccountCredentials(cfg.vaultKey, account);
+    if (!calendarsAvailable(resolveProvider(cfg, account.kind))) return null;
+    const { provider, creds } = storedLogin(cfg, account);
     const state = await calendarEventState({ account, provider, creds });
     return isKnownEventState(state) ? state : null;
   },
@@ -185,6 +185,22 @@ const app = Fastify({
   // which a client shows as an empty attached message; percent-encoding
   // triples non-ASCII names, so leave room for a 255-byte name.
   routerOptions: { maxParamLength: 1024 },
+});
+
+/**
+ * True when a reverse proxy names the client and TRUST_PROXY doesn't cover it:
+ * everyone who comes through it then counts as one address.
+ */
+const isSharedAddress = (req: { headers: Record<string, unknown>; ip: string; socket: { remoteAddress?: string } }): boolean =>
+  req.headers["x-forwarded-for"] !== undefined && req.ip === req.socket.remoteAddress;
+let sharedAddressLoggedAt = -Infinity;
+app.addHook("onRequest", async (req) => {
+  if (!isSharedAddress(req) || Date.now() - sharedAddressLoggedAt < 60 * 60_000) return;
+  sharedAddressLoggedAt = Date.now();
+  log.warn(
+    { address: req.ip },
+    "X-Forwarded-For comes from an address TRUST_PROXY does not cover. If that is your reverse proxy, set TRUST_PROXY to it: until then all its clients count as one address, and the wrong passwords of one hold the others",
+  );
 });
 
 await app.register(cors, { delegator: (req, done) => done(null, corsFor(req.url ?? "")) });
@@ -232,8 +248,69 @@ if (gmailConfig && gmailStore) {
   app.addHook("onClose", async () => gmailStore.close());
 }
 
-if (pageOn) await registerPage(app as unknown as FastifyInstance, { access, service, together: adminToken !== null });
+if (pageOn) await registerPage(app as unknown as FastifyInstance, { access, service, together, sharedAddress: isSharedAddress });
 await registerApi(app as unknown as FastifyInstance, { token: adminToken, service, hasPassword: () => access.hasPassword });
+
+/** Ends everything that is signed in to the account's mail server. */
+function disconnect(accountId: number): void {
+  pool.retire(accountId);
+  idleManager.onCredentialsChanged(accountId);
+}
+
+/** Deletes the accounts of a mail server with their stored logins, and ends their sessions. */
+function dropAccounts(kind: string, before: ProviderConfig): number {
+  forgetSieveCapabilities(before);
+  const accounts = store.accountsOfKind(kind);
+  for (const { id } of accounts) {
+    checks.close(id);
+    store.deleteAccount(id);
+    hub.closeWhere(id, () => true);
+    disconnect(id);
+  }
+  return accounts.length;
+}
+
+/**
+ * The settings of a mail server changed. Where its accounts' logins would now
+ * go somewhere they were not accepted (mustSignInAgain), they are deleted;
+ * otherwise they are tied to the new settings and people stay signed in.
+ */
+function serverChanged(kind: string, before: ProviderConfig, after: ProviderConfig): number {
+  forgetSieveCapabilities(after);
+  if (mustSignInAgain(before, after)) return dropAccounts(kind, before);
+  forgetSieveCapabilities(before);
+  tieAccounts(kind, loginTargets(before), after);
+  // Connections made with the old settings end.
+  for (const { id } of store.accountsOfKind(kind)) disconnect(id);
+  return 0;
+}
+
+/** Seals the logins that are tied to `was` again, tied to the settings in `now`. */
+function tieAccounts(kind: string, was: string | undefined, now: ProviderConfig): void {
+  for (const row of store.accountsOfKind(kind)) {
+    const place = sealPlace.account(row.slug);
+    const again = (sealed: Buffer): Buffer => {
+      try {
+        const creds = JSON.parse(unseal(cfg.vaultKey, place, sealed).toString("utf8")) as Credentials;
+        return creds.server === was ? seal(cfg.vaultKey, place, Buffer.from(JSON.stringify(tie(creds, now)), "utf8")) : sealed;
+      } catch {
+        return sealed;
+      }
+    };
+    store.replaceVaults(row.id, again(row.vault), row.cred_check_vault ? again(row.cred_check_vault) : null);
+  }
+}
+
+/** False when the account's stored login is not for the server it has now: its sessions sign in again. */
+function hasLoginForServer(account: AccountRow): boolean {
+  if (!isTied(cfg, account.kind)) return true;
+  try {
+    storedLogin(cfg, account);
+    return true;
+  } catch (e) {
+    return !(e instanceof LoginForOtherServer);
+  }
+}
 
 function sendLimited(
   reply: import("fastify").FastifyReply,
@@ -315,6 +392,14 @@ function keepDiscovered(found: LoginProvider): void {
   const before = cfg.discovered.get(discovered.domain);
   if (before && JSON.stringify(before) === json) return;
   cfg.discovered.set(discovered.domain, structuredClone(found.provider));
+  // The domain names other servers now. Whoever signed in at the old ones signs
+  // in again; until then nothing sends their logins to the new ones.
+  if (before && mustSignInAgain(before, found.provider)) {
+    for (const { id } of store.accountsOfKind(found.name)) {
+      hub.closeWhere(id, () => true);
+      disconnect(id);
+    }
+  } else if (before) tieAccounts(found.name, loginTargets(before), found.provider);
   try {
     store.saveDiscoveredProvider(discovered.domain, json);
   } catch (e) {
@@ -332,6 +417,8 @@ function loadDiscoveredProviders(): void {
       continue;
     }
     cfg.discovered?.set(row.domain, p);
+    // Logins stored before they were tied to their server belong to this one.
+    tieAccounts(discoveredKind(row.domain), undefined, p);
     kept++;
   }
   if (kept) log.info({ providers: kept }, "discovered providers kept by earlier logins loaded");
@@ -516,6 +603,11 @@ async function runCheckAttempt(accountId: number): Promise<CheckAttemptResult> {
   } catch {
     return "unanswered";
   }
+  // Not a password for this server: nothing to check, the new one replaces it.
+  if (!mayUse(cfg, row.kind, checked, provider)) {
+    answerCheck(row, "refused");
+    return "answered";
+  }
   // The proxy's own login with the password it holds: no client's address is
   // counted for it or can hold it; it has login slots of its own.
   const gate = await logins.beginOwn();
@@ -560,8 +652,19 @@ type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 50
  */
 async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
   const existing = store.getAccount(s.slug);
-  const vault = await sealCredentials(cfg.vaultKey, sealPlace.account(s.slug), s.creds);
-  const save = (rotate: boolean): SignInOutcome => ({
+  const vault = await sealCredentials(cfg.vaultKey, sealPlace.account(s.slug), tie(s.creds, s.provider));
+  // The server was changed or removed while this sign-in ran: it proved
+  // nothing about the new one.
+  const outdated = (): boolean => {
+    if (!isTied(cfg, s.providerName)) return false;
+    try {
+      return loginTargets(resolveProvider(cfg, s.providerName)) !== loginTargets(s.provider);
+    } catch {
+      return true;
+    }
+  };
+  const retry: SignInOutcome = { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN };
+  const save = (rotate: boolean): SignInOutcome => outdated() ? retry : ({
     ok: true,
     account: store.upsertAccount({
       slug: s.slug,
@@ -577,6 +680,8 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
   // The credentials the row holds: the stored ones, or during a check the
   // ones that opened it.
   const held = await unsealed(existing.slug, existing.vault);
+  // Stored for the servers the account had before: replaced at once.
+  if (held && !mayUse(cfg, existing.kind, held, s.provider)) return save(true);
   if (held && sameCredentials(held, s.creds)) return save(false);
   // Stored credentials that can't be read, or that the server refused
   // already, are replaced at once.
@@ -597,6 +702,7 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
   }
   // Confirmed valid next to the stored one not long ago: no check again.
   if (bothValid(existing.id, s.tag)) return { ok: true, account: existing };
+  if (outdated()) return retry;
   const since = Date.now();
   const opened = store.openCredentialCheck(existing.id, { vault, tag: s.tag, since });
   if (!opened) return again ? { ok: false, status: 503, retryAfterSec: 1, error: TRY_AGAIN } : recordSignIn(s, true);
@@ -633,7 +739,7 @@ function bearerSession(token: string): { account: AccountRow; token: SessionToke
   const account = store.getAccount(sess.accountSlug);
   if (!account) return null;
   if (!generationValid(sessionGeneration(sess), sess.cf, account.cred_gen, account.cred_rotated_by)) return null;
-  if (store.isSessionEnded(tokenHash(token))) return null;
+  if (store.isSessionEnded(tokenHash(token)) || !hasLoginForServer(account)) return null;
   return { account, token: sess };
 }
 
@@ -752,9 +858,8 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // Sieve scripts (RFC 9661) are read from the server, which must still
     // hold the body the blobId was given for.
     if (scriptNameFromBlobId(store, account.id, req.params.blobId) !== null) {
-      const provider = resolveProvider(cfg, account.kind);
+      const { provider, creds } = storedLogin(cfg, account);
       if (!provider.sieve) return reply.code(404).send({ error: "blob not found" });
-      const creds = await openAccountCredentials(cfg.vaultKey, account);
       const body = await fetchScriptBlob({ account, provider, creds, store }, req.params.blobId);
       if (body === null) return reply.code(404).send({ error: "blob not found" });
       reply.header("Content-Type", allowedType ?? "application/sieve");
@@ -1087,7 +1192,7 @@ async function authn(req: {
       if (held) return held;
       const account = store.getAccountById(cached.accountId);
       // A login validated under an older credential generation is asked again.
-      if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by)) {
+      if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by) && hasLoginForServer(account)) {
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);
@@ -1182,7 +1287,7 @@ app
   .listen({ port, host: process.env.LISTEN_HOST ?? "0.0.0.0" })
   .then(() => {
     log.info({ port, version: VERSION, ...(cfg.publicUrlSet === false ? {} : { publicUrl: cfg.publicUrl }) }, "legacy-proxy listening");
-    if (pageOn && access.printedCode) printSetupCode(access.printedCode);
+    if (pageOn) access.announceSetup();
   })
   .catch((e) => {
     log.fatal({ err: e }, "failed to listen");
@@ -1194,6 +1299,8 @@ const shutdown = async () => {
   try {
     await app.close();
     calendarWatcher.stop();
+    clearInterval(settingsTimer);
+    clearInterval(orphanTimer);
     await idleManager.closeAll();
     // Best-effort flush so the burst of changes a user just made still reaches
     // any connected SSE / push relay before we exit.
@@ -1244,19 +1351,18 @@ function onOff(name: string, otherwise: boolean): boolean {
   throw new Error(`${name}=${JSON.stringify(process.env[name])}: write on or off`);
 }
 
-/** The setup code in the container's log, on lines of its own so it stands out between the JSON lines. */
-function printSetupCode(code: string): void {
+/** A code in the container's log, on lines of its own so it stands out between the JSON lines. */
+function printCode(code: string, use: CodeUse): void {
   if (log.level === "silent") return;
   const rule = "=".repeat(62);
   // With the token shared, Bulwark is in front and this port isn't published.
   const at =
-    cfg.publicUrlSet !== false
-      ? cfg.publicUrl
-      : process.env.ADMIN_API_TOKEN_FILE
-        ? "http://<address of Bulwark>"
-        : `http://<this server>:${cfg.port}`;
-  const why = service.configured ? "Set an admin password (optional)" : "Set up the mail server";
-  fs.writeSync(1, `${rule}\n  ${why}: ${at}${PAGE}/\n  Setup code: ${code}\n${rule}\n`);
+    cfg.publicUrlSet !== false ? cfg.publicUrl : together ? "http://<address of Bulwark>" : `http://<this server>:${cfg.port}`;
+  const lines =
+    use === "held"
+      ? ["Someone keeps entering wrong passwords on the proxy's page.", `To sign in anyway: ${at}${PAGE}/`, `Code to enter with your password: ${code}`]
+      : [`${service.configured ? "Set an admin password (optional)" : "Set up the mail server"}: ${at}${PAGE}/`, `Setup code: ${code}`];
+  fs.writeSync(1, `${rule}\n${lines.map((l) => `  ${l}\n`).join("")}${rule}\n`);
 }
 
 /** Opens a database; a VAULT_KEY that doesn't open it stops the start with its message, nothing changed. */

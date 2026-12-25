@@ -10,6 +10,7 @@
 import { TLSSocket, connect as tlsConnect } from "node:tls";
 import { Socket, connect as netConnect } from "node:net";
 import type { Credentials } from "../auth/credentials.js";
+import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 
 interface SieveOpts {
@@ -20,6 +21,8 @@ interface SieveOpts {
   allowPlaintext?: boolean;
   /** Log in with the part of the user name before the `@`. */
   localPartLogin?: boolean;
+  /** Check the address of the connection (see TransportEntry). */
+  checked?: boolean;
   /** Not needed to read the capabilities (see greet). */
   creds?: Credentials;
   servername?: string;
@@ -131,14 +134,15 @@ export class SieveClient {
     // a completed STARTTLS, or a plain connection the provider entry allows.
     assertTransport("sieve", this.opts);
     const { secure, starttls } = transportOf("sieve", this.opts);
+    const checked = this.opts.checked ? checkedConnection(this.opts.host) : {};
     await new Promise<void>((resolve, reject) => {
       const onErr = (e: Error) => reject(e);
       this.sock = secure
-        ? tlsConnect({ host: this.opts.host, port: this.opts.port, servername: this.opts.servername ?? this.opts.host }, () => {
+        ? tlsConnect({ host: this.opts.host, port: this.opts.port, ...checked, servername: this.opts.servername ?? this.opts.host }, () => {
             this.sock.off("error", onErr);
             resolve();
           })
-        : netConnect({ host: this.opts.host, port: this.opts.port }, () => {
+        : netConnect({ host: this.opts.host, port: this.opts.port, ...checked }, () => {
             this.sock.off("error", onErr);
             resolve();
           });

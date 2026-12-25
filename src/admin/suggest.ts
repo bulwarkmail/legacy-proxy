@@ -10,10 +10,10 @@ import dns from "node:dns/promises";
 import https from "node:https";
 import net from "node:net";
 import { autoconfigUrls, DISCOVERY_DEFAULTS, fetchPinned, orderSrv, parseAutoconfig, srvOffer, type Candidate, type SrvRecord } from "../auth/discovery.js";
-import { pinnedLookup } from "../util/pushTarget.js";
 import type { Params } from "./messages.js";
 import { Problem } from "./problems.js";
-import { addressOf, inTime, probe, resolveHost, type Resolve } from "./probe.js";
+import { checkedConnection, resolveHost, type Resolve } from "../util/allowedAddress.js";
+import { addressesOf, inTime, probe } from "./probe.js";
 import { cleanDomain, cleanHost, defaultPath, type NewMailServer, type Security, type ServiceSettings } from "./servers.js";
 
 export type Source = "autoconfig" | "srv" | "probe" | "guess";
@@ -197,12 +197,12 @@ class Search {
   }
 
   private async sameServer(host: string, names: string[]): Promise<string | null> {
-    const address = await quiet(addressOf(host, this.deps.resolve), null);
+    const mine = await quiet(addressesOf(host, this.deps.resolve), []);
     for (const name of names.slice(0, 5)) {
       const clean = name.includes("*") ? null : cleanHost(name);
       if (!clean || net.isIP(clean)) continue;
-      const other = await quiet(addressOf(clean, this.deps.resolve), null);
-      if (other && other === address) return clean;
+      const theirs = await quiet(addressesOf(clean, this.deps.resolve), []);
+      if (theirs.some((a) => mine.includes(a))) return clean;
     }
     return null;
   }
@@ -280,8 +280,7 @@ export async function davAt(
   let url = new URL(`https://${net.isIPv6(host) ? `[${host}]` : host}:${port}${defaultPath(service)}`);
   for (let hop = 0; hop < 4; hop++) {
     const name = url.hostname.replace(/^\[|\]$/g, "");
-    const address = await addressOf(name, opts.resolve);
-    const res = await askDav(url, address, opts.ca);
+    const res = await askDav(url, opts);
     if (res.status >= 300 && res.status < 400 && res.location) {
       const next = new URL(res.location, url);
       if (next.protocol !== "https:" || next.username || next.password) return null;
@@ -296,7 +295,7 @@ export async function davAt(
   return null;
 }
 
-function askDav(url: URL, address: string, ca?: string): Promise<{ status: number; location?: string; authenticate: string }> {
+function askDav(url: URL, { resolve: find, ca }: { resolve?: Resolve; ca?: string }): Promise<{ status: number; location?: string; authenticate: string }> {
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
@@ -305,7 +304,7 @@ function askDav(url: URL, address: string, ca?: string): Promise<{ status: numbe
         path: url.pathname + url.search,
         method: "PROPFIND",
         headers: { depth: "0", "content-type": "application/xml; charset=utf-8" },
-        lookup: pinnedLookup(address, net.isIPv6(address) ? 6 : 4),
+        ...checkedConnection(url.hostname, find),
         agent: false,
         timeout: PROBE_MS,
         ...(ca ? { ca } : {}),

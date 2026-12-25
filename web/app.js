@@ -142,14 +142,14 @@ class ApiError extends Error {
   }
 }
 
-async function call(method, path, body) {
+async function call(method, path, body, confirmation) {
   let res;
   let data = null;
   try {
     res = await fetch(`api/${path}`, {
       method,
       credentials: "same-origin",
-      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(csrf ? { "X-CSRF-Token": csrf } : {}) },
+      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(csrf ? { "X-CSRF-Token": csrf } : {}), ...(confirmation ? { "X-Confirmation": confirmation } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
     if (res.status !== 204) data = await res.json();
@@ -166,14 +166,17 @@ async function call(method, path, body) {
 }
 
 const CANCELLED = Symbol("cancelled");
-/** A change that may need the admin password again; CANCELLED when it was not given. */
-async function change(method, path, body) {
+/**
+ * A request that may need the admin password again; CANCELLED when it was not
+ * given. The proof for it stays in this page, where no other script sees it.
+ */
+async function withPassword(method, path, body) {
   try {
     return await call(method, path, body);
   } catch (e) {
     if (e.code !== "confirm_password") throw e;
-    if (!(await askPassword())) return CANCELLED;
-    return call(method, path, body);
+    const confirmation = await askPassword();
+    return confirmation ? call(method, path, body, confirmation) : CANCELLED;
   }
 }
 
@@ -193,6 +196,9 @@ function show(title, { step, end, lead } = {}, ...children) {
   (first ?? heading).focus();
 }
 
+/** Behind a reverse proxy TRUST_PROXY doesn't name, others' wrong tries count for this browser too. */
+const sharedAddress = (session) => (session.sharedAddress ? notice("warning", t("ui.shared_address")) : null);
+
 /** Plain HTTP to another machine: anyone on the way reads what is typed. */
 const plainHttp = () =>
   location.protocol === "http:" && !/^(localhost|.*\.localhost|127\.[\d.]+|\[::1\])$/.test(location.hostname) ? notice("warning", t("ui.plain_http")) : null;
@@ -200,9 +206,9 @@ const plainHttp = () =>
 async function start(problem) {
   const session = await call("GET", "session");
   csrf = session.csrf ?? null;
-  if (session.state === "code") return codeScreen(problem);
+  if (session.state === "code") return codeScreen(session, problem);
   if (session.state === "password") return passwordScreen();
-  if (session.state === "sign_in") return signInScreen(problem);
+  if (session.state === "sign_in") return signInScreen(session, problem);
   return home(true);
 }
 
@@ -213,7 +219,7 @@ async function home(first = false) {
   return overviewScreen(overview);
 }
 
-function codeScreen(problem) {
+function codeScreen(session, problem) {
   const code = field(t("ui.code.label"), input({ autocomplete: "off", autofocus: true, placeholder: "XXXX-XXXX-XXXX" }));
   code.classList.add("code");
   const el = form(
@@ -223,6 +229,7 @@ function codeScreen(problem) {
       passwordScreen();
     },
     plainHttp(),
+    sharedAddress(session),
     code,
     h("div", { class: "actions" }, submit(t("ui.code.continue"))),
   );
@@ -266,16 +273,27 @@ function passwordScreen() {
   );
 }
 
-function signInScreen(problem) {
+function signInScreen(session, problem) {
   const password = field(t("ui.sign_in.label"), input({ type: "password", autocomplete: "current-password", autofocus: true }));
+  // Shown once the address is held: the code from the log opens it.
+  const code = field(t("ui.sign_in.log_code"), input({ autocomplete: "off", placeholder: "XXXX-XXXX-XXXX" }));
+  code.classList.add("code");
+  code.hidden = true;
   const el = form(
     async () => {
       if (!password.control.value) return password.fail(t("field.required"));
-      ({ csrf } = await call("POST", "sign-in", { password: password.control.value }));
+      try {
+        ({ csrf } = await call("POST", "sign-in", { password: password.control.value, ...(code.control.value.trim() ? { code: code.control.value } : {}) }));
+      } catch (e) {
+        if (e.code === "held") code.hidden = false;
+        throw e;
+      }
       await home(true);
     },
     plainHttp(),
+    sharedAddress(session),
     password,
+    code,
     h("details", {}, h("summary", {}, t("ui.sign_in.forgot")), h("p", { class: "muted" }, t("ui.sign_in.forgot_body")),
       h("p", { class: "code muted" }, h("code", {}, "docker compose exec legacy-proxy node dist/admin/reset-password.js && docker compose restart legacy-proxy"))),
     h("div", { class: "actions" }, submit(t("ui.sign_in.button"))),
@@ -310,8 +328,7 @@ const askPassword = () =>
     return form(
       async () => {
         if (!password.control.value) return password.fail(t("field.required"));
-        await call("POST", "confirm", { password: password.control.value });
-        done(true);
+        done((await call("POST", "confirm", { password: password.control.value })).confirmation);
       },
       password,
       h("div", { class: "actions" }, button(t("ui.cancel"), () => done(null)), submit(t("ui.confirm.button"))),
@@ -336,7 +353,8 @@ function findScreen(flow) {
       find.textContent = t("ui.find.busy");
       announce(t("ui.find.busy"));
       try {
-        const found = await call("POST", "suggest", { query: typed });
+        const found = await withPassword("POST", "suggest", { query: typed });
+        if (found === CANCELLED) return;
         settingsScreen({ ...flow, query: typed, suggestion: found, server: found.server, open: found.found ? [] : ["imap", "smtp"], username: typed.includes("@") ? typed : "" });
       } catch (e) {
         if (!e.fields?.length) throw e;
@@ -549,6 +567,19 @@ function testScreen(flow) {
   const verdict = h("div", { hidden: true });
   const test = h("button", { type: "submit", class: "button" }, t("ui.test.button"));
   const savable = !flow.onlyTest;
+  // Said before saving: a login is never sent to a server it wasn't made for.
+  const signsOut = h("div", { hidden: true });
+  if (savable && flow.id) {
+    call("POST", `servers/${encodeURIComponent(flow.id)}/preview`, server).then(
+      ({ signedOut }) => {
+        if (!signedOut) return;
+        signsOut.replaceChildren(notice("warning", t("ui.test.signs_out", { count: signedOut })));
+        signsOut.hidden = false;
+      },
+      // Whatever is wrong with the settings is said when they are saved.
+      () => {},
+    );
+  }
   const save = savable ? button(t("ui.save_anyway"), () => run(saveServer)) : null;
 
   const invalid = (e) => {
@@ -571,13 +602,15 @@ function testScreen(flow) {
       test.textContent = t("ui.test.busy");
       announce(t("ui.test.busy"));
       const ask = async (service) => {
-        const { results: [r] } = await call("POST", "test", { server, username: flow.username, password: password.control.value, services: [service] });
-        seen[service] = r;
+        const answer = await withPassword("POST", "test", { server, username: flow.username, password: password.control.value, services: [service] });
+        if (answer === CANCELLED) return false;
+        seen[service] = answer.results[0];
         draw();
+        return true;
       };
       try {
         // IMAP first: a wrong password is tried once, not five times.
-        await ask("imap");
+        if (!(await ask("imap"))) return void (results.hidden = true);
         const rest = wanted.filter((s) => s !== "imap");
         if (seen.imap.code === "wrong_password") for (const s of rest) seen[s] = { status: "skipped", message: t("problem.sign_in_first") };
         else await Promise.all(rest.map(ask));
@@ -609,10 +642,11 @@ function testScreen(flow) {
     h("div", {}, test),
     results,
     verdict,
+    signsOut,
     h("div", { class: "actions" }, flow.onlyTest ? button(t("ui.back"), () => home()) : button(t("ui.back"), () => settingsScreen({ ...flow, username: username.control.value })), save),
   );
   const saveServer = async () => {
-    const saved = flow.id ? await change("PUT", `servers/${encodeURIComponent(flow.id)}`, server) : await change("POST", "servers", server);
+    const saved = flow.id ? await withPassword("PUT", `servers/${encodeURIComponent(flow.id)}`, server) : await withPassword("POST", "servers", server);
     if (saved === CANCELLED) return;
     if (flow.first) return doneScreen(flow.overview);
     await home();
@@ -669,16 +703,18 @@ function serverRow(server, overview, state) {
         link(t("ui.servers.test"), () => testScreen({ ...flow, onlyTest: true }), server.imap.host),
         ...(overview.servers.editable ? [
           link(t("ui.change"), () => settingsScreen(flow), server.imap.host),
-          link(t("ui.remove"), () => removeServer(server), server.imap.host)] : []))));
+          link(t("ui.remove"), () => removeServer(server, overview), server.imap.host)] : []))));
 }
 
-async function removeServer(server) {
+async function removeServer(server, overview) {
+  const everyone = overview.list.find((s) => s.id !== server.id && s.domains.length === 0);
   const gone = await dialog(t("ui.servers.remove_title", { host: server.imap.host }), (done) => {
     const el = form(
       async () => {
-        if ((await change("DELETE", `servers/${encodeURIComponent(server.id)}`)) !== CANCELLED) done(true);
+        if ((await withPassword("DELETE", `servers/${encodeURIComponent(server.id)}`)) !== CANCELLED) done(true);
       },
-      h("p", { class: "muted" }, t("ui.servers.remove_body")),
+      h("p", { class: "muted" }, t("ui.servers.remove_body", { count: server.accounts })),
+      server.domains.length && everyone ? notice("warning", t("ui.servers.remove_everyone", { domains: server.domains.join(", "), host: everyone.imap.host })) : null,
       h("div", { class: "actions" }, button(t("ui.cancel"), () => done(null)), h("button", { type: "submit", class: "button danger" }, t("ui.remove"))),
     );
     return el;
