@@ -44,7 +44,9 @@ function fakeServer(delimiter: string, paths: string[]) {
       }),
     mailboxRename: async (from: string, to: string) => {
       renames.push([from, to]);
-      folders[folders.indexOf(from)] = to;
+      folders.forEach((p, i) => {
+        if (p === from || p.startsWith(from + delimiter)) folders[i] = to + p.slice(from.length);
+      });
       return { path: from, newPath: to };
     },
   };
@@ -76,4 +78,20 @@ it("keeps the whole name when a folder moves to another parent", async () => {
   );
   expect(result.notUpdated ?? {}).toEqual({});
   expect(renames).toEqual([["webmaster@example.de", "Projects/webmaster@example.de"]]);
+});
+
+it("keeps the ids and the order of the folders below a renamed one", async () => {
+  const acc = account();
+  const { client } = fakeServer("/", ["INBOX", "a_c", "a_c/x", "a_c/x/y", "abc", "abc/x"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const [, top, x, y, , other] = boxes.map((m) => m.id);
+  const ctx = { account: acc, client, store };
+  await mailboxSet({ accountId: String(acc.id), update: { [x!]: { sortOrder: 3 }, [y!]: { sortOrder: 7 } } }, ctx);
+  await mailboxSet({ accountId: String(acc.id), update: { [top!]: { name: "Projects" } } }, ctx);
+  const after = await listMailboxes(client, acc, store);
+  expect(after.find((m) => m.id === top)).toMatchObject({ name: "Projects", parentId: null });
+  expect(after.find((m) => m.id === x)).toMatchObject({ name: "x", parentId: top, sortOrder: 3 });
+  expect(after.find((m) => m.id === y)).toMatchObject({ name: "y", parentId: x, sortOrder: 7 });
+  expect(after.find((m) => m.id === other)).toMatchObject({ name: "x", parentId: boxes[4]!.id });
+  expect(after).toHaveLength(6);
 });

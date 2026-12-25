@@ -1021,10 +1021,23 @@ export class Store {
   // Update the cached path/parent for a mailbox after an IMAP RENAME. The
   // listMailboxes upsert deliberately does not touch (name, parent_id) on
   // conflict — it can't tell a rename from a name reuse — so callers that
-  // know they renamed must announce it here.
+  // know they renamed must announce it here. RENAME takes the folders below
+  // along (RFC 3501 §6.3.5), so their paths move too. A row still held under
+  // one of the new paths is of a folder that is gone.
   updateMailboxPath(accountId: number, mailboxId: number, newName: string, newParentId: number | null): void {
-    this.prep(`UPDATE mailbox SET name = ?, parent_id = ? WHERE id = ? AND account_id = ?`)
-      .run(newName, newParentId, mailboxId, accountId);
+    this.db.transaction(() => {
+      const old = this.prep(`SELECT name, delim FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(mailboxId, accountId) as { name: string; delim: string } | undefined;
+      if (!old) return;
+      this.prep(`UPDATE OR REPLACE mailbox SET name = ?, parent_id = ? WHERE id = ? AND account_id = ?`)
+        .run(newName, newParentId, mailboxId, accountId);
+      if (!old.delim) return;
+      const below = old.name + old.delim;
+      this.prep(
+        `UPDATE OR REPLACE mailbox SET name = ? || substr(name, length(?) + 1)
+         WHERE account_id = ? AND id <> ? AND substr(name, 1, length(?)) = ?`,
+      ).run(newName + old.delim, below, accountId, mailboxId, below, below);
+    })();
   }
 
   putMailboxSortOrder(accountId: number, mailboxId: number, sortOrder: number): void {
