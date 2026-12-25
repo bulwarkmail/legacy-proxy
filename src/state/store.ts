@@ -1203,7 +1203,8 @@ export class Store {
 
   // Upsert semantics: a minimal row (thread scan) must never null out a full
   // row (Email/get) and vice versa, so every nullable column keeps whichever
-  // side has data — incoming value wins when non-null.
+  // side has data — incoming value wins when non-null. A row stored under
+  // another uidvalidity is of another message and keeps nothing.
   upsertEmailCacheRows(rows: EmailCacheUpsert[]): void {
     if (rows.length === 0) return;
     const stmt = this.prep(
@@ -1223,9 +1224,13 @@ export class Store {
          headers_full  = MAX(excluded.headers_full, headers_full),
          preview       = COALESCE(excluded.preview, preview)`,
     );
+    const dropOther = this.prep(
+      `DELETE FROM email_cache WHERE account_id = ? AND mailbox_id = ? AND uid = ? AND uidvalidity <> ?`,
+    );
     const now = Date.now();
     const txn = this.db.transaction((items: EmailCacheUpsert[]) => {
       for (const r of items) {
+        dropOther.run(r.accountId, r.mailboxId, r.uid, r.uidvalidity);
         stmt.run(
           r.accountId, r.mailboxId, r.uidvalidity, r.uid,
           r.threadId ?? null, r.internaldate ?? 0, r.size ?? null,
