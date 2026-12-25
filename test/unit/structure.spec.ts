@@ -45,6 +45,34 @@ describe("body part selection (RFC 8621 §4.1.4)", () => {
     expect(sel.hasAttachment).toBe(true);
   });
 
+  it("lists named text files and other parts of an alternative as attachments", () => {
+    const parsed = structureToBodyParts(
+      {
+        type: "multipart/mixed",
+        childNodes: [
+          {
+            type: "multipart/alternative",
+            part: "1",
+            childNodes: [
+              { type: "text/plain", part: "1.1", size: 10 },
+              { type: "text/html", part: "1.2", size: 20, parameters: { name: "mail.html" } },
+              { type: "application/pdf", part: "1.3", size: 30 },
+            ],
+          },
+          { type: "text/plain", part: "2", size: 10, disposition: "inline", dispositionParameters: { filename: "a.log" } },
+          { type: "text/csv", part: "3", size: 10, disposition: "inline", dispositionParameters: { filename: "a.csv" } },
+          { type: "text/plain", part: "4", size: 10 },
+        ],
+      },
+      () => "b",
+    );
+    const sel = selectBodies(parsed);
+    // The unnamed text at the end is a list footer, not a file.
+    expect(sel.textBody.map((p) => p.partId)).toEqual(["1.1", "4"]);
+    expect(sel.htmlBody.map((p) => p.partId)).toEqual(["1.2"]);
+    expect(sel.attachments.map((p) => p.partId)).toEqual(["1.3", "2", "3"]);
+  });
+
   it("lists an attached email as one attachment and keeps its text out of the body", () => {
     const parsed = structureToBodyParts(
       {
