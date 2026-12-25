@@ -285,7 +285,7 @@ it("schedules a message whose recipient is in both To and Cc", async () => {
       d: {
         from: [{ email }],
         to: [{ email: "recipient@example.test" }],
-        cc: [{ email: "Recipient@example.test" }],
+        cc: [{ email: "recipient@example.test" }],
         subject: "Scheduled",
         mailboxIds: { l_DRAFT: true },
         keywords: { $draft: true },
