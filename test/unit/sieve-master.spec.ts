@@ -200,6 +200,14 @@ describe("a script that includes another", () => {
 });
 
 describe("on a server with include", () => {
+  it("switches the active script and the responder when both are asked for at once", async () => {
+    await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
+    await set({ create: { c1: { name: "more", blobId: upload(FILTERS) } } });
+    await vacation({ isEnabled: true, textBody: "Away." });
+    await Promise.all([set({ onSuccessActivateScript: await idOf("more") }), vacation({ isEnabled: false })]);
+    expect(fake.scripts.get(MASTER_NAME)).toBe(master('include :personal "more";'));
+  });
+
   it("writes no master before the responder is switched on: SETACTIVE moves the slot", async () => {
     const res = await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
     expect(res.created?.c1).toMatchObject({ name: "filters", isActive: true });

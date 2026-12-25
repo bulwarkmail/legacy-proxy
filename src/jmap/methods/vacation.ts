@@ -4,6 +4,7 @@ import { encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, forbidden } from "../errors.js";
 import { SieveClient } from "../../sieve/client.js";
 import type { Credentials } from "../../auth/credentials.js";
+import { inTurn } from "../../sieve/turns.js";
 import { generateScript, readVacation, writeVacation, type VacationProps } from "../../sieve/vacation.js";
 import { changesOrCannotCalculate, type ChangesResponse } from "./_shared.js";
 
@@ -102,7 +103,7 @@ export async function vacationSet(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (!ctx.provider.sieve) throw forbidden();
-  const oldState = vacationState(ctx.store, ctx.account.id);
+  let oldState = vacationState(ctx.store, ctx.account.id);
   const patch = args.update?.singleton;
   // There is one VacationResponse, "singleton" (RFC 8621 §8): any other id names nothing.
   const strangers = Object.keys(args.update ?? {}).filter((id) => id !== "singleton");
@@ -128,38 +129,42 @@ export async function vacationSet(
     if (answer) return answer;
     throw e;
   }
-  const c = new SieveClient({ ...ctx.provider.sieve, creds: ctx.creds });
-  await c.connect();
-  try {
-    // The stored response is read from the server, not from the cache: what
-    // is written back must not be older than what the server holds. A read
-    // that fails fails the call, or blanks would be written over the message.
-    const complete = PATCHABLE.every((key) => key in patch);
-    const v = patched(complete ? BLANK : await readVacation(c, true), patch);
+  const { sieve } = ctx.provider;
+  return inTurn(ctx.account.id, async () => {
+    oldState = vacationState(ctx.store, ctx.account.id);
+    const c = new SieveClient({ ...sieve, creds: ctx.creds });
+    await c.connect();
     try {
-      await writeVacation(c, v);
-    } catch (e) {
-      const answer = refused(e);
-      if (answer) return answer;
-      throw e;
+      // The stored response is read from the server, not from the cache: what
+      // is written back must not be older than what the server holds. A read
+      // that fails fails the call, or blanks would be written over the message.
+      const complete = PATCHABLE.every((key) => key in patch);
+      const v = patched(complete ? BLANK : await readVacation(c, true), patch);
+      try {
+        await writeVacation(c, v);
+      } catch (e) {
+        const answer = refused(e);
+        if (answer) return answer;
+        throw e;
+      }
+      ctx.store.bumpState(ctx.account.id, "vacation");
+      // The responder's script is a SieveScript too, and writing it may have
+      // changed which script is active.
+      ctx.store.bumpState(ctx.account.id, "sieve");
+      // Write through: we just wrote `v`, so the next read is free. Cache after
+      // the bump so the entry carries the new counter.
+      rememberVacation(ctx.store, ctx.account.id, v);
+      return {
+        accountId: args.accountId,
+        oldState,
+        newState: vacationState(ctx.store, ctx.account.id),
+        updated: { singleton: null },
+        ...(notFound ? { notUpdated: notFound } : {}),
+      };
+    } finally {
+      await c.logout();
     }
-    ctx.store.bumpState(ctx.account.id, "vacation");
-    // The responder's script is a SieveScript too, and writing it may have
-    // changed which script is active.
-    ctx.store.bumpState(ctx.account.id, "sieve");
-    // Write through: we just wrote `v`, so the next read is free. Cache after
-    // the bump so the entry carries the new counter.
-    rememberVacation(ctx.store, ctx.account.id, v);
-    return {
-      accountId: args.accountId,
-      oldState,
-      newState: vacationState(ctx.store, ctx.account.id),
-      updated: { singleton: null },
-      ...(notFound ? { notUpdated: notFound } : {}),
-    };
-  } finally {
-    await c.logout();
-  }
+  });
 }
 
 export async function vacationChanges(
