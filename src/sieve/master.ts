@@ -92,7 +92,7 @@ function rewrite(
   if (first) out.push(emit(first));
   if (added.last) out.push(emit(added.last));
   const text = out.join(eol) + eol;
-  return /^\s*require\b[^;]*\binclude\b/m.test(text) ? text : `require ["include"];${eol}${text}`;
+  return requiresInclude(text) ? text : `require ["include"];${eol}${text}`;
 }
 
 /** A new master. `carried` is the script that was active before it, which it runs as the active one. */
@@ -140,10 +140,96 @@ export function excludeResponder(body: string, name: string): string {
   return rewrite(body, (line) => (line.optional && line.name === name ? null : line));
 }
 
-// What a Sieve script is made of, as far as finding its commands goes:
-// comments, a multi-line string, a quoted string, a word or a tag, and
-// anything else one character at a time (RFC 5228 §2.3, §2.4.2).
-const TOKEN = /#[^\n]*|\/\*[\s\S]*?\*\/|text:[ \t]*(?:#[^\n]*)?\r?\n[\s\S]*?^\.\r?$|"(?:[^"\\]|\\[\s\S])*"|:?[A-Za-z_][A-Za-z0-9_]*|[\s\S]/gm;
+const LINE_BREAK = /[ \t]*(?:#[^\n]*|\r?)\n/y;
+const SPACE = /\s+/y;
+const WORD = /:?[A-Za-z_][A-Za-z0-9_]*/y;
+
+/** Where the lines of a multi-line string that starts at `from` end: past the line holding a dot alone. */
+function textEnd(body: string, from: number): number {
+  for (let at = from; ; ) {
+    const next = body.indexOf("\n", at);
+    const end = next < 0 ? body.length : next;
+    if (body[at] === "." && (end === at + 1 || (end === at + 2 && body[at + 1] === "\r"))) return end;
+    if (next < 0) return end;
+    at = next + 1;
+  }
+}
+
+/** The position past the quote that closes the string opened at `from`, or -1. */
+function quoteEnd(body: string, from: number): number {
+  for (let at = from + 1; at < body.length; at++) {
+    if (body[at] === "\\") at++;
+    else if (body[at] === '"') return at + 1;
+  }
+  return -1;
+}
+
+/**
+ * What a Sieve script is made of, as far as finding its commands goes:
+ * quoted strings, words and tags, and anything else one character at a time
+ * (RFC 5228 §2). White space, comments and multi-line strings are left out.
+ * A comment or a string that is not closed takes the rest of the script.
+ */
+function tokensOf(body: string): string[] {
+  const tokens: string[] = [];
+  const match = (re: RegExp, at: number): number => {
+    re.lastIndex = at;
+    return re.test(body) ? re.lastIndex : -1;
+  };
+  for (let at = 0; at < body.length; ) {
+    const space = match(SPACE, at);
+    if (space >= 0) {
+      at = space;
+      continue;
+    }
+    const char = body[at]!;
+    if (char === "#") {
+      const end = body.indexOf("\n", at);
+      if (end < 0) break;
+      at = end;
+      continue;
+    }
+    if (char === "/" && body[at + 1] === "*") {
+      const end = body.indexOf("*/", at + 2);
+      if (end < 0) break;
+      at = end + 2;
+      continue;
+    }
+    if (char === '"') {
+      const end = quoteEnd(body, at);
+      if (end < 0) break;
+      tokens.push(body.slice(at, end));
+      at = end;
+      continue;
+    }
+    const end = match(WORD, at);
+    if (end < 0) {
+      tokens.push(char);
+      at++;
+      continue;
+    }
+    const word = body.slice(at, end);
+    const lines = word.toLowerCase() === "text" && body[end] === ":" ? match(LINE_BREAK, end + 1) : -1;
+    if (lines >= 0) {
+      at = textEnd(body, lines);
+      continue;
+    }
+    tokens.push(word);
+    at = end;
+  }
+  return tokens;
+}
+
+/** Whether the Sieve script `body` requires the `include` extension. */
+function requiresInclude(body: string): boolean {
+  let required = false;
+  for (const token of tokensOf(body)) {
+    if (token === ";") required = false;
+    else if (token.toLowerCase() === "require") required = true;
+    else if (required && token === '"include"') return true;
+  }
+  return false;
+}
 
 /**
  * Whether the Sieve script `body` includes the personal script `name`
@@ -151,7 +237,7 @@ const TOKEN = /#[^\n]*|\/\*[\s\S]*?\*\/|text:[ \t]*(?:#[^\n]*)?\r?\n[\s\S]*?^\.\
  * string is not one, and neither is what a script it includes includes.
  */
 export function scriptIncludes(body: string, name: string): boolean {
-  const tokens = (body.match(TOKEN) ?? []).filter((t) => !/^(?:\s+|#|\/\*)/.test(t));
+  const tokens = tokensOf(body);
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.toLowerCase() !== "include") continue;
     let personal = true;
