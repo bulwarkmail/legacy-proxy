@@ -1229,7 +1229,8 @@ export async function emailSet(
   const mutated =
     Object.keys(created).length > 0 ||
     Object.keys(updated).length > 0 ||
-    destroyed.length > 0;
+    destroyed.length > 0 ||
+    changes.incomplete;
   if (mutated) {
     invalidateSearchCacheForAccount(ctx.account.id);
     ctx.store.recordChanges(ctx.account.id, "email", changes);
@@ -1391,7 +1392,7 @@ interface EmailChanges {
   created: string[];
   updated: string[];
   destroyed: string[];
-  /** A message got an id the server didn't tell, so clients must read the folder again. */
+  /** There are messages whose id the server didn't tell, so clients must read the folder again. */
   incomplete: boolean;
 }
 
@@ -1511,7 +1512,19 @@ async function applyEmailUpdatesBatched(
     try {
       const result = await runUpdate(ops, ctx);
       for (const op of ops) done(op, result);
-    } catch {
+    } catch (err) {
+      // Without the MOVE extension a move is a copy and then a delete. When
+      // the delete was refused the copies are there, and a retry would add more.
+      const { srcMbox, destMbox } = ops[0]!;
+      const copied = destMbox !== null && !ctx.client.capabilities.has("MOVE");
+      if (copied || ops.length === 1) {
+        for (const op of ops) out.notUpdated[op.id] = toSetError(err);
+        if (copied) {
+          out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+          out.changes.incomplete = true;
+        }
+        continue;
+      }
       // The batched command failed as a unit — retry each id individually so
       // per-id success/error reporting stays exact.
       for (const op of ops) {
