@@ -238,8 +238,11 @@ export class PushIdleManager {
 
     client.on("close", () => {
       log.info({ accountId: account.id }, "idle: connection closed");
+      // One that never became the worker's connection has its reconnect from
+      // the failed connect, and may close after the next one is up.
+      if (worker.client !== client) return;
       if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
-      if (worker.client === client) worker.client = null;
+      worker.client = null;
       this.scheduleReconnect(account, worker);
     });
 
@@ -250,7 +253,14 @@ export class PushIdleManager {
     // Open INBOX. imapflow returns a lock that other ops would normally need;
     // we hold it for the lifetime of the connection so IDLE never gets
     // interrupted by a mid-flight FETCH on this socket.
-    const inbox = await client.mailboxOpen("INBOX");
+    let inbox: unknown;
+    try {
+      inbox = await client.mailboxOpen("INBOX");
+    } catch (err) {
+      // The server can refuse INBOX and keep the connection.
+      client.logout().catch(() => {});
+      throw err;
+    }
     if (worker.closing) {
       client.logout().catch(() => {});
       return;

@@ -162,4 +162,26 @@ describe("an IDLE connection that finds INBOX otherwise than the last one left i
     stream.end();
     await idle.closeAll();
   });
+
+  it("logs out a connection that can't open INBOX and keeps to one connection after it", async () => {
+    const { hub, idle, clients } = setup({ uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 });
+    vi.mocked(openImap).mockImplementationOnce(async () => {
+      const c = imapClient({ uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 });
+      c.mailboxOpen.mockRejectedValue(new Error("mailbox is locked"));
+      clients.push(c);
+      return c as never;
+    });
+    const stream = openStream(hub);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(clients).toHaveLength(2);
+    expect(clients[0].logout).toHaveBeenCalledTimes(1);
+
+    // The first one closes only now.
+    clients[0].handlers.get("close")!();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(clients).toHaveLength(2);
+
+    stream.end();
+    await idle.closeAll();
+  });
 });
