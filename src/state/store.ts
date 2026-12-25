@@ -517,15 +517,17 @@ export class Store {
     const now = Date.now();
     const before = this.getAccount(p.slug);
     const stmt = this.prep(
-      `INSERT INTO account(slug, kind, host, username, vault, created_at)
-       VALUES(?,?,?,?,?,?)
+      // A new row starts at a generation none before it under this name had, so
+      // a session of a deleted one stays ended.
+      `INSERT INTO account(slug, kind, host, username, vault, created_at, cred_gen)
+       VALUES(?,?,?,?,?,?,?)
        ON CONFLICT(slug) DO UPDATE SET kind=excluded.kind, host=excluded.host,
          username=excluded.username, vault=excluded.vault,
          cred_gen = cred_gen + ?, cred_refused = 0, cred_refusals = 0, cred_first_refusal = 0,
          cred_rotated_by = CASE WHEN ? THEN ? ELSE cred_rotated_by END`,
     );
     const rotate = p.rotate ? 1 : 0;
-    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now, rotate, rotate, p.rotatedBy ?? null);
+    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now, now, rotate, rotate, p.rotatedBy ?? null);
     // Replaced credentials have nothing left to check.
     if (rotate) this.prep(`UPDATE account SET ${NO_CHECK} WHERE slug = ?`).run(p.slug);
     const row = this.prep(`SELECT * FROM account WHERE slug = ?`).get(p.slug) as AccountRow;
@@ -685,15 +687,15 @@ export class Store {
    * Erases the stored login of an account whose mail server is another one
    * now. Its sessions end, as after a refused password, and nothing signs in
    * for it. The account stays with all its owner made: identities, signatures,
-   * Sieve script ids, the order of folders and push subscriptions, which go on
-   * with the next sign-in. `mailMoved`: the IMAP server is among what changed.
+   * Sieve script ids, the order of folders and push subscriptions. What of it
+   * goes on is known at the next sign-in (settleAccount). `mailMoved`: the IMAP
+   * server is among what changed.
    */
   forgetLogin(accountId: number, mailMoved: boolean): void {
     this.db.transaction(() => {
       if (mailMoved) this.prep(`UPDATE account SET mail_moved = 1 WHERE id = ?`).run(accountId);
       // The generation moves, which ends the sessions. The push subscriptions
-      // are not ended with it (endOldSubscriptions): nothing says that somebody
-      // else has the account now.
+      // are not ended with it (endOldSubscriptions): it may be the same mailbox.
       this.prep(
         `UPDATE account SET vault = x'', cred_refused = 1, cred_refusals = 0, cred_first_refusal = 0,
            cred_gen = cred_gen + 1, cred_rotated_by = NULL, ${NO_CHECK}
@@ -716,7 +718,8 @@ export class Store {
   /** Give an account to another server. Its stored login was sealed for the old one and is erased. */
   moveAccount(accountId: number, to: { slug: string; kind: string }): void {
     this.forgetLogin(accountId, true);
-    this.prep(`UPDATE account SET slug = ?, kind = ? WHERE id = ?`).run(to.slug, to.kind, accountId);
+    // Its sessions were for the old name; the generation is new for the new one, as in upsertAccount.
+    this.prep(`UPDATE account SET slug = ?, kind = ?, cred_gen = ? WHERE id = ?`).run(to.slug, to.kind, Date.now(), accountId);
   }
 
   /** The folders with the most cached mails, for telling whether a mailbox is still the same. */
@@ -739,16 +742,19 @@ export class Store {
    * The account's server settings are settled again after forgetLogin. With
    * `newMailbox` everything read from the mailbox before is dropped, and the
    * folders get new ids, so no id handed out for one of the old mails can name
-   * one of the new. The order the owner gave them stays, by name.
+   * one of the new. The order the owner gave them stays, by name. Uploads and
+   * push subscriptions go too: the devices that made them read the old mailbox.
+   * Cached parts of mails go whenever the IMAP server moved.
    */
   settleAccount(accountId: number, newMailbox: boolean): void {
     this.db.transaction(() => {
+      this.prep(`DELETE FROM blob_cache WHERE account_id IN (SELECT id FROM account WHERE id = ? AND mail_moved = 1)`).run(accountId);
       this.prep(`UPDATE account SET mail_moved = 0 WHERE id = ?`).run(accountId);
       if (!newMailbox) return;
       const order = this.prep(
         `SELECT m.name, s.sort_order FROM mailbox_sort_order s JOIN mailbox m ON m.id = s.mailbox_id WHERE s.account_id = ? ORDER BY m.id`,
       ).all(accountId) as { name: string; sort_order: number }[];
-      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "mailbox_sort_order", "mailbox"]) {
+      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
         this.prep(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
       }
       for (const { name, sort_order } of order) {

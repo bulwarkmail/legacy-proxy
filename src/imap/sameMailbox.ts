@@ -13,9 +13,8 @@ const MAILS = 20;
 const TIMEOUT_MS = 10_000;
 
 /**
- * Compares a few known mails of the largest folders with the server's. Without
- * a match it says no. With no mail known at all, no id of one was handed out
- * either, and whatever the mailbox is, nothing about it is wrong.
+ * Compares a few known mails of the largest folders with the server's. Only a
+ * match says yes: with no mail known, or none of them found, it is no.
  */
 export async function isSameMailbox(client: ImapFlow, store: Store, accountId: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
@@ -26,7 +25,7 @@ export async function isSameMailbox(client: ImapFlow, store: Store, accountId: n
     return await Promise.race([compare(client, store, accountId), late]);
   } catch (e) {
     // The connection is in the middle of a command nobody waits for.
-    log.warn({ accountId, err: (e as Error).message }, "could not compare the mailbox with the one from before; starting its cache over");
+    log.warn({ accountId, err: (e as Error).message }, "could not compare the mailbox with the one from before; taking it for another one");
     client.close();
     return false;
   } finally {
@@ -35,10 +34,8 @@ export async function isSameMailbox(client: ImapFlow, store: Store, accountId: n
 }
 
 async function compare(client: ImapFlow, store: Store, accountId: number): Promise<boolean> {
-  const folders = store.largestCachedFolders(accountId, FOLDERS);
-  if (!folders.length) return true;
   let found = 0;
-  for (const folder of folders) {
+  for (const folder of store.largestCachedFolders(accountId, FOLDERS)) {
     const known = new Map(store.latestCachedMails(accountId, folder.id, folder.uidvalidity, MAILS).map((m) => [m.uid, m]));
     if (!known.size) continue;
     let lock;

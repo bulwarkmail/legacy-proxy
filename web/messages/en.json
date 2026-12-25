@@ -165,7 +165,7 @@
   "ui.test.busy": "Testing…",
   "ui.test.works": "Works",
   "ui.test.said": "The mail server said: {text}",
-  "ui.test.signs_out": "Saving signs people out, because their passwords would go to another place than before. They sign in again and find their identities, signatures and notifications as they were. Signed in now: {count}.",
+  "ui.test.signs_out": "Saving signs people out, because their passwords would go to another place than before. They sign in again and find their identities and signatures as they were. Signed in now: {count}.",
   "ui.test.all_ok": "Everything works.",
   "ui.test.some_failed": "The test found problems.",
 

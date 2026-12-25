@@ -11,7 +11,7 @@ import { corsFor, fromBrowser } from "./util/cors.js";
 import { publicUrlFor } from "./util/publicUrl.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
-import { DISCOVERED_PREFIX, discoveredKind, emailDomain, resolveLoginProvider, resolveProviderName, resolveProvider, type LoginProvider } from "./auth/providers.js";
+import { DISCOVERED_PREFIX, discoveredKind, emailDomain, providerForEmail, resolveLoginProvider, resolveProviderName, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
 import { sealCredentials, openCredentials, seal, sealPlace, unseal, type Credentials } from "./auth/credentials.js";
 import { isTied, LoginForOtherServer, loginTargets, mailMoved, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
@@ -705,7 +705,7 @@ type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 50
  * belongs to, or a 503 while a check of another password is open.
  */
 async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
-  const existing = store.getAccount(s.slug) ?? leftBehind(s);
+  const existing = store.getAccount(s.slug) ?? (await leftBehind(s));
   const vault = await sealCredentials(cfg.vaultKey, sealPlace.account(s.slug), tie(s.creds, s.provider));
   // The server was changed or removed while this sign-in ran: it proved
   // nothing about the new one.
@@ -742,7 +742,7 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
     settling.set(existing.id, settled);
     try {
       if (!(await settled)) return retry;
-      // The sessions and push subscriptions from before go on: no rotation.
+      // Push subscriptions that are left belong to this mailbox: no rotation.
       return save(false);
     } finally {
       settling.delete(existing.id);
@@ -785,14 +785,23 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
  * The account this person has from a server that is no longer configured, now
  * given to the one they just signed in at: after moving from a providers file
  * to the page, or renaming a server in the file, everybody keeps what they
- * made. Only for whole addresses, which mean the same person everywhere, and
- * at the server that is there for the address, not one a caller picked.
+ * made. Only at the server that is there for the address, not one a caller
+ * picked. The address alone doesn't say it is the same person: a server for
+ * every address may ignore the domain. So its domain has to be listed for the
+ * server, or the mailbox proven to be the same.
  */
-function leftBehind(s: SignIn): AccountRow | undefined {
+async function leftBehind(s: SignIn): Promise<AccountRow | undefined> {
   if (!emailDomain(s.creds.username) || s.providerName.startsWith(DISCOVERED_PREFIX)) return undefined;
   if (resolveProviderName(cfg, { username: s.creds.username }) !== s.providerName) return undefined;
   const left = store.accountWithoutServer(s.creds.username, isConfigured);
   if (!left) return undefined;
+  if (providerForEmail(cfg, s.creds.username) !== s.providerName) {
+    const same = await isSameMailbox(s.probe, store, left.id);
+    // Another sign-in may have been faster.
+    const now = store.getAccount(s.slug);
+    if (now || !same) return now;
+    if (store.accountWithoutServer(s.creds.username, isConfigured)?.id !== left.id) return undefined;
+  }
   log.info({ account: left.id, from: left.kind, to: s.providerName }, "an account without a mail server goes on at another one");
   store.moveAccount(left.id, { slug: s.slug, kind: s.providerName });
   return store.getAccountById(left.id);
@@ -802,9 +811,10 @@ const settling = new Map<number, Promise<boolean>>();
 
 /**
  * The first sign-in at a mail server that changed. The account goes on with
- * all its owner made. What was read from the mailbox before stays too when it
- * is still the same mailbox, and starts over when it isn't. False when the
- * server changed again meanwhile.
+ * its identities, signatures and folder order. What was read from the mailbox
+ * before, uploads and push subscriptions stay too when it is still the same
+ * mailbox, and are deleted when it isn't. False when the server changed again
+ * meanwhile.
  */
 async function settleAccount(row: AccountRow, probe: ImapFlow, outdated: () => boolean): Promise<boolean> {
   // Not erased yet: a login of an earlier version, for no server in particular.

@@ -91,9 +91,29 @@ describe("the mailbox at a new address", () => {
     expect(await isSameMailbox(server({}), store, account.id)).toBe(false);
   });
 
-  it("leaves the folders alone while no mail was ever read from it", async () => {
+  it("isn't proven to be the same while no mail was ever read from it", async () => {
     await listMailboxes(server(start), account, store);
-    expect(await isSameMailbox(server({ INBOX: { uidValidity: 7, mails: others } }), store, account.id)).toBe(true);
+    expect(await isSameMailbox(server(start), store, account.id)).toBe(false);
+  });
+
+  // What a device registered or uploaded, and a part of a mail kept for a download.
+  const things = () => [
+    store.listPushSubscriptions(account.id).length,
+    store.getUpload("up", account.id) ? 1 : 0,
+    store.getCachedBlob("part", account.id) ? 1 : 0,
+  ];
+  it.each([
+    ["stay when only sending moved", false, false, [1, 1, 1]],
+    ["lose the cached mail parts when reading moved, even to the same mailbox", true, false, [1, 1, 0]],
+    ["all go with another mailbox", true, true, [0, 0, 0]],
+  ])("push subscriptions, uploads and mail parts %s", (_what, moved, another, left) => {
+    store.insertPushSubscription({ id: "p", accountId: account.id, deviceClientId: "d", url: "https://push.example/1", types: null, verificationCode: null, verified: true, createdAt: Date.now() } as never);
+    store.putUpload({ id: "up", accountId: account.id, ctype: "text/plain", body: Buffer.from("x") });
+    store.putCachedBlob({ id: "part", accountId: account.id, ctype: null, body: Buffer.from("x"), ttlMs: 60_000 } as never);
+    expect(things()).toEqual([1, 1, 1]);
+    store.forgetLogin(account.id, moved);
+    store.settleAccount(account.id, another);
+    expect(things()).toEqual(left);
   });
 
   it("keeps its folder ids and cache when it is the same", async () => {

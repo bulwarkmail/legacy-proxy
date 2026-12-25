@@ -162,7 +162,7 @@
   "ui.test.busy": "Wird getestet…",
   "ui.test.works": "Funktioniert",
   "ui.test.said": "Antwort des Mailservers: {text}",
-  "ui.test.signs_out": "Beim Speichern werden Personen abgemeldet, weil ihre Passwörter an eine andere Stelle gehen würden als bisher. Sie melden sich neu an und finden Identitäten, Signaturen und Benachrichtigungen wieder vor. Zurzeit angemeldet: {count}.",
+  "ui.test.signs_out": "Beim Speichern werden Personen abgemeldet, weil ihre Passwörter an eine andere Stelle gehen würden als bisher. Sie melden sich neu an und finden Identitäten und Signaturen wieder vor. Zurzeit angemeldet: {count}.",
   "ui.test.all_ok": "Alles funktioniert.",
   "ui.test.some_failed": "Der Test hat Probleme gefunden.",
 

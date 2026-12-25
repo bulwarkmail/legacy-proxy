@@ -15,6 +15,8 @@ export interface FakeImap {
    * passwords); change it to simulate a password change on the mail server.
    */
   users: Record<string, string | string[]>;
+  /** Mails in a user's inbox, for the few FETCH items a comparison asks for. The first one can delay the answer. */
+  mails: Record<string, { uid: number; date: string; size: number; delayMs?: number }[]>;
   /** Every line a client sent, in order. */
   lines: string[];
   logins: number;
@@ -29,6 +31,7 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
   const state: FakeImap = {
     port: 0,
     users,
+    mails: {},
     lines: [],
     logins: 0,
     failedLogins: 0,
@@ -44,9 +47,11 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
     let buf = "";
     let authTag: string | null = null;
     let idleTag: string | null = null;
+    let who = "";
     const send = (s: string) => sock.write(s + "\r\n");
     const login = (tag: string, user: string, pass: string) => {
       state.logins++;
+      who = user;
       const known = state.users[user];
       if (known !== undefined && (Array.isArray(known) ? known.includes(pass) : known === pass)) send(`${tag} OK logged in`);
       else {
@@ -113,11 +118,21 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
             break;
           case "SELECT":
           case "EXAMINE":
-            send("* 0 EXISTS");
+            send(`* ${state.mails[who]?.length ?? 0} EXISTS`);
             send("* OK [UIDVALIDITY 1] ok");
             send("* OK [UIDNEXT 1] ok");
             send(`${tag} OK [READ-WRITE] ok`);
             break;
+          case "FETCH": {
+            const mails = state.mails[who] ?? [];
+            const answer = () => {
+              mails.forEach((mail, i) => send(`* ${i + 1} FETCH (UID ${mail.uid} INTERNALDATE "${mail.date}" RFC822.SIZE ${mail.size})`));
+              send(`${tag} OK`);
+            };
+            if (mails[0]?.delayMs) setTimeout(answer, mails[0].delayMs);
+            else answer();
+            break;
+          }
           case "SEARCH":
             send("* SEARCH");
             send(`${tag} OK`);

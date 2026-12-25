@@ -51,10 +51,10 @@ beforeAll(async () => {
   const entry = (host: string, port: number) => ({ host, port, secure: true, starttls: false });
   before.saveDiscoveredProvider("kept.example", JSON.stringify({ imap: entry("imap.hoster.net", 993), smtp: entry("smtp.hoster.net", 465), sieve: null, carddav: null, auth: { mech: ["PLAIN"] }, discovered: { domain: "kept.example", source: "srv" } }));
   const vault = await sealCredentials(vaultKey, sealPlace.account(SLUG), { mech: "PLAIN", username: "carol@kept.example", password: "pw" });
-  const { id } = before.upsertAccount({ slug: SLUG, kind: "discovered:kept.example", host: "imap.hoster.net", username: "carol@kept.example", vault });
+  const { id, cred_gen: gen } = before.upsertAccount({ slug: SLUG, kind: "discovered:kept.example", host: "imap.hoster.net", username: "carol@kept.example", vault });
   before.putIdentitySettings(id, { displayName: null, replyTo: null, bcc: null, textSignature: "Carol", htmlSignature: null } as never);
   before.close();
-  token = signSession(sessionKey, makeSession({ accountSlug: SLUG, username: "carol@kept.example" }));
+  token = signSession(sessionKey, makeSession({ accountSlug: SLUG, username: "carol@kept.example", gen }));
   ({ app } = (await import("../../src/server.js")) as unknown as { app: FastifyInstance });
   await app.ready();
 }, 60_000);

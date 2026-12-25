@@ -79,7 +79,8 @@ async function row(username: string) {
     const r = store.getAccount(`generic:${username}`)!;
     const key = Buffer.from(process.env.VAULT_KEY!, "base64");
     return {
-      gen: r.cred_gen,
+      // How often it moved: both start at the time the row was made.
+      gen: r.cred_gen - r.created_at,
       checkOpen: !!r.cred_check_tag,
       stored: (await openCredentials(key, sealPlace.account(r.slug), r.cred_check_vault ?? r.vault)).password,
     };

@@ -40,17 +40,16 @@ const account = (rotate?: boolean) => ({
 });
 
 describe("credential generation", () => {
-  it("starts at 0 and moves only when a login stores different credentials", () => {
+  it("moves only when a login stores different credentials", () => {
     const store = storeIn(tempDir());
     const moved: number[] = [];
     store.setCredentialListener((id) => moved.push(id));
 
     const first = store.upsertAccount(account());
-    expect(first.cred_gen).toBe(0);
-    expect(store.upsertAccount(account(false)).cred_gen).toBe(0);
+    expect(store.upsertAccount(account(false)).cred_gen).toBe(first.cred_gen);
     expect(moved).toEqual([]);
 
-    expect(store.upsertAccount(account(true)).cred_gen).toBe(1);
+    expect(store.upsertAccount(account(true)).cred_gen).toBe(first.cred_gen + 1);
     expect(moved).toEqual([first.id]);
   });
 
@@ -79,58 +78,58 @@ describe("refused mark", () => {
     const store = storeIn(tempDir());
     const moved: number[] = [];
     store.setCredentialListener((id) => moved.push(id));
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
 
-    expect(store.noteCredentialRefusal(id, 0, spread[0])).toBe(false);
-    expect(store.noteCredentialRefusal(id, 0, spread[1])).toBe(false);
-    expect(store.noteCredentialRefusal(id, 0, spread[2])).toBe(true);
-    expect(store.getAccountById(id)).toMatchObject({ cred_refused: 1, cred_gen: 1 });
+    expect(store.noteCredentialRefusal(id, gen, spread[0])).toBe(false);
+    expect(store.noteCredentialRefusal(id, gen, spread[1])).toBe(false);
+    expect(store.noteCredentialRefusal(id, gen, spread[2])).toBe(true);
+    expect(store.getAccountById(id)).toMatchObject({ cred_refused: 1, cred_gen: gen + 1 });
     expect(moved).toEqual([id]);
     expect(store.accountsWithActivePushSubs()).toEqual([]);
   });
 
   it("is not set by refusals that come faster than the least spread", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
-    for (let i = 0; i < 5; i++) expect(store.noteCredentialRefusal(id, 0, t0 + i * 1000)).toBe(false);
-    expect(store.getAccountById(id)).toMatchObject({ cred_refused: 0, cred_gen: 0 });
+    const { id, cred_gen: gen } = store.upsertAccount(account());
+    for (let i = 0; i < 5; i++) expect(store.noteCredentialRefusal(id, gen, t0 + i * 1000)).toBe(false);
+    expect(store.getAccountById(id)).toMatchObject({ cred_refused: 0, cred_gen: gen });
   });
 
   it("spaces the next try after each refusal evenly over the least spread", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
     expect(nextStoredAttemptAt(store.getAccountById(id)!)).toBe(0);
-    store.noteCredentialRefusal(id, 0, spread[0]);
+    store.noteCredentialRefusal(id, gen, spread[0]);
     expect(nextStoredAttemptAt(store.getAccountById(id)!)).toBe(spread[1]);
-    store.noteCredentialRefusal(id, 0, spread[1]);
+    store.noteCredentialRefusal(id, gen, spread[1]);
     expect(nextStoredAttemptAt(store.getAccountById(id)!)).toBe(spread[2]);
   });
 
   it("needs the refusals in a row", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
-    store.noteCredentialRefusal(id, 0);
-    store.noteCredentialRefusal(id, 0);
+    const { id, cred_gen: gen } = store.upsertAccount(account());
+    store.noteCredentialRefusal(id, gen);
+    store.noteCredentialRefusal(id, gen);
     store.noteCredentialSuccess(id);
-    expect(store.noteCredentialRefusal(id, 0)).toBe(false);
+    expect(store.noteCredentialRefusal(id, gen)).toBe(false);
     expect(store.getAccountById(id)!.cred_refused).toBe(0);
   });
 
   it("does not count a refusal of credentials the row no longer holds", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
     store.upsertAccount(account(true));
-    for (let i = 0; i < 5; i++) expect(store.noteCredentialRefusal(id, 0)).toBe(false);
+    for (let i = 0; i < 5; i++) expect(store.noteCredentialRefusal(id, gen)).toBe(false);
     expect(store.getAccountById(id)!.cred_refused).toBe(0);
   });
 
   it("is cleared by the next successful login, which tells the listener", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
-    for (const at of spread) store.noteCredentialRefusal(id, 0, at);
+    const { id, cred_gen: gen } = store.upsertAccount(account());
+    for (const at of spread) store.noteCredentialRefusal(id, gen, at);
     const told: number[] = [];
     store.setCredentialListener((acc) => told.push(acc));
-    expect(store.upsertAccount(account(false))).toMatchObject({ cred_refused: 0, cred_refusals: 0, cred_gen: 1 });
+    expect(store.upsertAccount(account(false))).toMatchObject({ cred_refused: 0, cred_refusals: 0, cred_gen: gen + 1 });
     expect(told).toEqual([id]);
   });
 });
@@ -152,7 +151,7 @@ describe("push subscriptions and the credential generation", () => {
 
   it("end when a sign-in replaces the password they were made under", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
     subscribe(store, id, "s1");
     expect(store.accountsWithActivePushSubs()).toEqual([id]);
     store.upsertAccount(account(true));
@@ -163,15 +162,15 @@ describe("push subscriptions and the credential generation", () => {
 
   it("end when the stored password is marked refused", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
     subscribe(store, id, "s1");
-    for (const at of spread) store.noteCredentialRefusal(id, 0, at);
+    for (const at of spread) store.noteCredentialRefusal(id, gen, at);
     expect(store.listPushSubscriptions(id)).toEqual([]);
   });
 
   it("stay when nothing moves, and those made since the replacing sign-in move along", () => {
     const store = storeIn(tempDir());
-    const { id } = store.upsertAccount(account());
+    const { id, cred_gen: gen } = store.upsertAccount(account());
     subscribe(store, id, "old", t0 - 1);
     store.upsertAccount(account(false));
     expect(store.listPushSubscriptions(id).map((s) => s.id)).toEqual(["old"]);

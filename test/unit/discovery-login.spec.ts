@@ -80,6 +80,7 @@ beforeAll(async () => {
   const slug = "discovered:kept.example:carol@kept.example";
   const vault = await sealCredentials(vaultKey, sealPlace.account(slug), { mech: "PLAIN", username: "carol@kept.example", password: "pw" });
   before.upsertAccount({ slug, kind: "discovered:kept.example", host: "imap.hoster.net", username: "carol@kept.example", vault });
+  before.db.prepare("UPDATE account SET cred_gen = 0").run();
   before.saveDiscoveredProvider(
     "kept.example",
     JSON.stringify({

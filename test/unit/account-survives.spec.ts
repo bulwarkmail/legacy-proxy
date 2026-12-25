@@ -1,6 +1,6 @@
-// What people made at the proxy (identities, signatures, folder order, push
-// subscriptions) outlives every change of the mail server's settings. Only an
-// admin who removes the server deletes it. The real server over HTTP, with a
+// What people made at the proxy (identities, signatures, folder order) outlives
+// every change of the mail server's settings, and push subscriptions do while
+// it is the same mailbox. Only an admin who removes the server deletes it. The real server over HTTP, with a
 // second handle on its database and settings file as another container has.
 
 import fs from "node:fs";
@@ -76,11 +76,13 @@ async function made() {
   };
 }
 let before: Awaited<ReturnType<typeof made>>;
+let firstToken = "";
 
 describe("what a person made", () => {
   beforeAll(async () => {
     id = (await api("POST", "/servers", settings(imaps[0]!))).json().id;
     accountId = await signIn();
+    firstToken = token;
     const [own] = (await call("Identity/get", { ids: null })).list;
     await call("Identity/set", { update: { [own.id]: { textSignature: "Uma" } }, create: { a: { name: "Shop", email: "shop@test.local", textSignature: "The shop" } } });
     const [inbox] = (await call("Mailbox/get", { ids: null })).list;
@@ -91,17 +93,18 @@ describe("what a person made", () => {
   });
 
   it.each([
-    ["another port for sending", () => settings(imaps[0]!, 2)],
-    ["another mail server", () => settings(imaps[1]!, 2)],
-  ])("is still there after %s and signing in again, without a stored password in between", async (_what, next) => {
+    ["another port for sending", () => settings(imaps[0]!, 2), ["https://push.example/1"]],
+    // Not known to be the same mailbox: another person's device must not get its news.
+    ["another mail server, but for the push subscriptions", () => settings(imaps[1]!, 2), []],
+  ])("is still there after %s and signing in again, without a stored password in between", async (_what, next, push) => {
     expect((await api("PUT", `/servers/${id}`, next())).json().signedOut).toBe(1);
     expect(await session()).toBe(401);
     expect(row().vault).toHaveLength(0);
     expect((await api("GET", "/servers")).json().servers[0].accounts).toBe(1);
     expect(await signIn()).toBe(accountId);
     expect(await session()).toBe(200);
-    expect(await made()).toEqual(before);
-    expect(db.accountsWithActivePushSubs()).toEqual([Number(accountId)]);
+    expect(await made()).toEqual({ ...before, push });
+    expect(db.accountsWithActivePushSubs()).toEqual(push.length ? [Number(accountId)] : []);
   });
 
   it("survives two sign-ins at the same moment", async () => {
@@ -112,7 +115,7 @@ describe("what a person made", () => {
     expect(await Promise.all([signIn(), signIn(), signIn()])).toEqual([accountId, accountId, accountId]);
     // Another mailbox: its cache started over once, not under the feet of the first of them.
     expect(db.getState(Number(accountId), "email")).toBe(state + 1);
-    expect(await made()).toEqual(before);
+    expect(await made()).toEqual({ ...before, push: [] });
   });
 });
 
@@ -177,6 +180,14 @@ describe("an admin who removes the server", () => {
     expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
     expect(row()).toBeUndefined();
     expect(db.listPushSubscriptions(Number(accountId))).toEqual([]);
+    expect(await session()).toBe(401);
+  });
+
+  it("ends its sessions for good, also when the account is made again under the same name", async () => {
+    expect((await api("POST", "/servers", settings(imaps[0]!))).json().id).toBe(id);
+    await signIn();
+    expect(await session()).toBe(200);
+    token = firstToken;
     expect(await session()).toBe(401);
   });
 });
