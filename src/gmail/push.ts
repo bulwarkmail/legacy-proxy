@@ -27,6 +27,8 @@ export class GmailPush {
   private readonly pending = new Map<string, NodeJS.Timeout>();
   private readonly syncing = new Map<string, Promise<void>>();
   private readonly streams = new Map<string, number>();
+  /** Accounts whose last change could not be published: the recovery poll tries again. */
+  private readonly unpublished = new Set<string>();
   private readonly timers: NodeJS.Timeout[] = [];
   readonly counters = {
     rejected: 0,
@@ -176,8 +178,12 @@ export class GmailPush {
       try {
         const mail = this.account(email);
         const { changed, delivered } = await mail.pushSync();
-        if (changed || delivered)
+        if (changed || delivered) {
+          this.unpublished.add(email);
           await this.publish(email, mail, delivered > 0);
+          mail.pushPublished();
+        }
+        this.unpublished.delete(email);
       } catch (err) {
         this.counters.syncFailures++;
         this.log.warn(
@@ -216,7 +222,7 @@ export class GmailPush {
     );
   }
 
-  /** Renew watches daily (Google stops after 7 days) and poll open streams as a safety net for lost notifications. */
+  /** Renew watches daily (Google stops after 7 days) and poll open streams, and accounts with an unpublished change, as a safety net for lost notifications. */
   start(): void {
     const renew = async () => {
       for (const email of this.store.connectedEmails()) {
@@ -240,8 +246,12 @@ export class GmailPush {
       }
     };
     const recover = async () => {
-      for (const email of [...this.streams.keys()]) {
-        this.endSignedOutStreams(email);
+      for (const email of new Set([...this.streams.keys(), ...this.unpublished])) {
+        if (this.streams.has(email)) this.endSignedOutStreams(email);
+        else if (!this.store.hasConnection(email)) {
+          this.unpublished.delete(email);
+          continue;
+        }
         await this.sync(email);
       }
     };

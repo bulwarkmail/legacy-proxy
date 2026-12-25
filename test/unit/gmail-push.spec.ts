@@ -159,6 +159,33 @@ it("coalesces bursts into one sync and publishes a StateChange to open streams o
   expect(store.cursor(email)).toBe("12");
   expect(push.counters.changesPublished).toBe(1);
 });
+it("announces a change again when it could not be published the first time, then not once more", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  const { mail, push, get, fakeReply, advance } = await setup();
+  await push.sync(email);
+  push.start();
+  const notified = vi.spyOn(mail.subscriptions, "publish");
+  const stream = fakeReply();
+  push.addStream(email, stream.reply, null, { types: null });
+  const events = () => stream.written.filter((s) => s.startsWith("event: state"));
+  const fixture = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) => {
+    if (resource === "labels") throw new JmapError("serverUnavailable", "Google rate limit; retry later");
+    return fixture(resource, cost, params);
+  });
+  advance([{ id: "11", messagesAdded: [{ message: { id: "new1", threadId: "t1", labelIds: ["INBOX"] } }] }]);
+  await push.sync(email);
+  expect(push.counters.syncFailures).toBe(1);
+  expect(events()).toHaveLength(0);
+  // Nobody has a tab open any more: the recovery poll still tells the devices.
+  stream.close();
+  get.mockImplementation(fixture);
+  await vi.advanceTimersByTimeAsync(5 * 60_000 + 100);
+  expect(notified).toHaveBeenCalledTimes(1);
+  expect(notified.mock.calls[0]![1]).toHaveProperty("EmailDelivery");
+  await push.sync(email);
+  expect(notified).toHaveBeenCalledTimes(1);
+});
 it("configures authenticated push from an audience and service account", async () => {
   const { loadGmailConfig } = await import("../../src/gmail/config.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gmail-push-config-"));

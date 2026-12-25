@@ -255,6 +255,8 @@ export class GmailMail {
    */
   private undelivered: string[] = [];
   private publishedState?: string;
+  /** The state the last push sync collected, published once {@link pushPublished} says so. */
+  private collectedState?: string;
   readonly subscriptions: GmailSubscriptions;
   constructor(
     private email: string,
@@ -318,7 +320,11 @@ export class GmailMail {
     }
     return out;
   }
-  /** Push/recovery entry point: refresh the profile and run the incremental engine. */
+  /**
+   * Push/recovery entry point: refresh the profile and run the incremental
+   * engine. What it finds is offered again by the next run until the caller
+   * has published it and called {@link pushPublished}.
+   */
   async pushSync(): Promise<{ changed: boolean; delivered: number }> {
     const fresh = await this.api.get<GmailProfile>("profile", 1);
     this.store.cache(this.email, "profile", fresh, 30_000);
@@ -328,9 +334,15 @@ export class GmailMail {
       ":" +
       (this.store.cursor(this.email) ?? "");
     const changed = state !== this.publishedState;
-    this.publishedState = state;
-    this.lastDelivered = this.undelivered.splice(0);
+    this.collectedState = state;
+    this.lastDelivered = [...this.undelivered];
     return { changed, delivered: this.lastDelivered.length };
+  }
+  /** Subscribers were told what the last {@link pushSync} found. */
+  pushPublished(): void {
+    this.publishedState = this.collectedState;
+    const told = new Set(this.lastDelivered);
+    this.undelivered = this.undelivered.filter((id) => !told.has(id));
   }
   /**
    * The messages this account has just received, as a push subscriber asked
