@@ -358,6 +358,42 @@ async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
   return { bookId: books.list[0]!.id, cardIds: q.ids };
 }
 
+// -- ContactCard/query ----------------------------------------------------------
+
+describe("ContactCard/query", () => {
+  const vcard = (uid: string, ...lines: string[]) =>
+    ["BEGIN:VCARD", "VERSION:4.0", `UID:${uid}`, ...lines, "END:VCARD", ""].join("\r\n");
+
+  it("finds cards by uid, text and address book, in any combination", async () => {
+    dav.addBook("personal", "Personal", [
+      ["1.vcf", vcard("u1", "FN:Anna Berg", "EMAIL:anna@example.test")],
+      ["2.vcf", vcard("u2", "FN:Bernd Tal", "TEL:+49 30 88-44", "NOTE:Met Anna")],
+    ]);
+    const work = dav.addBook("work", "Work", [["3.vcf", vcard("u3", "FN:Carl Tal", "ORG:Berg GmbH")]]);
+    const workId = Buffer.from(work).toString("base64url");
+    const uids = async (filter: Record<string, unknown> | null) => {
+      const { ids: found, total } = await contactCardQuery({ accountId: "7", filter }, ctx);
+      expect(total).toBe(found.length);
+      return (await contactCardGet({ accountId: "7", ids: found }, ctx)).list.map((c) => c.uid);
+    };
+
+    expect(await uids(null)).toEqual(["u1", "u2", "u3"]);
+    expect(await uids({ uid: "u2" })).toEqual(["u2"]);
+    expect(await uids({ uid: "new" })).toEqual([]);
+    expect(await uids({ text: "BERG" })).toEqual(["u1", "u3"]);
+    expect(await uids({ name: "anna" })).toEqual(["u1"]);
+    expect(await uids({ phone: "308844" })).toEqual(["u2"]);
+    expect(await uids({ inAddressBook: workId })).toEqual(["u3"]);
+    expect(await uids({ operator: "AND", conditions: [{ text: "tal" }, { text: "anna" }] })).toEqual(["u2"]);
+    expect(await uids({ operator: "OR", conditions: [{ uid: "u1" }, { inAddressBook: workId }] })).toEqual(["u1", "u3"]);
+    expect(await uids({ operator: "NOT", conditions: [{ inAddressBook: workId, text: "berg" }] })).toEqual(["u1", "u2"]);
+
+    await expect(contactCardQuery({ accountId: "7", filter: { updatedAfter: "2026-01-01T00:00:00Z" } }, ctx)).rejects.toMatchObject({
+      type: "unsupportedFilter",
+    });
+  });
+});
+
 // -- ContactCard/set ------------------------------------------------------------
 
 describe("ContactCard/set", () => {

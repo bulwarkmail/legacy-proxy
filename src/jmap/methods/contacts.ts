@@ -15,12 +15,13 @@
 import crypto from "node:crypto";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
-import { CardDavClient, davOptions, CardDavConflict, canWriteContent, type AddressBookInfo } from "../../carddav/client.js";
+import { CardDavClient, davOptions, CardDavConflict, canWriteContent, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
+import { normalizeHref } from "../../caldav/client.js";
 import { parseVCards, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
-import { accountNotFound, JmapError } from "../errors.js";
+import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 import { applyPatch, errorFor, setError, type SetError } from "./dav.js";
 
 export { applyPatch };
@@ -154,10 +155,80 @@ export async function addressBookGet(
 
 // -- ContactCard/query ------------------------------------------------------
 
+/** A FilterCondition, or a FilterOperator with `operator` and `conditions`. */
+type CardFilter = Record<string, unknown>;
+
+const entries = <T>(map: Record<string, T> | undefined): T[] => Object.values(map ?? {}).filter((v) => v != null);
+const namePart = (c: JsContact, ...kinds: string[]) => (c.name?.components ?? []).filter((x) => kinds.includes(x.kind)).map((x) => x.value);
+
+// RFC 9610 §3.3.1: conditions that look for text, and where in the card.
+const CARD_TEXT: Record<string, (c: JsContact) => Array<string | undefined>> = {
+  name: (c) => [c.name?.full, ...(c.name?.components ?? []).map((x) => x.value)],
+  "name/given": (c) => namePart(c, "given"),
+  "name/surname": (c) => namePart(c, "surname"),
+  "name/surname2": (c) => namePart(c, "surname2"),
+  nickname: (c) => entries(c.nicknames).map((n) => n.name),
+  organization: (c) => entries(c.organizations).flatMap((o) => [o.name, ...(o.units ?? []).map((u) => u.name)]),
+  email: (c) => entries(c.emails).map((e) => e.address),
+  // Also without the spaces and dashes, as a number is often typed.
+  phone: (c) => entries(c.phones).flatMap((p) => [p.number, p.number.replace(/[^\d+]/g, "")]),
+  onlineService: (c) => entries(c.onlineServices).flatMap((s) => [s.service, s.uri, s.user]),
+  address: (c) => entries(c.addresses).flatMap((a) => [a.full, ...(a.components ?? []).map((x) => x.value)]),
+  note: (c) => entries(c.notes).map((n) => n.note),
+};
+const CARD_FIELDS: Record<string, (c: JsContact) => Array<string | undefined>> = {
+  ...CARD_TEXT,
+  text: (c) => [
+    ...Object.values(CARD_TEXT).flatMap((read) => read(c)),
+    ...entries(c.titles).map((t) => t.name),
+    ...Object.keys(c.keywords ?? {}),
+  ],
+};
+const BOOK_CONDITIONS = ["inAddressBook", "addressBookId"];
+const CARD_CONDITIONS = ["uid", "kind", "hasMember", ...Object.keys(CARD_FIELDS)];
+
+/**
+ * Whether the filter looks into the cards. Refuses what it can't be answered
+ * for: a client that gets every card for a condition nobody evaluated takes
+ * the first one for its match.
+ */
+function readsCards(f: CardFilter): boolean {
+  if (f.operator !== undefined) {
+    if (!["AND", "OR", "NOT"].includes(String(f.operator)) || !Array.isArray(f.conditions)) throw unsupportedFilter("unsupported ContactCard filter operator");
+    return f.conditions.map((c) => readsCards((c ?? {}) as CardFilter)).some(Boolean);
+  }
+  const set = Object.keys(f).filter((k) => f[k] != null);
+  const unknown = set.filter((k) => !BOOK_CONDITIONS.includes(k) && !CARD_CONDITIONS.includes(k));
+  if (unknown.length) throw unsupportedFilter(`unsupported ContactCard filter: ${unknown.join(", ")}`);
+  if (set.some((k) => typeof f[k] !== "string")) throw invalidArguments("a ContactCard filter condition must be a string");
+  return set.some((k) => CARD_CONDITIONS.includes(k));
+}
+
+/** Whether a card in the book matches. Without a card: whether one could, by its book alone. */
+function matchesCard(f: CardFilter, book: string, card: JsContact | null): boolean {
+  if (f.operator !== undefined) {
+    const conditions = (f.conditions as CardFilter[]).map((c) => c ?? {});
+    if (f.operator === "AND") return conditions.every((c) => matchesCard(c, book, card));
+    if (f.operator === "OR") return conditions.some((c) => matchesCard(c, book, card));
+    if (!card && conditions.some(readsCards)) return true;
+    return !conditions.some((c) => matchesCard(c, book, card));
+  }
+  return Object.entries(f).every(([key, value]) => {
+    if (value == null) return true;
+    if (BOOK_CONDITIONS.includes(key)) return value === book;
+    if (!card) return true;
+    if (key === "uid") return card.uid === value;
+    if (key === "kind") return card.kind === value;
+    if (key === "hasMember") return card.members?.[value as string] === true;
+    const needle = (value as string).trim().toLowerCase();
+    return !needle || CARD_FIELDS[key]!(card).some((s) => s?.toLowerCase().includes(needle));
+  });
+}
+
 export async function contactCardQuery(
   args: {
     accountId: string;
-    filter?: { inAddressBook?: string; addressBookId?: string };
+    filter?: CardFilter | null;
     position?: number;
     limit?: number;
   },
@@ -172,18 +243,26 @@ export async function contactCardQuery(
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
+  const filter = args.filter ?? {};
+  const cardsNeeded = readsCards(filter);
   const client = makeClient(ctx);
   const books = await client.listAddressBooks();
-  const wanted = args.filter?.inAddressBook ?? args.filter?.addressBookId;
-  const target = wanted
-    ? books.filter((b) => bookId(b.href) === wanted)
-    : books;
+  const target = books.filter((b) => matchesCard(filter, bookId(b.href), null));
 
-  const ids: string[] = [];
-  for (const b of target) {
-    const resources = await client.listResources(b.href);
-    for (const r of resources) ids.push(cardId(b.href, r.href));
+  const jobs: Array<{ book: AddressBookInfo; hrefs: string[] }> = [];
+  for (const b of target) jobs.push({ book: b, hrefs: (await client.listResources(b.href)).map((r) => r.href) });
+  if (cardsNeeded) {
+    // The ids stay in the order of the listing, so that pages fit together.
+    const matching = new Map(jobs.map((job) => [job, new Set<string>()]));
+    for (const { job, resources } of await fetchCards(client, jobs)) {
+      for (const r of resources) {
+        const [card] = parseVCards(r.data);
+        if (card && matchesCard(filter, bookId(job.book.href), card)) matching.get(job)!.add(normalizeHref(r.href));
+      }
+    }
+    for (const [job, hrefs] of matching) job.hrefs = job.hrefs.filter((h) => hrefs.has(normalizeHref(h)));
   }
+  const ids = jobs.flatMap((job) => job.hrefs.map((h) => cardId(job.book.href, h)));
 
   const position = Math.max(0, args.position ?? 0);
   const limit = args.limit && args.limit > 0 ? args.limit : ids.length;
@@ -199,6 +278,30 @@ export async function contactCardQuery(
 }
 
 // -- ContactCard/get --------------------------------------------------------
+
+/**
+ * The vCards of each job, multiget in chunks to keep request bodies bounded.
+ * The chunks are independent, so several are issued at once instead of walking
+ * them serially -- a 400-card address book is 8 sequential round trips
+ * otherwise. They come back in the original order, so that a response stays
+ * deterministic.
+ */
+async function fetchCards<J extends { book: AddressBookInfo; hrefs: string[] }>(
+  client: CardDavClient,
+  jobs: Iterable<J>,
+): Promise<Array<{ job: J; resources: VCardResource[] }>> {
+  const CHUNK = 50;
+  const tasks: Array<{ job: J; chunk: string[] }> = [];
+  for (const job of jobs) {
+    for (let i = 0; i < job.hrefs.length; i += CHUNK) {
+      tasks.push({ job, chunk: job.hrefs.slice(i, i + CHUNK) });
+    }
+  }
+  return mapWithConcurrency(tasks, MULTIGET_CONCURRENCY, async (t) => ({
+    job: t.job,
+    resources: await client.multiGet(t.job.book.href, t.chunk),
+  }));
+}
 
 export async function contactCardGet(
   args: { accountId: string; ids: string[] | null },
@@ -245,26 +348,10 @@ export async function contactCardGet(
     }
   }
 
-  // Multiget in chunks to keep request bodies bounded. The chunks are
-  // independent, so issue several at once instead of walking them serially --
-  // a 400-card address book is 8 sequential round trips otherwise. Results are
-  // consumed in the original chunk order so the response stays deterministic.
-  const CHUNK = 50;
-  const tasks: Array<{ job: Job; chunk: string[] }> = [];
-  for (const job of jobs.values()) {
-    for (let i = 0; i < job.hrefs.length; i += CHUNK) {
-      tasks.push({ job, chunk: job.hrefs.slice(i, i + CHUNK) });
-    }
-  }
-  const fetched = await mapWithConcurrency(tasks, MULTIGET_CONCURRENCY, (t) =>
-    client.multiGet(t.job.book.href, t.chunk),
-  );
-
   const list: ContactCardJson[] = [];
   const seenIds = new Set<string>();
-  for (let i = 0; i < tasks.length; i++) {
-    const job = tasks[i]!.job;
-    for (const r of fetched[i]!) {
+  for (const { job, resources } of await fetchCards(client, jobs.values())) {
+    for (const r of resources) {
       const cards = parseVCards(r.data);
       const id = job.idByHref.get(r.href) ?? cardId(job.book.href, r.href);
       for (const card of cards) {
