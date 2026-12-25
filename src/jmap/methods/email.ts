@@ -1545,6 +1545,46 @@ async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number
   return missing;
 }
 
+/**
+ * Changes keywords in the open folder and fails when they aren't stored.
+ * imapflow answers false when the server refused the STORE, and leaves out
+ * flags the folder doesn't keep (PERMANENTFLAGS) without a word. With a move
+ * those are left out here too: "mark as spam" files the message in Junk also
+ * where the folder can't keep $junk.
+ */
+async function storeFlags(
+  client: ImapFlow,
+  action: "set" | "add" | "remove",
+  uids: number[],
+  keywords: string[],
+  moving = false,
+): Promise<void> {
+  let flags = keywords.map(keywordToFlag);
+  const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+  if ((action !== "remove" || moving) && folder?.permanentFlags && !folder.permanentFlags.has("\\*")) {
+    const kept = new Set([...folder.permanentFlags].map((f) => f.toLowerCase()));
+    const refused = flags.filter((f) => !kept.has(f.toLowerCase()));
+    if (refused.length > 0) {
+      if (!moving) {
+        throw new JmapError("invalidProperties", `this folder doesn't keep these flags: ${refused.join(", ")}`, {
+          properties: ["keywords"],
+        });
+      }
+      flags = flags.filter((f) => !refused.includes(f));
+      if (flags.length === 0) return;
+    }
+  }
+  const stored =
+    action === "set"
+      ? await client.messageFlagsSet(uids, flags, { uid: true })
+      : action === "add"
+        ? await client.messageFlagsAdd(uids, flags, { uid: true })
+        : await client.messageFlagsRemove(uids, flags, { uid: true });
+  if (stored) return;
+  if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+  throw new JmapError("serverFail", "the mail server refused to change the message's flags");
+}
+
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder. */
 async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
   const { srcMbox, resolved, destMbox } = ops[0]!;
@@ -1554,18 +1594,12 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
     const uids = ops.map((o) => o.uid).filter((uid) => !gone.has(uid));
     if (uids.length === 0) return gone;
     // Flag changes precede the move: after MOVE the source UIDs are gone.
+    const moving = destMbox !== null;
     if (resolved.keywordSet !== null) {
-      const flags = Object.keys(resolved.keywordSet).map(keywordToFlag);
-      await ctx.client.messageFlagsSet(uids, flags, { uid: true });
+      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving);
     } else {
-      if (resolved.keywordAdd.size > 0) {
-        const flags = [...resolved.keywordAdd].map(keywordToFlag);
-        await ctx.client.messageFlagsAdd(uids, flags, { uid: true });
-      }
-      if (resolved.keywordRemove.size > 0) {
-        const flags = [...resolved.keywordRemove].map(keywordToFlag);
-        await ctx.client.messageFlagsRemove(uids, flags, { uid: true });
-      }
+      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving);
+      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
     }
     if (destMbox) {
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
@@ -2366,13 +2400,16 @@ async function applyEmailCopy(
 
   // Apply keyword changes on the new copy if requested.
   const keywords = payload.keywords ?? {};
-  const flags: string[] = [];
-  for (const [kw, v] of Object.entries(keywords)) {
-    if (v === true) flags.push(keywordToFlag(kw));
-  }
-  if (flags.length > 0) {
+  const wanted = Object.keys(keywords).filter((kw) => keywords[kw] === true);
+  if (wanted.length > 0) {
     await withMailbox(ctx.client, target.name, async () => {
-      await ctx.client.messageFlagsSet(`${newUid}`, flags, { uid: true });
+      try {
+        await storeFlags(ctx.client, "set", [newUid], wanted);
+      } catch (e) {
+        // The copy isn't what was asked for; a retry would add another one.
+        await ctx.client.messageDelete([newUid], { uid: true });
+        throw e;
+      }
     });
   }
 
