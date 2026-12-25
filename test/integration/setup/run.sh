@@ -119,6 +119,9 @@ change "another port for sending" '.smtp.port = 587 | .smtp.security = "starttls
 again "another port for sending"
 change "another port for reading" '.smtp.port = 587 | .smtp.security = "starttls" | .imap.port = 143 | .imap.security = "starttls"'
 again "another port for reading"
+"${APP[@]}" exec -T legacy-proxy sh -c 'rm "${DATA_DIR}/settings.json" && node dist/admin/reset-password.js' >/dev/null
+check "resetting the password without a settings file keeps the servers" "mail-example-test null" \
+  "$("${APP[@]}" exec -T legacy-proxy sh -c 'cat "${DATA_DIR}/settings.json"' | jq -r '.servers | keys[0]') $(api GET /state | jq -r .servers.problem)"
 change "another host" '.smtp.port = 587 | .smtp.security = "starttls" | .imap.host = "wrong-name.example.test"'
 check "no stored login reaches a host with a wrong certificate" "tls_name" "$(api POST /check '{}' | jq -r '.servers[0].services[0].code')"
 moved="${saved}"

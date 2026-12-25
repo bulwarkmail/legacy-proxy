@@ -69,6 +69,18 @@ describe("the settings file", () => {
     expect([Object.keys(again.servers), again.adminPassword]).toEqual([["a", "b"], "scrypt$x"]);
   });
 
+  it("forgets the password in memory when the reset command finds no file, and keeps the servers", () => {
+    const running = new SettingsFile(dir);
+    running.update(() => ({ adminPassword: "scrypt$x", servers: { a: toProvider(server) } }));
+    fs.rmSync(running.file);
+    expect(running.get().adminPassword).toBe("scrypt$x");
+    new SettingsFile(dir).forgetPassword(); // admin/reset-password.ts
+    expect(running.get().adminPassword).toBeUndefined();
+    expect(running.problem()).toBeNull();
+    // Written again, so the restart that gives the setup code has them too.
+    for (const s of [running, new SettingsFile(dir)]) expect(s.get()).toEqual({ version: 1, servers: { a: toProvider(server) } });
+  });
+
   it("goes on with the last good settings when the file breaks", () => {
     const s = new SettingsFile(dir);
     s.update(() => ({ servers: { a: toProvider(server) } }));

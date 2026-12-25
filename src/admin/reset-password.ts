@@ -7,12 +7,18 @@ import { SettingsFile } from "./settings.js";
 
 try {
   const settings = new SettingsFile(process.env.DATA_DIR ?? path.join(process.cwd(), "data"));
-  if (!settings.get().adminPassword) {
-    fs.writeSync(1, "No admin password is set. Restart the proxy for a setup code in its log.\n");
-  } else {
-    settings.update(() => ({ adminPassword: undefined }));
-    fs.writeSync(1, "The admin password is removed. Restart the proxy and use the setup code from its log to set a new one.\n");
-  }
+  const missing = !fs.existsSync(settings.file);
+  const removed = settings.forgetPassword();
+  // Time for a running proxy to write its mail servers again, before anyone restarts it.
+  if (missing) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_000);
+  fs.writeSync(
+    1,
+    removed
+      ? "The admin password is removed. Restart the proxy and use the setup code from its log to set a new one.\n"
+      : missing
+        ? "The settings file was missing. If the proxy is running, it has forgotten the password and written its mail servers to the file again. Restart it and use the setup code from its log to set a new password.\n"
+        : "No admin password is set. Restart the proxy for a setup code in its log.\n",
+  );
 } catch (e) {
   fs.writeSync(2, `legacy-proxy: ${(e as Error).message}\n`);
   process.exit(1);

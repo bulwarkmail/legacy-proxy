@@ -27,6 +27,8 @@ export interface Settings {
   adminPassword?: string;
   servers: Record<string, ProviderConfig>;
 }
+/** What a file holds. One without `servers` says nothing about them (forgetPassword). */
+type Saved = Omit<Settings, "servers"> & Partial<Pick<Settings, "servers">>;
 /** `missing`: the file is gone. `broken`: it is there and can't be read. */
 export type SettingsProblem = "missing" | "broken";
 export type SettingsChange = Partial<Omit<Settings, "version">>;
@@ -42,7 +44,7 @@ export class SettingsFile {
     this.file = path.join(dataDir, SETTINGS_FILE);
     if (fs.existsSync(this.file)) ownerOnly([this.file]);
     this.stamp = this.stat();
-    this.current = this.read() ?? { version: 1, servers: {} };
+    this.current = { servers: {}, ...(this.read() ?? { version: 1 }) };
   }
 
   /** What is wrong with the file, while the settings from before are in use. */
@@ -63,7 +65,8 @@ export class SettingsFile {
       try {
         const now = this.read();
         this.trouble = now || !this.hasContent() ? null : "missing";
-        if (now) this.current = now;
+        if (now) this.current = { servers: this.current.servers, ...now };
+        if (now && !now.servers) this.update(() => ({}));
         else if (this.trouble) log.error({ file: this.file }, "the settings file is gone; going on with the settings from before, which are written again with the next change");
       } catch (e) {
         this.trouble = "broken";
@@ -81,7 +84,8 @@ export class SettingsFile {
     const unlock = this.lock();
     try {
       // Gone: the settings in memory are the last anyone has, and are saved with the change.
-      const now = this.read() ?? this.current;
+      const saved = this.read();
+      const now: Settings = saved ? { servers: this.current.servers, ...saved } : this.current;
       const wanted = change(now);
       if (!wanted) return false;
       const next: Settings = { ...now, ...wanted, version: 1 };
@@ -95,7 +99,23 @@ export class SettingsFile {
     }
   }
 
-  private write(next: Settings): void {
+  /**
+   * Removes the admin password. Without a file, a proxy that is running may
+   * still have one in memory: a file without servers makes it forget that one
+   * and write its servers again (get). False when none was in the file.
+   */
+  forgetPassword(): boolean {
+    if (this.update((now) => (now.adminPassword ? { adminPassword: undefined } : null))) return true;
+    const unlock = this.lock();
+    try {
+      if (!this.read()) this.write({ version: 1 });
+      return false;
+    } finally {
+      unlock();
+    }
+  }
+
+  private write(next: Saved): void {
     const temp = `${this.file}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     try {
       const fd = fs.openSync(temp, "wx", 0o600);
@@ -164,7 +184,7 @@ export class SettingsFile {
   }
 
   /** What the file holds, or null when there is none. Throws when it can't be used. */
-  private read(): Settings | null {
+  private read(): Saved | null {
     let text: string;
     try {
       text = fs.readFileSync(this.file, "utf8");
@@ -182,15 +202,15 @@ export class SettingsFile {
       throw unusable((e as Error).message);
     }
     if (!raw || typeof raw !== "object" || raw.version !== 1) throw unusable("it was not written by this version");
-    const servers = raw.servers ?? {};
-    if (typeof servers !== "object" || Array.isArray(servers)) throw unusable('"servers" is not an object');
+    const { servers } = raw;
+    if (servers !== undefined && (!servers || typeof servers !== "object" || Array.isArray(servers))) throw unusable('"servers" is not an object');
     if (raw.adminPassword !== undefined && typeof raw.adminPassword !== "string") throw unusable('"adminPassword" is not a text');
     try {
-      validateProviders(servers);
+      validateProviders(servers ?? {});
     } catch (e) {
       throw unusable((e as Error).message);
     }
-    return { version: 1, servers, ...(raw.adminPassword ? { adminPassword: raw.adminPassword } : {}) };
+    return { version: 1, ...(servers ? { servers } : {}), ...(raw.adminPassword ? { adminPassword: raw.adminPassword } : {}) };
   }
 }
 
