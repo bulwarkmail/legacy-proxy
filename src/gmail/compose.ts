@@ -706,9 +706,10 @@ export class GmailCompose {
         rcpts.some((r) => Object.keys(obj(r.parameters ?? {})).length)
       )
         fail("invalidProperties", "Custom SMTP envelopes and extensions are unsupported");
-      const actual = rcpts.map((r) => address(r.email).toLowerCase()).sort();
-      const expected = envelope.rcptTo.map((r) => r.email.toLowerCase()).sort();
-      if (JSON.stringify(actual) !== JSON.stringify(expected))
+      // As sets: an address in both To and Cc is one recipient, and clients may name it twice.
+      const actual = new Set(rcpts.map((r) => address(r.email).toLowerCase()));
+      const expected = new Set(envelope.rcptTo.map((r) => r.email.toLowerCase()));
+      if (actual.size !== expected.size || [...actual].some((a) => !expected.has(a)))
         fail("invalidProperties", "Envelope must match draft recipients");
     }
     return { original, identity, draft, raw, envelope, hold };
