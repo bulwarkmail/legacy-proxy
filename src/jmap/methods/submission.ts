@@ -7,7 +7,7 @@ import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
 import { withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
-import { submit } from "../../smtp/submit.js";
+import { submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
 import { applyEmailUpdate } from "./email.js";
@@ -31,6 +31,12 @@ interface SubmissionCreate {
   } | null;
 }
 
+interface DeliveryStatus {
+  smtpReply: string;
+  delivered: "no" | "unknown";
+  displayed: "unknown";
+}
+
 interface SubmissionResult {
   id: string;
   emailId: string;
@@ -39,7 +45,7 @@ interface SubmissionResult {
   envelope: { mailFrom: { email: string }; rcptTo: { email: string }[] };
   sendAt: string;
   undoStatus: "final";
-  deliveryStatus: null;
+  deliveryStatus: Record<string, DeliveryStatus>;
   dsnBlobIds: string[];
   mdnBlobIds: string[];
 }
@@ -341,6 +347,22 @@ function verifySubmissionIdentity(
   return (identities.find((i) => sameMailbox(mailFrom, i.email)) ?? identities[0]!).id;
 }
 
+/**
+ * RFC 8621 §7: what the SMTP server said to each recipient. A refused one was
+ * not delivered, and no bounce tells the sender; for the others the server
+ * has the message now, and what comes of it isn't known here.
+ */
+function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string, DeliveryStatus> {
+  return Object.fromEntries(
+    rcptTo.map((email): [string, DeliveryStatus] => {
+      const refused = result.rejected.findIndex((r) => sameMailbox(r, email));
+      return refused < 0
+        ? [email, { smtpReply: result.response, delivered: "unknown", displayed: "unknown" }]
+        : [email, { smtpReply: result.rejectedReplies[refused] ?? "", delivered: "no", displayed: "unknown" }];
+    }),
+  );
+}
+
 export async function emailSubmissionSet(
   args: EmailSubmissionSetArgs,
   ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store },
@@ -424,7 +446,7 @@ export async function emailSubmissionSet(
         },
         sendAt: new Date().toISOString(),
         undoStatus: "final",
-        deliveryStatus: null,
+        deliveryStatus: deliveryStatusOf(env.to, result),
         dsnBlobIds: [],
         mdnBlobIds: [],
       };

@@ -11,6 +11,8 @@ export interface SubmitResult {
   envelope: { from: string; to: string[] };
   accepted: string[];
   rejected: string[];
+  /** The server's reply to each address in `rejected`, in the same order. */
+  rejectedReplies: string[];
   response: string;
 }
 
@@ -27,12 +29,15 @@ export async function submit(opts: {
     raw,
     envelope: { from: envelopeFrom, to: rcptTo },
   });
+  // Missing in the type package.
+  const { rejectedErrors } = info as { rejectedErrors?: { response?: string }[] };
 
   return {
     messageId: info.messageId,
     envelope: { from: envelopeFrom, to: rcptTo },
     accepted: info.accepted as string[],
     rejected: info.rejected as string[],
+    rejectedReplies: (info.rejected as string[]).map((_, i) => rejectedErrors?.[i]?.response ?? ""),
     response: info.response,
   };
 }
