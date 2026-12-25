@@ -57,6 +57,9 @@ export interface AccountRow {
    * next sign-in finds out whether it is still the same mailbox.
    */
   mail_moved?: number;
+  /** INBOX as the push connection knew it last (see `inboxOpened`), 0 when it never opened it. */
+  inbox_uidvalidity?: number;
+  inbox_uidnext?: number;
 }
 
 /** Refusals of the stored credentials in a row before they are marked refused. */
@@ -341,6 +344,8 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "mail_moved", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "inbox_uidvalidity", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "inbox_uidnext", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_settings", column: "bcc", definition: "TEXT" },
   { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
@@ -751,6 +756,7 @@ export class Store {
       this.prep(`DELETE FROM blob_cache WHERE account_id IN (SELECT id FROM account WHERE id = ? AND mail_moved = 1)`).run(accountId);
       this.prep(`UPDATE account SET mail_moved = 0 WHERE id = ?`).run(accountId);
       if (!newMailbox) return;
+      this.prep(`UPDATE account SET inbox_uidvalidity = 0, inbox_uidnext = 0 WHERE id = ?`).run(accountId);
       const order = this.prep(
         `SELECT m.name, s.sort_order FROM mailbox_sort_order s JOIN mailbox m ON m.id = s.mailbox_id WHERE s.account_id = ? ORDER BY m.id`,
       ).all(accountId) as { name: string; sort_order: number }[];
@@ -1038,6 +1044,22 @@ export class Store {
          WHERE account_id = ? AND id <> ? AND substr(name, 1, length(?)) = ?`,
       ).run(newName + old.delim, below, accountId, mailboxId, below, below);
     })();
+  }
+
+  /**
+   * Notes INBOX as a new push connection found it. Returns whether mail
+   * arrived since the last one knew it; kept in the database, so that holds
+   * across a restart too.
+   */
+  inboxOpened(accountId: number, uidValidity: number, uidNext: number): boolean {
+    const before = this.getAccountById(accountId);
+    this.prep(`UPDATE account SET inbox_uidvalidity = ?, inbox_uidnext = ? WHERE id = ?`).run(uidValidity, uidNext, accountId);
+    return !!before?.inbox_uidnext && before.inbox_uidvalidity === uidValidity && uidNext > before.inbox_uidnext;
+  }
+
+  /** Mail the open push connection reported itself: the next one doesn't report it again. */
+  inboxArrivals(accountId: number, count: number): void {
+    this.prep(`UPDATE account SET inbox_uidnext = inbox_uidnext + ? WHERE id = ? AND inbox_uidnext > 0`).run(count, accountId);
   }
 
   putMailboxSortOrder(accountId: number, mailboxId: number, sortOrder: number): void {

@@ -216,6 +216,7 @@ export class PushIdleManager {
         // New mail arrived. Bump the dedicated counter that the webmail's
         // PushSubscription only opts in to, plus the broader Email/Mailbox
         // counters so SSE-listening tabs refresh right away.
+        this.store.inboxArrivals(account.id, ev.count - ev.prevCount);
         this.store.bumpState(account.id, "email_delivery");
         this.store.bumpState(account.id, "email");
         this.store.bumpState(account.id, "mailbox");
@@ -284,9 +285,14 @@ export class PushIdleManager {
   // moved since the last one: whatever happened in between never reached the
   // change log. Bumping drops the log, so `Email/changes` from an older state
   // answers `cannotCalculateChanges` and the client reloads its lists, instead
-  // of an empty diff that would keep a stale list forever.
+  // of an empty diff that would keep a stale list forever. Mail that arrived in
+  // between is a delivery like any other.
   private noteInbox(accountId: number, inbox: unknown): void {
     const m = (inbox ?? {}) as { uidValidity?: unknown; uidNext?: unknown; highestModseq?: unknown; exists?: unknown };
+    const [uidValidity, uidNext] = [Number(m.uidValidity), Number(m.uidNext)];
+    if (uidValidity > 0 && uidNext > 0 && this.store.inboxOpened(accountId, uidValidity, uidNext)) {
+      this.store.bumpState(accountId, "email_delivery");
+    }
     const seen = [m.uidValidity, m.uidNext, m.highestModseq, m.exists].map((v) => String(v ?? "")).join(":");
     const before = this.inboxSeen.get(accountId);
     this.inboxSeen.set(accountId, seen);
