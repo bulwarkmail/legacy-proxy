@@ -55,6 +55,23 @@ describe("projectHeaderProp", () => {
 });
 
 describe("header forms", () => {
+  it("keeps a comma or an address in an encoded name inside the name", () => {
+    const parsed = parseHeaderBlock(
+      [
+        "From: =?utf-8?Q?M=C3=BCller=2C_Hans_?= <h@example.org>, =?utf-8?Q?boss=40example.com=2C?= <other@example.org>",
+        "To: =?utf-8?Q?Caf=C3=A9=3A_all?=: a@example.org, =?utf-8?B?SsO8cmdlbg==?= <j@example.org>;",
+        "",
+      ].join("\r\n"),
+    );
+    expect(projectHeaderProp(parsed, "header:From:asAddresses")).toEqual([
+      { name: "Müller, Hans", email: "h@example.org" },
+      { name: "boss@example.com,", email: "other@example.org" },
+    ]);
+    expect(projectHeaderProp(parsed, "header:To:asGroupedAddresses")).toEqual([
+      { name: "Café: all", addresses: [{ name: null, email: "a@example.org" }, { name: "Jürgen", email: "j@example.org" }] },
+    ]);
+  });
+
   it("reads a long field of unclosed brackets without delay", () => {
     const parsed = parseHeaderBlock(`References: ${"<".repeat(200_000)}\r\nFrom: ${"<".repeat(200_000)}\r\n\r\n`);
     expect(projectHeaderProp(parsed, "header:References:asMessageIds")).toBeNull();

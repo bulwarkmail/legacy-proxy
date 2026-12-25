@@ -94,7 +94,9 @@ export function asText(headers: ParsedHeader[], name: string): string | null {
 }
 
 // Parse an RFC 5322 address list: `name <addr>`, `<addr>`, `addr`, group syntax
-// `Group: addr1, addr2;`. Used for asAddresses and asGroupedAddresses.
+// `Group: addr1, addr2;`. Used for asAddresses and asGroupedAddresses. Takes the
+// value as it is in the header: a name is decoded once it is known to be one
+// (RFC 2047 §6.2), so a comma or an address in it stays part of the name.
 export function parseAddressList(value: string): { groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] } {
   const groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] = [];
   let buf: { name: string | null; addresses: { name: string | null; email: string }[] } = {
@@ -111,8 +113,8 @@ export function parseAddressList(value: string): { groups: { name: string | null
     // Match `Display Name <foo@bar>` or just `foo@bar`.
     const angle = /^(.*)<([^<>]+)>\s*$/.exec(t);
     if (angle) {
-      const name = angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1");
-      buf.addresses.push({ name: name ? decodeWords(name) : null, email: angle[2]!.trim() });
+      const name = decodeWords(angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1")).trim();
+      buf.addresses.push({ name: name || null, email: angle[2]!.trim() });
       return;
     }
     if (/@/.test(t)) buf.addresses.push({ name: null, email: t });
@@ -144,7 +146,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
     }
     if (c === ":") {
       // group prefix: token so far is the group name
-      const name = token.trim();
+      const name = decodeWords(token).trim();
       if (buf.addresses.length || buf.name) groups.push(buf);
       buf = { name: name || null, addresses: [] };
       token = "";
@@ -177,8 +179,7 @@ export function asAddresses(headers: ParsedHeader[], name: string): { name: stri
   if (matches.length === 0) return null;
   const out: { name: string | null; email: string }[] = [];
   for (const h of matches) {
-    const decoded = decodeWords(h.rawValue);
-    const parsed = parseAddressList(decoded);
+    const parsed = parseAddressList(h.rawValue);
     for (const g of parsed.groups) out.push(...g.addresses);
   }
   return out;
@@ -192,8 +193,7 @@ export function asGroupedAddresses(
   if (matches.length === 0) return null;
   const groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] = [];
   for (const h of matches) {
-    const decoded = decodeWords(h.rawValue);
-    const parsed = parseAddressList(decoded);
+    const parsed = parseAddressList(h.rawValue);
     for (const g of parsed.groups) groups.push(g);
   }
   return groups;
