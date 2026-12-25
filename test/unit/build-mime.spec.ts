@@ -173,6 +173,22 @@ describe("buildRfc822 addresses", () => {
   });
 });
 
+it("writes only CRLF line endings, whatever the body text has", async () => {
+  const text = "one\ntwo\r\nthree \u00fc\n";
+  const forms = [
+    { textBody: [{ partId: "1" }] },
+    { htmlBody: [{ partId: "1" }] },
+    { textBody: [{ partId: "1" }], htmlBody: [{ partId: "1" }] },
+    { bodyStructure: { type: "text/plain", partId: "1" } },
+  ];
+  for (const form of forms) {
+    const { from, to, subject } = base;
+    const raw = (await buildRfc822({ from, to, subject, ...form, bodyValues: { "1": { value: text } } }, "example.org")).toString("latin1");
+    expect(raw.replaceAll("\r\n", "")).not.toMatch(/[\r\n]/);
+    expect(raw).toContain("one\r\ntwo\r\nthree");
+  }
+});
+
 describe("header:<Name> properties of a create", () => {
   it("writes them into the message", async () => {
     const headers = headerProperties({

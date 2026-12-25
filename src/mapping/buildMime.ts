@@ -589,6 +589,11 @@ export function checkEmailCreate(create: unknown): asserts create is JmapEmailCr
   }
 }
 
+/** Body text with CRLF line endings: RFC 5322 has no others, and some IMAP servers refuse an APPEND with a bare LF. */
+function withCrlf(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, "\r\n");
+}
+
 // Walk a bodyStructure tree into a nodemailer MimeNode. Multipart parts
 // (type starting with "multipart/") get child nodes; leaves are filled from
 // either bodyValues[partId] (text/* parts) or getBlob(blobId) (attachments).
@@ -629,7 +634,7 @@ function nodeFromBodyStructure(
   if (value !== undefined) {
     // Only text: nodemailer reads an object with a path or href from that file or URL.
     if (typeof value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
-    node.setContent(value);
+    node.setContent(withCrlf(value));
   } else if (part.blobId) {
     // An empty part would go out as a blank file or a broken inline image;
     // refuse the message instead.
@@ -719,14 +724,14 @@ export async function buildRfc822(
     const html = resolveBody(create.htmlBody, create.bodyValues);
     if (text && html) {
       root = newNode("multipart/alternative", hostname);
-      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(text);
-      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(html);
+      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(withCrlf(text));
+      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(withCrlf(html));
     } else if (html) {
       root = newNode("text/html; charset=utf-8", hostname);
-      root.setContent(html);
+      root.setContent(withCrlf(html));
     } else {
       root = newNode("text/plain; charset=utf-8", hostname);
-      root.setContent(text ?? "");
+      root.setContent(withCrlf(text ?? ""));
     }
     root = wrapAttachments(root, create.attachments ?? [], html !== null, getBlob, hostname);
   }
