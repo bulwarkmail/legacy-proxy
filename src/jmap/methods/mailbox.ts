@@ -1,7 +1,7 @@
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { inferRole } from "../../mapping/mailboxRoles.js";
+import { assignRoles } from "../../mapping/mailboxRoles.js";
 import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
@@ -161,6 +161,7 @@ export async function listMailboxes(
   }
   liveStatus.set(account.id, statusByPath);
   const idByPath = new Map<string, number>();
+  const roles = assignRoles(list.filter((it) => !isNoselect(it.flags)));
 
   const upsert = store.prep(
     `INSERT INTO mailbox(account_id, name, parent_id, delim, role, special_use,
@@ -178,13 +179,12 @@ export async function listMailboxes(
     for (const it of items) {
       const parentName = it.parentPath ?? null;
       const parentId = parentName ? idByPath.get(parentName) ?? null : null;
-      const role = inferRole({ name: it.name, specialUse: it.specialUse ? [it.specialUse] : null });
       const row = upsert.get(
         account.id,
         it.path,
         parentId,
         it.delimiter ?? "/",
-        role,
+        roles.get(it.path) ?? null,
         it.specialUse ?? null,
         0,
         0,
