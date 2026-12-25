@@ -7,19 +7,19 @@
   "type": "module",
   "main": "dist/server.js",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "setup": "node scripts/setup.mjs",
-    "start": "node --env-file=.env --env-file-if-exists=.env.local dist/server.js",
-    "dev": "tsx watch --env-file=.env --env-file-if-exists=.env.local src/server.ts",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/server.js",
+    "dev": "tsx watch --env-file-if-exists=.env --env-file-if-exists=.env.local src/server.ts",
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:compliance": "node scripts/run-compliance.mjs",
     "test:all": "npm run test && npm run test:integration && npm run test:compliance",
+    "admin:reset-password": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/admin/reset-password.js",
     "gmail:password": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/password.js",
     "gmail:check": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/check.js",
     "gmail:disconnect": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/disconnect.js"
@@ -36,6 +36,9 @@
     "mailparser": "^3.15.5",
     "nodemailer": "^10.6.7",
     "pino": "^9.5.0"
+  },
+  "overrides": {
+    "domutils": "^4.1.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
