@@ -386,6 +386,13 @@ const MAX_USERNAME_LENGTH = 512;
 const MAX_SECRET_LENGTH = 16_384;
 const LOGIN_MECHS = new Set(["PLAIN", "LOGIN", "XOAUTH2"]);
 
+// The mail server gave no answer about the password: it can't be reached, or
+// asks to try again later. Not a wrong password, so not a 401.
+const MAIL_SERVER_UNAVAILABLE = { ok: false, status: 503, retryAfterSec: 30, error: "the mail server can't be reached; try again later" } as const;
+
+/** False for a login without a password or token, which no mail server is asked about. */
+const hasSecret = (creds: Credentials): boolean => !!creds.password || (creds.mech === "XOAUTH2" && !!creds.accessToken);
+
 interface LoginBody {
   username: string;
   password?: string;
@@ -506,10 +513,12 @@ app.post("/api/login", async (req, reply) => {
   try {
     probe = await openImap({ provider, creds });
   } catch (e) {
-    gate.finish(isCredentialRefusal(e) ? "refused" : "error");
+    const refused = isCredentialRefusal(e);
+    gate.finish(refused ? "refused" : "error");
     log.warn({ ...imapErrorDetails(e), provider: providerName }, "login IMAP probe failed");
     // The mail server's answer stays in the log: a caller without a session learns only that it failed.
-    return reply.code(401).send({ error: "auth failed" });
+    if (refused || !hasSecret(creds)) return reply.code(401).send({ error: "auth failed" });
+    return sendLimited(reply, MAIL_SERVER_UNAVAILABLE);
   }
   gate.finish("accepted");
   keepDiscovered(found);
@@ -1385,7 +1394,7 @@ async function basicLogin(
     // Credentials the server refused are no longer ones the proxy knows.
     if (refused) basicCache.delete(tag);
     log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
-    return UNAUTHORIZED;
+    return refused || !hasSecret(creds) ? UNAUTHORIZED : MAIL_SERVER_UNAVAILABLE;
   }
   gate.finish("accepted");
   keepDiscovered(found);

@@ -53,6 +53,7 @@ describe("BasicLoginCache", () => {
 
 describe("Basic logins at the proxy", () => {
   let slowFor = 0;
+  let outage: "drop" | "unavailable" | null = null;
   let inFlight = 0;
   let mostInFlight = 0;
   let imap: ScriptedImap;
@@ -67,6 +68,7 @@ describe("Basic logins at the proxy", () => {
         inFlight--;
         return ["p1", "p2", "p3", "p4"].includes(pass) ? "ok" : "no";
       }
+      if (outage) return outage;
       return pass === "pw" ? "ok" : "no";
     });
     ({ app, dir } = await bootProxy(imap as never));
@@ -91,6 +93,21 @@ describe("Basic logins at the proxy", () => {
     const spellings = [`Basic ${v}`, `Basic ${v.slice(0, 3)} ${v.slice(3)}`, `Basic  ${v}`, `Basic ${v.slice(0, 7)}  ${v.slice(7)} `];
     for (const h of spellings) expect((await session(h)).statusCode).toBe(200);
     expect(loginsOf("una@test.local")).toBe(1);
+  });
+
+  it("answers 503, not 401, while the mail server gives no answer about the password", async () => {
+    const header = "Basic " + Buffer.from("lea@test.local:pw").toString("base64");
+    const login = () => app.inject({ method: "POST", url: "/api/login", payload: { username: "lea@test.local", password: "pw" }, remoteAddress: "192.0.2.31" });
+    for (outage of ["drop", "unavailable"] as const) {
+      for (const res of [await session(header), await login()]) {
+        expect(res.statusCode, outage).toBe(503);
+        expect(Number(res.headers["retry-after"]), outage).toBeGreaterThan(0);
+      }
+    }
+    outage = null;
+    expect((await session(header)).statusCode).toBe(200);
+    expect((await session("Basic " + Buffer.from("lea@test.local:wrong").toString("base64"))).statusCode).toBe(401);
+    expect((await session("Basic " + Buffer.from("lea@test.local:").toString("base64"))).statusCode).toBe(401);
   });
 
   it("re-validates at most three logins of one account at once", async () => {
