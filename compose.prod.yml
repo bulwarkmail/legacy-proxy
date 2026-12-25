@@ -1,6 +1,6 @@
 services:
   legacy-proxy:
-    image: ghcr.io/bulwarkmail/legacy-proxy:1.0
+    image: ghcr.io/bulwarkmail/legacy-proxy:1
     pull_policy: always
     restart: unless-stopped
     ports:
