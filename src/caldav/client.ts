@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts,
+  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 
@@ -19,6 +19,8 @@ export interface CalendarInfo {
   syncToken: string | null;
   /** Apple's calendar-order, the user's sort position. */
   order: number | null;
+  /** The current user's privileges on the calendar, null when not reported. */
+  privileges: string[] | null;
 }
 
 export interface ICalResource {
@@ -156,6 +158,7 @@ export class CalDavClient extends CardDavClient {
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "http://apple.com/ns/ical/ calendar-order",
+      "DAV:current-user-privilege-set",
     ]);
     const out: CalendarInfo[] = [];
     for (const r of splitResponses(xml)) {
@@ -172,6 +175,7 @@ export class CalDavClient extends CardDavClient {
         ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         syncToken: textOf(r, "sync-token") || null,
         order: Number.isFinite(Number.parseInt(textOf(r, "calendar-order") ?? "", 10)) ? Number.parseInt(textOf(r, "calendar-order")!, 10) : null,
+        privileges: currentUserPrivileges(r),
       });
     }
     // Neither getctag nor sync-token is required by RFC 4791. For a calendar
