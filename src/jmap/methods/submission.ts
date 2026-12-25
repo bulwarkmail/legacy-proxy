@@ -5,7 +5,7 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
 import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
-import { withMailbox } from "../../imap/client.js";
+import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
 import { submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
@@ -116,6 +116,7 @@ async function fetchRfc822(
   if (!mbox) throw notFound();
 
   const raw = await withMailbox(client, mbox.name, async () => {
+    if (!isFolderOf(client, parts.uidvalidity)) return null;
     const msg = await client.fetchOne(`${parts.uid}`, { uid: true, source: true }, { uid: true });
     if (!msg || !msg.source) return null;
     return msg.source;

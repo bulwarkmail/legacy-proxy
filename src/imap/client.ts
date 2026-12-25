@@ -76,6 +76,17 @@ export async function withMailbox<T>(
   }
 }
 
+/**
+ * Whether the open folder still is the one a message id was made in. A folder
+ * that was deleted and created again under its name, or migrated, has another
+ * UIDVALIDITY, and its UIDs name other messages. An id made without knowing
+ * the UIDVALIDITY holds 0 and is taken as it is.
+ */
+export function isFolderOf(client: ImapFlow, uidvalidity: number): boolean {
+  const live = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.uidValidity : undefined;
+  return uidvalidity === 0 || live === undefined || Number(live) === uidvalidity;
+}
+
 // Response codes (RFC 5530) a server gives to a login it cannot serve right
 // now. imapflow flags every NO to LOGIN/AUTHENTICATE as an authentication
 // failure; these mean "try again later", not "wrong credentials". Stalwart

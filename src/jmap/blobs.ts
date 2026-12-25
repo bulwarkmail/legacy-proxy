@@ -4,7 +4,7 @@
 
 import type { ImapFlow } from "imapflow";
 import { Buffer } from "node:buffer";
-import { withMailbox } from "../imap/client.js";
+import { isFolderOf, withMailbox } from "../imap/client.js";
 import type { ImapPool } from "../imap/pool.js";
 import { decodeBlobId, decodeEmailId } from "../mapping/ids.js";
 import { currentEmailId } from "./movedEmails.js";
@@ -54,7 +54,7 @@ export async function readBlob(
   if (cached) return { body: cached.body, ctype: cached.ctype ?? "application/octet-stream" };
 
   let part: { emailId: string; partId: string | null };
-  let email: { mailboxIdx: number; uid: number };
+  let email: { mailboxIdx: number; uidvalidity: number; uid: number };
   try {
     part = decodeBlobId(blobId);
     email = decodeEmailId(currentEmailId(ctx.store, ctx.account.id, part.emailId));
@@ -68,6 +68,7 @@ export async function readBlob(
 
   const fetch = (client: ImapFlow) =>
     withMailbox(client, mbox.name, async () => {
+      if (!isFolderOf(client, email.uidvalidity)) return null;
       const dl = await client.download(`${email.uid}`, part.partId ?? undefined, {
         uid: true,
         ...(limit === undefined ? {} : { maxBytes: limit + 1 }),
