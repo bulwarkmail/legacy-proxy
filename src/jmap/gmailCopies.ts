@@ -1,9 +1,12 @@
-// Gmail stores one message in All Mail, Important, and the folder the user
+// Gmail stores one message in All Mail, Important, and every folder the user
 // filed it in. A conversation should name one copy. Copies are the rows that
 // share a thread id and an internal date. Several different messages can share
 // that same second; they are collapsed only when every folder holds the same
 // number of them, so a missing copy cannot drop a message or duplicate another.
-// Trash and Spam are not in All Mail, so a row there is a different message.
+// Two ordinary folders (the inbox and a label) need All Mail beside them for
+// that: it holds each message once, so equal counts there mean the same
+// messages. Trash and Spam are not in All Mail, so a row there is a different
+// message.
 
 export interface GmailCopy {
   threadId: string;
@@ -71,33 +74,27 @@ export function collapseGmailCopies<T extends GmailCopy>(rows: T[]): { members: 
     const realFolders = new Set<number>();
     let exclusive = false;
     let shared = false;
+    let allMail = false;
     for (const bucket of buckets.values()) {
       bucket.sort((a, b) => a.uid - b.uid);
       if (bucket.length > width) width = bucket.length;
       const role = bucket[0]?.role ?? null;
       if (role === "trash" || role === "junk") exclusive = true;
       else shared = true;
+      if (role === "all") allMail = true;
       if (role !== "all" && role !== "important") realFolders.add(bucket[0]!.mailboxId);
     }
     const aligned = [...buckets.values()].every((bucket) => bucket.length === width);
-    // Two ordinary folders in the same second are different messages. Trash
+    // Two ordinary folders without All Mail are different messages. Trash
     // and Spam never collapse into All Mail or Important.
-    if ((exclusive && shared) || realFolders.size > 1 || !aligned) {
+    if ((exclusive && shared) || (realFolders.size > 1 && !allMail) || !aligned) {
       members.push(...group);
       continue;
     }
-    for (let rank = 0; rank < width; rank++) {
-      const slice: T[] = [];
-      for (const bucket of buckets.values()) {
-        const row = bucket[rank];
-        if (row) slice.push(row);
-      }
-      const best = pickThreadCopy(slice);
-      members.push(best);
-      for (const row of slice) {
-        if (row !== best) aliases.push(row);
-      }
-    }
+    // All members come from one folder: the order of the messages can differ
+    // between folders.
+    const best = pickThreadCopy([...buckets.values()].map((bucket) => bucket[0]!)).mailboxId;
+    for (const [mailboxId, bucket] of buckets) (mailboxId === best ? members : aliases).push(...bucket);
   }
   return { members, aliases };
 }
