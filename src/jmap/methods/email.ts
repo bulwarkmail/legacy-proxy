@@ -163,8 +163,8 @@ async function cachedSearch(
   try {
     searchResult = await client.search(imapFilter, { uid: true });
   } catch (e) {
-    // An OR or NOT over a condition IMAP can't express (hasAttachment, a text
-    // of wildcards only) leaves the operator without an operand.
+    // An OR or NOT over a condition IMAP can't express (hasAttachment)
+    // leaves the operator without an operand.
     if ((e as { code?: unknown }).code === "InvalidSearchQuery") throw unsupportedFilter((e as Error).message);
     throw e;
   }

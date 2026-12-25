@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileFilter } from "../../src/imap/search.js";
+import { compileFilter, UnsupportedFilter } from "../../src/imap/search.js";
 
 describe("Email/query filter compiler", () => {
   it("compiles a leaf condition", () => {
@@ -25,6 +25,12 @@ describe("Email/query filter compiler", () => {
   });
   it("collapses to a single TEXT when only one token survives wildcard stripping", () => {
     expect(compileFilter({ text: "needle*" })).toEqual({ text: "needle" });
+  });
+  it("refuses a condition of wildcards only instead of matching every message", () => {
+    expect(() => compileFilter({ text: "*" })).toThrow(UnsupportedFilter);
+    expect(() =>
+      compileFilter({ operator: "AND", conditions: [{ inMailbox: "m1" }, { subject: "?" }] }),
+    ).toThrow(UnsupportedFilter);
   });
   it("compiles AND as merge", () => {
     expect(
