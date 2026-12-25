@@ -116,7 +116,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     search: async (q: { uid?: string; header?: Record<string, string> }) =>
       open()
         .messages.filter((m) => (q.uid ? uidsOf(q.uid).includes(m.uid) : true))
-        .filter((m) => (q.header ? m.messageId === q.header["message-id"] : true))
+        .filter((m) => (q.header ? m.messageId.toLowerCase().includes(q.header["message-id"]!.toLowerCase()) : true))
         .map((m) => m.uid),
     fetchOne: async (range: string) => {
       const m = pick(range)[0];

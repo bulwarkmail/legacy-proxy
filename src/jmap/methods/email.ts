@@ -1778,6 +1778,48 @@ interface CreatedEmailResult {
   size: number;
 }
 
+/**
+ * The UID a message just stored in `folder` got, for servers that don't tell
+ * (no UIDPLUS): the newest message with its Message-ID, or without one the
+ * newest message.
+ */
+async function newestUid(
+  ctx: MailCtx,
+  folder: MailboxLookup,
+  messageId: string | null,
+): Promise<{ uid: number; uidvalidity: number }> {
+  return await withMailbox(ctx.client, folder.name, async () => {
+    // Without a NOOP a folder that was open already doesn't show the message.
+    await ctx.client.noop();
+    const query = messageId ? { header: { "message-id": messageId } } : { uid: "*" };
+    const uids = await ctx.client.search(query, { uid: true });
+    if (!Array.isArray(uids) || uids.length === 0) {
+      throw new JmapError("serverFail", "the message was stored, but the mail server does not list it");
+    }
+    const live = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox.uidValidity : undefined;
+    return { uid: uids.reduce((a, b) => Math.max(a, b)), uidvalidity: Number(live ?? folder.uidvalidity) };
+  });
+}
+
+/** Stores a message in a folder and returns the email id it got. */
+async function appendMessage(
+  ctx: MailCtx,
+  folder: MailboxLookup,
+  raw: Buffer,
+  flags: string[],
+  idate: Date | undefined,
+): Promise<string> {
+  const res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
+  // the last message of the folder, which another delivery can be.
+  const stored =
+    res.uid != null && res.uidValidity != null
+      ? { uid: res.uid, uidvalidity: Number(res.uidValidity) }
+      : await newestUid(ctx, folder, messageIdOf(raw.subarray(0, 256 * 1024)));
+  return encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, ...stored });
+}
+
 async function applyEmailCreate(
   payload: Record<string, unknown>,
   ctx: MailCtx,
@@ -1856,23 +1898,7 @@ async function applyEmailCreate(
   }
 
   const idate = typeof payload.receivedAt === "string" ? new Date(payload.receivedAt) : undefined;
-  const res = await ctx.client.append(target.name, mime, flags.length ? flags : undefined, idate);
-  if (!res) {
-    throw new JmapError("serverFail", `APPEND to "${target.name}" failed`);
-  }
-
-  // UIDPLUS gives us the new UID; without it we can't form a stable JMAP id.
-  // Most modern servers (Stalwart, Dovecot, Cyrus) advertise it.
-  if (res.uid == null) {
-    throw new JmapError("serverFail", "server did not return UID for APPEND (no UIDPLUS)");
-  }
-  const uidvalidity = res.uidValidity != null ? Number(res.uidValidity) : target.uidvalidity;
-  const emailId = encodeEmailId({
-    accountIdx: ctx.account.id,
-    mailboxIdx: target.id,
-    uidvalidity,
-    uid: res.uid,
-  });
+  const emailId = await appendMessage(ctx, target, mime, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
@@ -2141,17 +2167,7 @@ async function applyEmailImport(
     }
   }
   const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
-  const res = await ctx.client.append(target.name, upload.body, flags.length ? flags : undefined, idate);
-  if (!res || res.uid == null) {
-    throw new JmapError("serverFail", "APPEND did not return a UID (no UIDPLUS)");
-  }
-  const uidvalidity = res.uidValidity != null ? Number(res.uidValidity) : target.uidvalidity;
-  const emailId = encodeEmailId({
-    accountIdx: ctx.account.id,
-    mailboxIdx: target.id,
-    uidvalidity,
-    uid: res.uid,
-  });
+  const emailId = await appendMessage(ctx, target, upload.body, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
@@ -2302,9 +2318,7 @@ export interface EmailCopyResponse {
 }
 
 // Cross-account copy is not supported: providers don't share IMAP namespaces.
-// Within the same account we copy with IMAP COPY, which preserves UIDs only
-// on UIDPLUS-aware servers (the same UIDPLUS dependency Email/set already
-// has — see applyEmailCreate).
+// Within the same account we copy with IMAP COPY.
 export async function emailCopy(
   args: EmailCopyArgs,
   ctx: MailCtx,
@@ -2395,20 +2409,19 @@ async function applyEmailCopy(
   }
   const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, targetIds[0]!);
 
-  const copyResult = await withMailbox(ctx.client, srcMbox.name, async () => {
+  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { messageId: string | null }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
-    return ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
+    const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
+    if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
+    const uid = res.uidMap?.get(srcParts.uid);
+    if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };
+    // A COPY of a UID the folder doesn't hold is answered with OK.
+    const src = await ctx.client.fetchOne(`${srcParts.uid}`, { uid: true, envelope: true }, { uid: true });
+    if (!src) throw notFound();
+    return { messageId: src.envelope?.messageId ?? null };
   });
-  if (!copyResult) {
-    throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
-  }
-  // imapflow returns `uidMap` (src UID → dst UID) when UIDPLUS is advertised.
-  const newUid = copyResult.uidMap?.get(srcParts.uid) ?? null;
-  if (newUid == null) {
-    throw new JmapError("serverFail", "server did not return UID for COPY (no UIDPLUS)");
-  }
-  const uidvalidity =
-    copyResult.uidValidity != null ? Number(copyResult.uidValidity) : target.uidvalidity;
+  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await newestUid(ctx, target, copied.messageId);
 
   // Apply keyword changes on the new copy if requested.
   const keywords = payload.keywords ?? {};
