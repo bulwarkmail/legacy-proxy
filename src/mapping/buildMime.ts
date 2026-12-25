@@ -352,7 +352,7 @@ interface CheckedAddress {
  * that holds no white space (`jane@`, `@corp.example`). Neither has both a
  * local part and a domain, so it names no mailbox.
  */
-function isDraftText(address: string): boolean {
+export function isDraftText(address: string): boolean {
   const at = address.indexOf("@");
   if (at < 0) return true;
   return at === address.lastIndexOf("@") && (at === 0 || at === address.length - 1) && !/\s/u.test(address);

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
-import { buildRfc822, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { buildRfc822, isDraftText, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
@@ -24,6 +24,21 @@ const address = (x: unknown): string => {
   if (!/^[^\s<>@,;]+@[^\s<>@,;]+$/.test(s)) fail("invalidProperties", "Invalid email address");
   return s;
 };
+/** The recipient lists of a draft. An entry may still be half typed there; sending refuses it. */
+const RECIPIENTS = ["to", "cc", "bcc"];
+const halfTyped = (entry: unknown): boolean => isDraftText(line(obj(entry).email).trim());
+/** `input` without the recipients still being typed, or null when every one is an address. */
+function withoutHalfTyped(input: Record<string, unknown>): Record<string, unknown> | null {
+  const out = { ...input };
+  let found = false;
+  for (const key of RECIPIENTS) {
+    const list = input[key];
+    if (!Array.isArray(list) || !list.some(halfTyped)) continue;
+    out[key] = list.filter((entry) => !halfTyped(entry));
+    found = true;
+  }
+  return found ? out : null;
+}
 interface Draft {
   id: string;
   message: GmailMessage & { raw?: string };
@@ -415,7 +430,8 @@ export class GmailCompose {
           fail("invalidProperties", "Invalid address list");
         for (const v of input[key] as unknown[]) {
           const a = obj(v);
-          address(a.email);
+          // Draft text is checked and written as text by buildRfc822.
+          if (!RECIPIENTS.includes(key) || !halfTyped(a)) address(a.email);
           if (a.name != null) line(a.name);
         }
       }
@@ -514,7 +530,17 @@ export class GmailCompose {
   async create(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.check();
     this.placement(input);
-    return this.createRaw(await this.rawFromCreate(input), input);
+    const raw = await this.rawFromCreate(input);
+    try {
+      return await this.createRaw(raw, input);
+    } catch (e) {
+      // Google may refuse a header that names no mailbox. The draft is worth
+      // more than the unfinished entry: save it without.
+      const finished =
+        e instanceof GmailNotSent && e.type === "invalidProperties" ? withoutHalfTyped(input) : null;
+      if (!finished) throw e;
+      return this.createRaw(await this.rawFromCreate(finished), finished);
+    }
   }
   private async createRaw(raw: Buffer, input?: Record<string, unknown>): Promise<Record<string, unknown>> {
     let threadId: string | undefined;

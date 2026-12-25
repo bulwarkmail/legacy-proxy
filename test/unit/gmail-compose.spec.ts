@@ -804,6 +804,32 @@ it("refuses a draft address that isn't one plain address, and writes names as th
   const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
   expect(headerValues(raw, "to").flatMap(parseAddressList).map((e) => e.address)).toEqual(["recipient@example.test"]);
 });
+it("saves a draft while a recipient is still being typed, and doesn't send it", async () => {
+  const { mail, save, drafts, mutate } = await setup();
+  const saved = await save({ to: [{ email: "recipient@example.test" }, { email: "jane@" }], cc: [{ email: "bob" }] });
+  const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
+  expect(headerValues(raw, "to").join()).toContain("jane@");
+  expect(headerValues(raw, "cc").join()).toContain("bob");
+  const r = (await mail.methods()["EmailSubmission/set"]!({
+    accountId: mail.accountId,
+    create: { s: { emailId: saved.id, identityId: "gi_" + mail.accountId } },
+  })) as any;
+  expect(r.notCreated.s.type).toBe("invalidProperties");
+  expect(mutate.mock.calls.some((c) => c[0] === "drafts/send")).toBe(false);
+});
+it("saves the draft without the unfinished recipient when Google refuses it", async () => {
+  const { save, drafts, mutate } = await setup();
+  const { GmailNotSent } = await import("../../src/gmail/api.js");
+  const implementation = mutate.getMockImplementation()!;
+  mutate.mockImplementation(async (resource: string, cost: number, method: string, data: any) => {
+    if (resource === "drafts" && headerValues(Buffer.from(data.message.raw, "base64url"), "to").join().includes("jane@"))
+      throw new GmailNotSent("invalidProperties", "Google rejected the update");
+    return implementation(resource, cost, method, data);
+  });
+  await save({ to: [{ email: "recipient@example.test" }, { email: "jane@" }] });
+  const raw = Buffer.from([...drafts.values()][0].message.raw, "base64url");
+  expect(headerValues(raw, "to").flatMap(parseAddressList).map((e) => e.address)).toEqual(["recipient@example.test"]);
+});
 it("sends the User-Agent and Autocrypt headers Ltt.rs sets on a draft #84", async () => {
   const { mail, request, messages } = await setup();
   const keydata = crypto.randomBytes(2400).toString("base64");
