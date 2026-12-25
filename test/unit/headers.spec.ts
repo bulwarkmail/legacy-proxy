@@ -55,6 +55,13 @@ describe("projectHeaderProp", () => {
 });
 
 describe("header forms", () => {
+  it("reads a character that is split over two encoded words", () => {
+    const parsed = parseHeaderBlock(
+      ["Subject: =?UTF-8?Q?Gr=C3?=", " =?utf-8?Q?=BC=C3=9Fe?= =?iso-8859-1?Q?_=E4?= =?x-none?Q?a?=", ""].join("\r\n"),
+    );
+    expect(projectHeaderProp(parsed, "header:Subject:asText")).toBe("Grüße ä=?x-none?Q?a?=");
+  });
+
   it("keeps a comma or an address in an encoded name inside the name", () => {
     const parsed = parseHeaderBlock(
       [

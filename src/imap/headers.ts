@@ -46,29 +46,42 @@ export function findHeaders(headers: ParsedHeader[], name: string): ParsedHeader
 // elided when it separates two encoded-words, per §6.2.
 export function decodeWords(s: string): string {
   const ENCODED = /=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g;
+  const RUN = /(?:=\?[^?]+\?[BbQq]\?[^?]*\?=)+/g;
   // First pass: collapse whitespace between back-to-back encoded words.
   s = s.replace(/(\?=)\s+(=\?)/g, "$1$2");
-  return s.replace(ENCODED, (_m, charset: string, enc: string, text: string) => {
-    try {
-      let bytes: Buffer;
-      if (enc.toUpperCase() === "B") {
-        bytes = Buffer.from(text, "base64");
+  return s.replace(RUN, (run) => {
+    // Neighbouring words of one charset are decoded as one: some senders cut
+    // a long text in the middle of a character.
+    const parts: { charset: string; raw: string; bytes: Buffer[] }[] = [];
+    for (const [raw, charset, enc, text] of run.matchAll(ENCODED)) {
+      const bytes = wordBytes(enc!, text!);
+      const last = parts[parts.length - 1];
+      if (last && last.charset.toLowerCase() === charset!.toLowerCase()) {
+        last.raw += raw;
+        last.bytes.push(bytes);
       } else {
-        // Q: underscores → space, =XX → byte
-        const replaced = text
-          .replace(/_/g, " ")
-          .replace(/=([0-9A-Fa-f]{2})/g, (_x, hex: string) =>
-            String.fromCharCode(parseInt(hex, 16)),
-          );
-        bytes = Buffer.from(
-          [...replaced].map((ch) => ch.charCodeAt(0)),
-        );
+        parts.push({ charset: charset!, raw, bytes: [bytes] });
       }
-      return new TextDecoder(charset, { fatal: false }).decode(bytes);
-    } catch {
-      return _m;
     }
+    return parts
+      .map((p) => {
+        try {
+          return new TextDecoder(p.charset, { fatal: false }).decode(Buffer.concat(p.bytes));
+        } catch {
+          return p.raw;
+        }
+      })
+      .join("");
   });
+}
+
+function wordBytes(enc: string, text: string): Buffer {
+  if (enc.toUpperCase() === "B") return Buffer.from(text, "base64");
+  // Q: underscores → space, =XX → byte
+  const replaced = text
+    .replace(/_/g, " ")
+    .replace(/=([0-9A-Fa-f]{2})/g, (_x, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from([...replaced].map((ch) => ch.charCodeAt(0)));
 }
 
 export function asRaw(headers: ParsedHeader[], name: string): string | null {
