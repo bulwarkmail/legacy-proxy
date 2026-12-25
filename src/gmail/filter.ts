@@ -2,6 +2,7 @@ import {
   JmapError,
   invalidArguments,
   unsupportedFilter,
+  unsupportedSort,
 } from "../jmap/errors.js";
 import { ALL_MAIL, LABEL_KEYWORD, labelKeyword, upstreamId } from "./message.js";
 import type { GmailLabel } from "./store.js";
@@ -193,7 +194,7 @@ export function mailboxFilter(
     } else if (key === "isSubscribed") {
       if (typeof value !== "boolean")
         throw invalidArguments("Invalid isSubscribed");
-      out = value ? out : [];
+      out = out.filter((r) => r.isSubscribed === value);
     } else {
       throw new JmapError(
         "unsupportedFilter",
@@ -202,4 +203,31 @@ export function mailboxFilter(
     }
   }
   return out;
+}
+
+/** Mailbox/query sort (RFC 8621 §2.3): `sortOrder` and `name`; without one, Gmail's own order stays. */
+export function mailboxSort(
+  records: Record<string, unknown>[],
+  sort: unknown,
+): Record<string, unknown>[] {
+  if (sort == null) return records;
+  if (!Array.isArray(sort) || sort.some((s) => !s || typeof s !== "object"))
+    throw invalidArguments("Invalid mailbox sort");
+  const by = sort as { property?: unknown; isAscending?: unknown; collation?: unknown }[];
+  for (const s of by) {
+    if ((s.property !== "sortOrder" && s.property !== "name") || s.collation != null)
+      throw unsupportedSort();
+    if (s.isAscending !== undefined && typeof s.isAscending !== "boolean")
+      throw invalidArguments("Invalid sort direction");
+  }
+  return [...records].sort((a, b) => {
+    for (const s of by) {
+      const order =
+        s.property === "name"
+          ? String(a.name).localeCompare(String(b.name))
+          : Number(a.sortOrder) - Number(b.sortOrder);
+      if (order) return s.isAscending === false ? -order : order;
+    }
+    return 0;
+  });
 }

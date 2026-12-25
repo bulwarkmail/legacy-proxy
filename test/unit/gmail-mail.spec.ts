@@ -838,6 +838,36 @@ it("finds the inbox by role so push previews work, and rejects unknown mailbox f
   });
 });
 
+it("filters mailboxes by subscription and sorts them by order and name", async () => {
+  const { mail, get } = setup();
+  const fixture = get.getMockImplementation()!;
+  const user = [
+    { id: "Label_1", name: "Zebra", type: "user", labelListVisibility: "labelShow" },
+    { id: "Label_2", name: "apple", type: "user", labelListVisibility: "labelHide" },
+  ];
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels" ? { labels: [...user, ...labels] } : fixture(resource, cost, params),
+  );
+  const ids = async (args: Record<string, unknown>) =>
+    ((await mail.methods()["Mailbox/query"]!({ accountId: mail.accountId, ...args })) as any).ids;
+  expect(await ids({ filter: { isSubscribed: false } })).toEqual(["l_Label_2"]);
+  expect(await ids({ filter: { isSubscribed: true } })).toEqual(["all", "l_Label_1", "l_INBOX"]);
+  expect(await ids({ sort: [] })).toEqual(["all", "l_Label_1", "l_Label_2", "l_INBOX"]);
+  expect(await ids({ sort: [{ property: "sortOrder" }, { property: "name" }] })).toEqual([
+    "l_INBOX",
+    "all",
+    "l_Label_2",
+    "l_Label_1",
+  ]);
+  expect(await ids({ sort: [{ property: "name", isAscending: false }] })).toEqual([
+    "l_Label_1",
+    "l_INBOX",
+    "l_Label_2",
+    "all",
+  ]);
+  await expect(ids({ sort: [{ property: "totalEmails" }] })).rejects.toMatchObject({ type: "unsupportedSort" });
+});
+
 it("answers unread-in-folder queries from the label counters instead of scanning", async () => {
   const f = await setup();
   const before = f.get.mock.calls.length;

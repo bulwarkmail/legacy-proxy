@@ -25,7 +25,7 @@ import {
   type GmailMessage,
   type GmailPart,
 } from "./message.js";
-import { gmailFilter, mailboxFilter } from "./filter.js";
+import { gmailFilter, mailboxFilter, mailboxSort } from "./filter.js";
 import {
   JmapError,
   accountNotFound,
@@ -2057,16 +2057,11 @@ export class GmailMail {
       },
       "Mailbox/query": async (a) => {
         this.account(a);
-        if (a.sort != null)
-          throw new JmapError(
-            "unsupportedSort",
-            "Mailbox query sorting is not supported yet",
-          );
-        // Filtering and the id list read names, roles and visibility - never a
-        // counter - so this takes the listing that costs one Gmail call.
-        const records = mailboxFilter(
-          await this.mailboxes({ counts: false }),
-          a.filter,
+        // Filtering, sorting and the id list read names, roles and visibility -
+        // never a counter - so this takes the listing that costs one Gmail call.
+        const records = mailboxSort(
+          mailboxFilter(await this.mailboxes({ counts: false }), a.filter),
+          a.sort,
         );
         const position = a.position ?? 0;
         // No caller limit means "every mailbox that matches"; a default of 100
