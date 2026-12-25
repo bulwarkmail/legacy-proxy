@@ -512,6 +512,14 @@ it("reports what a server kept when it drops description and order", async () =>
   expect((await calendarGet({ accountId: "1" }, ctx)).list[1]).toMatchObject({ name: "Neu" });
 });
 
+it("reports a calendar as created when only its description is refused", async () => {
+  noDescription = true;
+  const res = await calendarSet({ accountId: "1", create: { n: { name: "Team", description: "Everyone" } } }, plainCtx());
+  expect(res.notCreated).toBeNull();
+  expect(res.created!.n).toMatchObject({ description: null });
+  expect([...collections.values()].map((c) => c.name)).toEqual(["Work", "Team"]);
+});
+
 it("keeps the calendar server's answer out of a refused PROPPATCH's error", async () => {
   const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
   const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };

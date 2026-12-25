@@ -275,7 +275,13 @@ export async function calendarSet(
       await client.makeCalendar(asked, atCreate);
       const href = await createdCalendarHref(client, asked, known, props.displayName!);
       known.add(href);
-      if (description) await client.updateCalendarProps(href, { description });
+      if (description) {
+        // The calendar is there by now, so a refusal here doesn't undo it: the
+        // answer says below that the description wasn't kept.
+        await client.updateCalendarProps(href, { description }).catch((e: unknown) => {
+          log.warn({ err: (e as Error).message, tempId }, "Calendar/set could not set the description of the new calendar");
+        });
+      }
       requested.set(encodeId(href), raw ?? {});
       createdHref.set(tempId, href);
       (out.created ??= {})[tempId] = { id: encodeId(href), isDefault: false, myRights: rights(true), ...CALENDAR_FIXED };
