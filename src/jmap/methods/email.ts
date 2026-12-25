@@ -2051,7 +2051,7 @@ function storeUploadPart(
   partId: string,
   part: { type: string; body: Buffer },
 ): string | null {
-  const id = `${blobId}.${partId}`;
+  const id = `${blobId}-${partId}`;
   if (ctx.store.getUpload(id, ctx.account.id)) return id;
   if (ctx.store.uploadBytes(ctx.account.id) + part.body.length > ctx.maxUploadStorage) return null;
   ctx.store.putUpload({ id, accountId: ctx.account.id, ctype: part.type, body: part.body });
