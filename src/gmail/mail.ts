@@ -625,7 +625,10 @@ export class GmailMail {
     return "g" + history + (revision ? "r" + revision : "");
   }
   async mailboxState(): Promise<string> {
-    const records = await this.mailboxes();
+    return this.stateOf(await this.mailboxes());
+  }
+  /** The mailbox state these records are, remembered for `Mailbox/changes`. */
+  private stateOf(records: Record<string, unknown>[]): string {
     const state = hash(records);
     this.store.mailboxSnapshot(
       this.email,
@@ -863,11 +866,17 @@ export class GmailMail {
     opts: { counts?: boolean } = {},
   ): Promise<Record<string, unknown>[]> {
     const counts = opts.counts !== false;
-    const [labels, profile, writable] = await Promise.all([
+    const [labels, profile] = await Promise.all([
       counts ? this.labels() : this.labelList(),
       this.profile(),
-      this.writable(),
     ]);
+    return this.mailboxesOf(labels, profile);
+  }
+  private async mailboxesOf(
+    labels: GmailLabel[],
+    profile: GmailProfile,
+  ): Promise<Record<string, unknown>[]> {
+    const writable = await this.writable();
     const unread = labels.find((label) => label.id === "UNREAD");
     const all: GmailLabel = {
       id: ALL_MAIL,
@@ -2008,7 +2017,7 @@ export class GmailMail {
           throw new JmapError("requestTooLarge");
         return {
           accountId: this.accountId,
-          state: await this.mailboxState(),
+          state: this.stateOf(records),
           list: selected.map((r) => this.project(r, properties)),
           notFound: (ids ?? []).filter(
             (id) => !records.some((r) => r.id === id),
@@ -2059,6 +2068,9 @@ export class GmailMail {
       "Email/get": async (a) => {
         this.account(a);
         const properties = this.properties(a);
+        // Before the messages: a change that lands while they are read must
+        // still show up in the client's next `Email/changes`.
+        const state = await this.state();
         // List rows ask only for what the headers hold (and `hasAttachment`,
         // which they answer closely enough): Gmail's metadata format serves
         // them at a third of the price of the whole message.
@@ -2114,7 +2126,7 @@ export class GmailMail {
         }
         return {
           accountId: this.accountId,
-          state: await this.state(),
+          state,
           list,
           notFound,
         };
@@ -2195,7 +2207,7 @@ export class GmailMail {
           add("$draft", "$draft", null, drafts.messagesTotal ?? 0, drafts.messagesUnread ?? 0, false);
         return {
           accountId: this.accountId,
-          state: await this.mailboxState(),
+          state: this.stateOf(await this.mailboxesOf(labels, profile)),
           totalEmails: profile.messagesTotal,
           list,
           notFound: wanted
