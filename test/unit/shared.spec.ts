@@ -4,6 +4,8 @@ import {
   queryChangesOrCannotCalculate,
 } from "../../src/jmap/methods/_shared.js";
 import { JmapError } from "../../src/jmap/errors.js";
+import { emailQueryChanges, emailSet } from "../../src/jmap/methods/email.js";
+import { fakeFolders } from "./fake-folders.js";
 
 describe("changesOrCannotCalculate", () => {
   it("returns an empty diff when state matches", () => {
@@ -33,5 +35,20 @@ describe("queryChangesOrCannotCalculate", () => {
   });
   it("throws cannotCalculateChanges when state has moved", () => {
     expect(() => queryChangesOrCannotCalculate("1", "old", "new")).toThrow(JmapError);
+  });
+});
+
+describe("Email/queryChanges", () => {
+  it("can't tell what an updated message did to the result", async () => {
+    const f = fakeFolders(["INBOX"]);
+    const id = f.add("INBOX");
+    const flag = (value: boolean | null) =>
+      emailSet({ accountId: f.accountId, update: { [id]: { "keywords/$seen": value } } }, f.ctx);
+    const { newState } = await flag(null);
+    await flag(true);
+    const [inMailbox] = Object.keys(f.in("INBOX"));
+    await expect(
+      emailQueryChanges({ accountId: f.accountId, filter: { inMailbox, notKeyword: "$seen" }, sinceQueryState: newState }, f.ctx),
+    ).rejects.toMatchObject({ type: "cannotCalculateChanges", message: "messages were updated since this state" });
   });
 });

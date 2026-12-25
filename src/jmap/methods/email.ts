@@ -2279,13 +2279,14 @@ export async function emailQueryChanges(
   }
   const entries = ctx.store.entriesSince(ctx.account.id, "email", sinceNumeric, currentNumeric);
   if (!entries) throw new JmapError("cannotCalculateChanges", "out-of-window");
+  // Whether an updated message matched the query before isn't known, so
+  // neither is whether it left the result or came into it.
+  if (entries.some((e) => e.action === "updated")) {
+    throw new JmapError("cannotCalculateChanges", "messages were updated since this state");
+  }
 
   // Re-run the query to know which ids the client should currently see.
-  // The diff is then: removed = (destroyed ∪ updated-and-no-longer-matches);
-  // added = (created-now-matches ∪ updated-now-matches). For an MVP we only
-  // surface destroyed and created against the live result set — that covers
-  // the after-add and after-remove conformance cases without claiming more
-  // accuracy than the log gives us.
+  // The diff is then the destroyed ids and the created ones that match.
   const fresh = await emailQuery(args, ctx);
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
