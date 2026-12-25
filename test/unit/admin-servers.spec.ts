@@ -1,0 +1,91 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveProvider, validateProviders } from "../../src/auth/providers.js";
+import { fromProvider, newServerId, parseServer, toProvider, type NewMailServer } from "../../src/admin/servers.js";
+import { readQuery } from "../../src/admin/suggest.js";
+import type { AppConfig } from "../../src/util/config.js";
+
+const typed = () => ({
+  domains: ["Example.com", "@example.com", "müller.example"],
+  imap: { host: " Mail.Example.com. ", port: 993, security: "tls" },
+  smtp: { host: "10.0.0.5", port: 587, security: "starttls", login: "name" },
+  sieve: null,
+  carddav: { host: "mail.example.com", port: 443, security: "tls" },
+  caldav: { host: "fd00::5", port: 80, security: "none", path: "/dav/cal/" },
+});
+const parsed = (raw: unknown): NewMailServer => {
+  const r = parseServer(raw);
+  if ("problems" in r) throw new Error(JSON.stringify(r.problems));
+  return r.server;
+};
+const fields = (raw: unknown) => {
+  const r = parseServer(raw);
+  return "problems" in r ? r.problems.map((p) => `${p.field} ${p.code}`) : [];
+};
+
+afterEach(() => {
+  delete process.env.SECRET_THING;
+});
+
+describe("a mail server typed on the page", () => {
+  it("is cleaned up, and survives the way into the configuration and back", () => {
+    const server = parsed(typed());
+    expect(server.domains).toEqual(["example.com", "xn--mller-kva.example"]);
+    expect(server.imap).toEqual({ host: "mail.example.com", port: 993, security: "tls", login: "address" });
+    expect(server.carddav?.path).toBe("/.well-known/carddav");
+    const provider = toProvider(server);
+    validateProviders({ x: provider });
+    expect(provider.caldav).toMatchObject({ host: "[fd00::5]", secure: false, allowPlaintext: true, basePath: "/dav/cal/" });
+    expect(fromProvider("x", provider, server.domains)).toEqual({ id: "x", ...server });
+  });
+
+  it("is refused with the field that is wrong", () => {
+    expect(fields({})).toEqual(["imap.host required", "smtp.host required"]);
+    expect(fields({ ...typed(), imap: { host: "mail example", port: 70000, security: "ssl", login: "x" } })).toEqual([
+      "imap.host host",
+      "imap.port port",
+      "imap.security security",
+      "imap.login login",
+    ]);
+    expect(fields({ ...typed(), domains: ["localhost"] })).toEqual(["domains domain"]);
+    expect(fields({ ...typed(), carddav: { host: "a.example", port: 443, security: "starttls", path: "dav" } })).toEqual(["carddav.security security", "carddav.path path"]);
+    for (const host of ["http://a.example", "a.example/x", "a.example:993", "a@b.example", "999.1.1.1", "$HOME", "a\r\nb"]) {
+      expect(fields({ ...typed(), imap: { host, port: 993, security: "tls" } }), host).toEqual(["imap.host host"]);
+    }
+  });
+
+  // $NAMES in providers.json are filled in from the environment. Typed on the
+  // page they would hand a key to whatever server the path is sent to.
+  it("can't pull a value out of the environment", () => {
+    process.env.SECRET_THING = "leaked";
+    for (const path of ["/$SECRET_THING", "/a?b=$SECRET_THING", "/${SECRET_THING}"]) {
+      expect(fields({ ...typed(), carddav: { host: "a.example", port: 443, security: "tls", path } }), path).toEqual(["carddav.path path"]);
+    }
+    const cfg = { providers: { x: toProvider(parsed(typed())) }, defaultProvider: "x" } as unknown as AppConfig;
+    expect(JSON.stringify(resolveProvider(cfg, "x"))).not.toContain("leaked");
+  });
+
+  it("gets an id of its own", () => {
+    const server = parsed({ ...typed(), domains: [] });
+    expect(newServerId(server, () => false)).toBe("mail-example-com");
+    expect(newServerId(server, (id) => id === "mail-example-com")).toBe("mail-example-com-2");
+  });
+});
+
+describe("what someone types to find their mail server", () => {
+  it.each([
+    ["Anna@Example.com ", { domain: "example.com", host: null }],
+    ["example.com", { domain: "example.com", host: "example.com" }],
+    ["mail.example.com", { domain: null, host: "mail.example.com" }],
+    ["https://mail.example.com:8443/webmail?x", { domain: null, host: "mail.example.com" }],
+    ["mail.example.com:993", { domain: null, host: "mail.example.com" }],
+    ["192.168.1.10", { domain: null, host: "192.168.1.10" }],
+    ["[fd00::1]:993", { domain: null, host: "fd00::1" }],
+    ["fd00::1", { domain: null, host: "fd00::1" }],
+    ["dovecot", { domain: null, host: "dovecot" }],
+    ["anna@", null],
+    ["not a name", null],
+    ["", null],
+  ])("%s", (query, expected) => {
+    expect(readQuery(query)).toEqual(expected);
+  });
+});

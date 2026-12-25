@@ -20,27 +20,7 @@ export async function submit(opts: {
   raw: Buffer;
 }): Promise<SubmitResult> {
   const { provider, creds, envelopeFrom, rcptTo, raw } = opts;
-
-  // A plain connection is used only where the provider entry allows it; with
-  // `starttls` nodemailer refuses to authenticate unless the upgrade happened.
-  assertTransport("smtp", provider.smtp);
-  const { secure, starttls } = transportOf("smtp", provider.smtp);
-  const target = await connectHost(provider, provider.smtp);
-  const user = loginName(provider.smtp, creds.username);
-  const transport = nodemailer.createTransport({
-    host: target.host,
-    ...(target.servername ? { servername: target.servername } : {}),
-    port: provider.smtp.port,
-    secure,
-    requireTLS: starttls,
-    // The message is always the bytes built here, never a file or URL.
-    disableFileAccess: true,
-    disableUrlAccess: true,
-    auth: creds.mech === "XOAUTH2" && creds.accessToken
-      ? { type: "OAuth2", user, accessToken: creds.accessToken }
-      : { user, pass: creds.password ?? "" },
-  });
-
+  const transport = await smtpTransport(provider, creds);
   const info = await transport.sendMail({
     raw,
     envelope: { from: envelopeFrom, to: rcptTo },
@@ -53,4 +33,36 @@ export async function submit(opts: {
     rejected: info.rejected as string[],
     response: info.response,
   };
+}
+
+/** Signs in to the submission server and disconnects, for the connection test. Sends no mail. */
+export async function testSmtpSignIn(provider: ProviderConfig, creds: Credentials): Promise<void> {
+  const transport = await smtpTransport(provider, creds);
+  try {
+    await transport.verify();
+  } finally {
+    transport.close();
+  }
+}
+
+async function smtpTransport(provider: ProviderConfig, creds: Credentials) {
+  // A plain connection is used only where the provider entry allows it; with
+  // `starttls` nodemailer refuses to authenticate unless the upgrade happened.
+  assertTransport("smtp", provider.smtp);
+  const { secure, starttls } = transportOf("smtp", provider.smtp);
+  const target = await connectHost(provider, provider.smtp);
+  const user = loginName(provider.smtp, creds.username);
+  return nodemailer.createTransport({
+    host: target.host,
+    ...(target.servername ? { servername: target.servername } : {}),
+    port: provider.smtp.port,
+    secure,
+    requireTLS: starttls,
+    // The message is always the bytes built here, never a file or URL.
+    disableFileAccess: true,
+    disableUrlAccess: true,
+    auth: creds.mech === "XOAUTH2" && creds.accessToken
+      ? { type: "OAuth2", user, accessToken: creds.accessToken }
+      : { user, pass: creds.password ?? "" },
+  });
 }

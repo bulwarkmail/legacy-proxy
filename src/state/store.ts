@@ -656,6 +656,27 @@ export class Store {
     return this.prep(`SELECT * FROM account WHERE id = ?`).get(id) as AccountRow | undefined;
   }
 
+  /** The accounts that sign in through the provider `kind`. */
+  accountsOfKind(kind: string): AccountRow[] {
+    return this.prep(`SELECT * FROM account WHERE kind = ?`).all(kind) as AccountRow[];
+  }
+
+  /** How many accounts each provider has. */
+  accountCounts(): { kind: string; accounts: number }[] {
+    return this.prep(`SELECT kind, count(*) AS accounts FROM account GROUP BY kind`).all() as { kind: string; accounts: number }[];
+  }
+
+  /** Delete an account with everything kept for it: the sealed login, caches, uploads and subscriptions. */
+  deleteAccount(accountId: number): void {
+    this.db.transaction(() => {
+      // The tables with an account_id that don't reference the account row.
+      for (const table of ["email_cache", "mailbox_scan", "mailbox_sort_order", "state_log", "blob_cache", "upload"]) {
+        this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
+      }
+      this.db.prepare(`DELETE FROM account WHERE id = ?`).run(accountId);
+    })();
+  }
+
   /** Whether any provider's account signs in with this address (in any letter case). */
   hasAccountForUsername(username: string): boolean {
     return this.prep(`SELECT 1 FROM account WHERE lower(username) = lower(?) LIMIT 1`).get(username.trim()) !== undefined;

@@ -247,6 +247,28 @@ export class CardDavClient {
     return principal;
   }
 
+  /**
+   * Signs in and looks for the user's address book or calendar home, for the
+   * connection test. False when the server answers but has none. Asks the
+   * server each time and leaves nothing in the caches: they are kept per user
+   * name, and a test must not succeed on the answer to another password.
+   */
+  async testSignIn(): Promise<boolean> {
+    discoveryCache.delete(this.cacheKey);
+    try {
+      const principal = await this.discoverPrincipal();
+      const name = this.opts.caldav ? "calendar-home-set" : "addressbook-home-set";
+      const xml = await this.propfind(principal, 0, [
+        `${this.opts.caldav ? "urn:ietf:params:xml:ns:caldav" : "urn:ietf:params:xml:ns:carddav"} ${name}`,
+        "DAV:resourcetype",
+      ]);
+      // A path set by hand may lead straight to the home or to a collection in it.
+      return pickHref(xml, name) !== null || hasResourceType(xml, this.opts.caldav ? "calendar" : "addressbook");
+    } finally {
+      discoveryCache.delete(this.cacheKey);
+    }
+  }
+
   /** From the principal URL, locate the addressbook-home-set (slash-terminated). */
   async addressBookHome(): Promise<string> {
     const cached = freshEntry(discoveryCache.get(this.cacheKey), DISCOVERY_TTL_MS);
@@ -590,7 +612,7 @@ export class CardDavClient {
       }
       // surface auth/server errors here so callers see a useful message
       if (res.status === 401 || res.status === 403) {
-        throw new Error(`CardDAV ${res.status}: auth required`);
+        throw Object.assign(new Error(`CardDAV ${res.status}: auth required`), { status: res.status });
       }
       const u = new URL(url);
       return u.pathname.endsWith("/") ? u.pathname : u.pathname + "/";
@@ -641,7 +663,7 @@ export class CardDavConflict extends Error {
 export async function httpError(method: string, path: string, res: Response): Promise<Error> {
   await res.body?.cancel().catch(() => {});
   log.warn({ method, path, status: res.status }, "carddav request failed");
-  return new Error(`CardDAV ${method} failed with status ${res.status}`);
+  return Object.assign(new Error(`CardDAV ${method} failed with status ${res.status}`), { status: res.status });
 }
 
 // -----------------------------------------------------------------------
@@ -681,7 +703,7 @@ function absolutise(origin: string, pathOrUrl: string): string {
     throw new Error("CardDAV: invalid address");
   }
   if (url.origin !== new URL(origin).origin || url.username || url.password) {
-    throw new Error("CardDAV: refused an address outside the configured server");
+    throw Object.assign(new Error("CardDAV: refused an address outside the configured server"), { outside: url.host });
   }
   return url.href;
 }

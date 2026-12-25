@@ -96,6 +96,11 @@ export async function sieveCapabilities(
   return entry.caps;
 }
 
+/** Ask a server again at the next session, after its settings changed. */
+export function forgetSieveCapabilities(provider: ProviderConfig): void {
+  if (provider.sieve) cache.delete(keyOf(provider.sieve));
+}
+
 export function resetSieveCapabilityCache(): void {
   cache.clear();
 }

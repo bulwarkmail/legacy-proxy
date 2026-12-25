@@ -1,0 +1,470 @@
+/* The standard theme of the Bulwark webmail (app/globals.css there), and the
+   controls of its setup wizard. */
+:root {
+  --border: #e2e8f0;
+  --ring: #2563eb;
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --primary: #185aea;
+  --primary-foreground: #ffffff;
+  --muted: #f1f5f9;
+  --muted-foreground: #59687c;
+  --destructive: #dc2626;
+  --warning: #a16207;
+  --success: #15803d;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --border: rgba(128, 128, 128, 0.3);
+    --ring: #d4d4d4;
+    --background: #0a0a0a;
+    --foreground: #fafafa;
+    --primary: #fafafa;
+    --primary-foreground: #171717;
+    --muted: #262626;
+    --muted-foreground: #adadad;
+    --destructive: #f87171;
+    --warning: #eab308;
+    --success: #4ade80;
+    color-scheme: dark;
+  }
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font: 1rem/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+main {
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: 4.5rem 1rem 4rem;
+}
+h1,
+h2,
+h3,
+p,
+ol,
+ul,
+dl,
+dd,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+h1 {
+  font-size: 1.5rem;
+  line-height: 2rem;
+  font-weight: 600;
+}
+h2 {
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+  font-weight: 600;
+}
+legend {
+  padding: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+h1:focus,
+h2:focus {
+  outline: none;
+}
+ol,
+ul {
+  list-style: none;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.muted {
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+.stack > * + * {
+  margin-top: 1rem;
+}
+
+/* Header */
+.head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+}
+.head img {
+  width: 2rem;
+  height: 2rem;
+}
+.head .end {
+  margin-inline-start: auto;
+}
+.steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.375rem;
+  margin-top: 1.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.steps li::before {
+  content: "";
+  display: block;
+  height: 0.25rem;
+  margin-bottom: 0.375rem;
+  border-radius: 1rem;
+  background: var(--muted);
+}
+.steps .past::before {
+  background: var(--primary);
+}
+.steps [aria-current]::before {
+  background: color-mix(in srgb, var(--primary) 60%, transparent);
+}
+.steps [aria-current] {
+  color: var(--foreground);
+  font-weight: 500;
+}
+.screen {
+  margin-top: 1.75rem;
+}
+
+/* Fields */
+label,
+.label {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 500;
+  margin-bottom: 0.25rem;
+}
+input:not([type="checkbox"], [type="radio"]),
+select {
+  display: block;
+  width: 100%;
+  height: 2.5rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--background);
+  font-size: 0.875rem;
+}
+@media (prefers-color-scheme: dark) {
+  input:not([type="checkbox"], [type="radio"]),
+  select {
+    border-color: #404040;
+  }
+}
+input::placeholder {
+  color: var(--muted-foreground);
+}
+input:hover,
+select:hover {
+  border-color: var(--muted-foreground);
+}
+input:not([type="checkbox"], [type="radio"]):focus-visible,
+select:focus-visible {
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px var(--ring);
+}
+input[aria-invalid="true"],
+select[aria-invalid="true"] {
+  border-color: var(--destructive);
+}
+.code input {
+  font-family: ui-monospace, Consolas, monospace;
+  letter-spacing: 0.05em;
+}
+.hint {
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.error-text {
+  margin-top: 0.25rem;
+  font-size: 0.8125rem;
+  color: var(--destructive);
+}
+.with-button {
+  display: flex;
+  gap: 0.5rem;
+}
+.with-button input {
+  flex: 1;
+  min-width: 0;
+}
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  margin: 0;
+}
+.check input {
+  width: 1rem;
+  height: 1rem;
+  margin: 0.1875rem 0 0;
+  flex: none;
+  accent-color: var(--primary);
+}
+.under-check {
+  margin-inline-start: 1.75rem;
+}
+
+/* Buttons */
+button {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 2.5rem;
+  padding: 0 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: none;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.button:hover:not(:disabled) {
+  background: var(--muted);
+}
+.button.primary {
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 90%, var(--background));
+}
+.button.danger {
+  border-color: transparent;
+  background: #dc2626;
+  color: #fff;
+}
+.link {
+  padding: 0.25rem 0;
+  border: 0;
+  background: none;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+.link:hover {
+  color: var(--foreground);
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-top: 0.5rem;
+}
+.actions .primary,
+.actions .danger {
+  margin-inline-start: auto;
+}
+
+/* Notices: an icon and the text */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+}
+.icon {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.1875rem;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.icon.ok {
+  color: var(--success);
+}
+.icon.warning {
+  color: var(--warning);
+}
+.icon.failed {
+  color: var(--destructive);
+}
+.icon.skipped,
+.icon.busy {
+  color: var(--muted-foreground);
+}
+.icon.busy {
+  animation: turn 1s linear infinite;
+}
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .icon.busy {
+    animation-duration: 4s;
+  }
+}
+.notice > div,
+.row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Rows between hairlines */
+.rows > li {
+  padding: 0.75rem 0;
+}
+.rows > li + li {
+  border-top: 1px solid var(--border);
+}
+.rows {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+.row > .grow {
+  flex: 1;
+}
+.name {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.fields {
+  display: grid;
+  grid-template-columns: 1fr 5.5rem 9rem;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.fields .wide {
+  grid-column: 1 / -1;
+}
+.server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  margin-top: 0.25rem;
+}
+.section + .section {
+  margin-top: 2.25rem;
+}
+.section > * + * {
+  margin-top: 0.75rem;
+}
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 2.5rem;
+}
+.pairs > div {
+  display: grid;
+  grid-template-columns: 14rem 1fr;
+  gap: 0 1rem;
+  padding: 0.5rem 0;
+  font-size: 0.875rem;
+}
+.pairs dd {
+  overflow-wrap: anywhere;
+}
+details > summary {
+  cursor: pointer;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+  width: fit-content;
+}
+details > summary:hover {
+  color: var(--foreground);
+}
+details[open] > summary {
+  margin-bottom: 1rem;
+}
+
+dialog {
+  width: min(26rem, calc(100vw - 2rem));
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--background);
+  color: var(--foreground);
+}
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+@media (max-width: 37.5rem) {
+  main {
+    padding-top: 1.25rem;
+  }
+  h1 {
+    font-size: 1.25rem;
+  }
+  input:not([type="checkbox"], [type="radio"]),
+  select {
+    height: 2.75rem;
+    /* Below 16px iOS zooms into the field. */
+    font-size: 1rem;
+  }
+  .button {
+    height: 2.75rem;
+  }
+  .link {
+    padding: 0.625rem 0;
+  }
+  .fields {
+    grid-template-columns: 6rem 1fr;
+  }
+  .fields > :first-child {
+    grid-column: 1 / -1;
+  }
+  .pairs > div {
+    grid-template-columns: 1fr;
+  }
+  .steps li {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

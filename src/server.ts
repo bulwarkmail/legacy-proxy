@@ -1,15 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Transform, pipeline, type Readable } from "node:stream";
-import Fastify from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import compress from "@fastify/compress";
 import { loadConfig, type AppConfig, type ProviderConfig } from "./util/config.js";
 import { log } from "./util/log.js";
-import { corsOptions, fromBrowser } from "./util/cors.js";
+import { corsFor, fromBrowser } from "./util/cors.js";
+import { publicUrlFor } from "./util/publicUrl.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
-import { emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
+import { DISCOVERED_PREFIX, emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
 import { sealCredentials, openCredentials, openAccountCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
@@ -23,7 +24,7 @@ import {
 } from "./auth/session.js";
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
 import { buildSession, sessionState } from "./jmap/session.js";
-import { knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
+import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
@@ -44,6 +45,10 @@ import { GmailStore } from "./gmail/store.js";
 import { GmailConnection } from "./gmail/connection.js";
 import { isBridgeSecret, registerGmailBackend } from "./gmail/backend.js";
 import { registerGmailRoutes } from "./gmail/routes.js";
+import { Access, secretSetting } from "./admin/access.js";
+import { apiToken, PAGE, registerApi, registerPage } from "./admin/routes.js";
+import { AdminService, VERSION } from "./admin/service.js";
+import { SettingsFile } from "./admin/settings.js";
 
 const cfg = loadConfigOrExit();
 const gmailConfig = loadGmailConfig(cfg.publicUrl);
@@ -54,7 +59,43 @@ openOrExit(() => {
   if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
 });
 const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+// The proxy's own page and the admin API (admin/routes.ts). ADMIN_PAGE=off
+// takes the page away, for deployments that are configured by file only.
+const settings = settingOrExit(() => new SettingsFile(cfg.dataDir));
+const pageOn = settingOrExit(() => onOff("ADMIN_PAGE", true));
+const access = settingOrExit(() => new Access(settings, { setupCode: secretSetting("SETUP_CODE") }));
+const adminToken = settingOrExit(() => apiToken());
+// Puts the saved mail servers in use, before anything logs in anywhere.
+const service = new AdminService(cfg, settings, {
+  gmail: !!gmailConfig,
+  hooks: {
+    // Connections opened with the old settings end; people stay signed in.
+    changed: (id, before) => {
+      forgetSieveCapabilities(before);
+      forgetSieveCapabilities(resolveProvider(cfg, id));
+      for (const account of store.accountsOfKind(id)) {
+        pool.retire(account.id);
+        idleManager.onCredentialsChanged(account.id);
+      }
+    },
+    removed: (id, before) => {
+      forgetSieveCapabilities(before);
+      for (const account of store.accountsOfKind(id)) {
+        checks.close(account.id);
+        store.deleteAccount(account.id);
+        hub.closeWhere(account.id, () => true);
+        pool.retire(account.id);
+        idleManager.onCredentialsChanged(account.id);
+      }
+    },
+  },
+});
 configureBlobCache(cfg.blobCache);
+// A providers file that is no longer mounted, usually: its accounts are there but have no server.
+for (const { kind, accounts } of store.accountCounts()) {
+  if (kind.startsWith(DISCOVERED_PREFIX) || Object.hasOwn(cfg.providers, kind)) continue;
+  log.warn({ server: kind, accounts }, "accounts belong to a mail server that is not configured; they can't be used until it is again");
+}
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
@@ -135,7 +176,6 @@ calendarWatcher.start();
 const app = Fastify({
   loggerInstance: log,
   bodyLimit: cfg.limits.maxSizeRequest,
-  disableRequestLogging: false,
   // Behind a reverse proxy the socket address is the proxy's; TRUST_PROXY names
   // the proxy by address or range, so `req.ip` is the client it forwarded,
   // which the login limits count by.
@@ -147,7 +187,7 @@ const app = Fastify({
   routerOptions: { maxParamLength: 1024 },
 });
 
-await app.register(cors, corsOptions);
+await app.register(cors, { delegator: (req, done) => done(null, corsFor(req.url ?? "")) });
 // JMAP responses with bodyValues are large, highly compressible JSON —
 // hundreds of KB shrink to tens. The SSE route is unaffected: it writes to
 // reply.raw directly, bypassing the onSend hook this plugin uses.
@@ -191,6 +231,9 @@ if (gmailConfig && gmailStore) {
   await app.register(registerGmailRoutes, { config: gmailConfig, connection, store: gmailStore, tokens: gmailStore });
   app.addHook("onClose", async () => gmailStore.close());
 }
+
+if (pageOn) await registerPage(app as unknown as FastifyInstance, { access, service, together: adminToken !== null });
+await registerApi(app as unknown as FastifyInstance, { token: adminToken, service, hasPassword: () => access.hasPassword });
 
 function sendLimited(
   reply: import("fastify").FastifyReply,
@@ -254,7 +297,11 @@ async function loginProvider(username: string, explicit?: string): Promise<Login
       { domain: emailDomain(username) ?? null, defaultProvider: cfg.defaultProvider, discovery: discovery.enabled },
       discovery.enabled
         ? "login refused: the email domain is not in providers.json, discovery found no usable mail servers, and DEFAULT_PROVIDER names no provider"
-        : "login refused: the email domain is not in providers.json and DEFAULT_PROVIDER names no provider",
+        : !service.configured
+          ? "login refused: no mail server is set up yet; open the proxy's page"
+          : cfg.providersFile
+            ? "login refused: the email domain is not in providers.json and DEFAULT_PROVIDER names no provider"
+            : "login refused: no saved mail server is for this email domain",
     );
   }
   return found;
@@ -343,7 +390,7 @@ app.post("/api/login", async (req, reply) => {
     cfg.sessionHmacKey,
     makeSession({ accountSlug: slug, username: body.username, gen: account.cred_gen, cf: tag }),
   );
-  return { token, accountId: String(account.id), apiUrl: `${cfg.publicUrl}/jmap` };
+  return { token, accountId: String(account.id), apiUrl: `${publicUrlFor(cfg, req)}/jmap` };
 });
 
 // Ends the caller's own session token. Other sessions of the account, and the
@@ -590,8 +637,9 @@ function bearerSession(token: string): { account: AccountRow; token: SessionToke
   return { account, token: sess };
 }
 
+// Without PUBLIC_URL the redirect stays on the address the client asked at.
 app.get("/.well-known/jmap", async (_req, reply) => {
-  reply.redirect(`${cfg.publicUrl}/jmap/session`);
+  reply.redirect(`${cfg.publicUrlSet === false ? "" : cfg.publicUrl}/jmap/session`);
 });
 
 // A request a browser made (see fromBrowser) is offered Bearer only: web
@@ -617,7 +665,9 @@ app.get("/jmap/session", async (req, reply) => {
   const account = await requireAccount(req, reply);
   if (!account) return reply;
   const provider = providerOf(account);
-  return buildSession(cfg, account, provider, await sieveCapabilities(provider));
+  // RFC 8620 §2: the session is never served from a cache.
+  reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
+  return buildSession(cfg, account, provider, await sieveCapabilities(provider), publicUrlFor(cfg, req));
 });
 
 // `/jmap` requests being answered, per account.
@@ -1130,7 +1180,10 @@ app.addHook("onClose", async () => checks.closeAll());
 const port = cfg.port;
 app
   .listen({ port, host: process.env.LISTEN_HOST ?? "0.0.0.0" })
-  .then(() => log.info({ port, publicUrl: cfg.publicUrl }, "legacy-proxy listening"))
+  .then(() => {
+    log.info({ port, version: VERSION, ...(cfg.publicUrlSet === false ? {} : { publicUrl: cfg.publicUrl }) }, "legacy-proxy listening");
+    if (pageOn && access.printedCode) printSetupCode(access.printedCode);
+  })
   .catch((e) => {
     log.fatal({ err: e }, "failed to listen");
     process.exit(1);
@@ -1171,6 +1224,39 @@ function loadConfigOrExit(): AppConfig {
     fs.writeSync(2, `legacy-proxy: ${(e as Error).message}\n`);
     process.exit(1);
   }
+}
+
+/** Reads a setting; one that can't be used stops the start with its message. */
+function settingOrExit<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (e) {
+    fs.writeSync(2, `legacy-proxy: ${(e as Error).message}\n`);
+    process.exit(1);
+  }
+}
+
+function onOff(name: string, otherwise: boolean): boolean {
+  const value = (process.env[name] ?? "").trim().toLowerCase();
+  if (value === "") return otherwise;
+  if (["on", "true", "yes", "1"].includes(value)) return true;
+  if (["off", "false", "no", "0"].includes(value)) return false;
+  throw new Error(`${name}=${JSON.stringify(process.env[name])}: write on or off`);
+}
+
+/** The setup code in the container's log, on lines of its own so it stands out between the JSON lines. */
+function printSetupCode(code: string): void {
+  if (log.level === "silent") return;
+  const rule = "=".repeat(62);
+  // With the token shared, Bulwark is in front and this port isn't published.
+  const at =
+    cfg.publicUrlSet !== false
+      ? cfg.publicUrl
+      : process.env.ADMIN_API_TOKEN_FILE
+        ? "http://<address of Bulwark>"
+        : `http://<this server>:${cfg.port}`;
+  const why = service.configured ? "Set an admin password (optional)" : "Set up the mail server";
+  fs.writeSync(1, `${rule}\n  ${why}: ${at}${PAGE}/\n  Setup code: ${code}\n${rule}\n`);
 }
 
 /** Opens a database; a VAULT_KEY that doesn't open it stops the start with its message, nothing changed. */
