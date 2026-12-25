@@ -5,7 +5,7 @@ import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
 import { GmailStore, type ScheduleRow } from "./store.js";
-import { ALL_MAIL, HIDDEN_LABELS, upstreamId, type GmailMessage } from "./message.js";
+import { ALL_MAIL, blobId, HIDDEN_LABELS, upstreamId, type GmailMessage } from "./message.js";
 import { writableLabel } from "./write.js";
 import type { GmailLabel } from "./store.js";
 
@@ -134,6 +134,8 @@ interface ComposeContext {
   download: (id: string) => Promise<{ body: Buffer; type: string }>;
   /** Current Gmail labels, for Email/import into places other than Drafts. */
   labels: () => Promise<GmailLabel[]>;
+  /** The tag keyword of a user label id; null for every label when tags are switched off. */
+  tags: () => Promise<(labelId: string) => string | null>;
   exclusive: <T>(work: () => Promise<T>) => Promise<T>;
   /** Absent when GMAIL_ALIASES_ENABLED is off: only the account address may send. */
   sendAs?: (fresh: boolean) => Promise<SendAs[]>;
@@ -292,7 +294,10 @@ export class GmailCompose {
   }
   /** Gmail labels for an Email/import that files mail somewhere other than Drafts.
    * Returns null when the input describes a draft, which keeps the drafts path. */
-  private async importLabels(input: Record<string, unknown>): Promise<string[] | null> {
+  private async importLabels(
+    input: Record<string, unknown>,
+    tag: (labelId: string) => string | null,
+  ): Promise<string[] | null> {
     const boxes = obj(input.mailboxIds ?? { l_DRAFT: true });
     if (boxes.l_DRAFT) {
       this.placement(input);
@@ -314,15 +319,22 @@ export class GmailCompose {
     for (const [key, value] of Object.entries(keywords)) {
       if (value !== true) fail("invalidProperties", "Keyword value must be true");
       if (key === "$draft") fail("invalidProperties", "Drafts can only be imported into the Drafts mailbox");
+      const tagged = labels.find((l) => tag(l.id) === key.toLowerCase());
+      if (tagged) ids.add(tagged.id);
     }
-    // Gmail has no place for other keywords ($answered, $forwarded, custom): they are dropped, not refused.
+    // Gmail has no place for other keywords ($answered, $forwarded, custom, a
+    // tag this account has no label for): they are dropped, not refused.
     if (!keywords.$seen) ids.add("UNREAD");
     if (keywords.$flagged) ids.add("STARRED");
     if (keywords.$important) ids.add("IMPORTANT");
     return [...ids];
   }
   /** File received mail through users.messages.import: no From check, ordering from the Date header. */
-  private async importRaw(raw: Buffer, labelIds: string[]): Promise<Record<string, unknown>> {
+  private async importRaw(
+    raw: Buffer,
+    labelIds: string[],
+    tag: (labelId: string) => string | null,
+  ): Promise<Record<string, unknown>> {
     const imported = await this.mutate<Partial<GmailMessage> & { id: string }>(
       "messages/import",
       25,
@@ -330,21 +342,28 @@ export class GmailCompose {
       { raw: raw.toString("base64url"), labelIds },
       { internalDateSource: "dateHeader", neverMarkSpam: "true" },
     );
-    // Gmail answers messages.import with the id alone: read the stored message for its thread and labels.
-    const message =
+    // Gmail answers messages.import with the id alone: read the stored message
+    // for its thread and labels. The mail is in Gmail whether or not that read
+    // works, so a failed one leaves out what only Gmail knows.
+    const message: Partial<GmailMessage> & { id: string } =
       imported.threadId && imported.labelIds
-        ? (imported as GmailMessage)
-        : await this.c.api.get<GmailMessage>("messages/" + encodeURIComponent(imported.id), 5, {
-            format: "minimal",
-          });
+        ? imported
+        : await this.c.api
+            .get<GmailMessage>("messages/" + encodeURIComponent(imported.id), 5, { format: "minimal" })
+            .catch(() => imported);
     const labels = message.labelIds ?? labelIds;
     const keywords: Record<string, true> = {};
     if (!labels.includes("UNREAD")) keywords.$seen = true;
     if (labels.includes("STARRED")) keywords.$flagged = true;
     if (labels.includes("IMPORTANT")) keywords.$important = true;
+    for (const id of labels) {
+      const keyword = tag(id);
+      if (keyword) keywords[keyword] = true;
+    }
     return {
       id: "m_" + message.id,
-      threadId: "t_" + message.threadId,
+      blobId: blobId(message.id, null),
+      ...(message.threadId ? { threadId: "t_" + message.threadId } : {}),
       size: message.sizeEstimate ?? raw.length,
       mailboxIds: Object.fromEntries(
         [ALL_MAIL, ...labels.filter((id) => !HIDDEN_LABELS.has(id)).map((id) => "l_" + id)].map((id) => [id, true]),
@@ -532,6 +551,7 @@ export class GmailCompose {
     this.c.store.rememberDraft(this.c.email, draft.message.id, draft.id);
     return {
       id: "m_" + draft.message.id,
+      blobId: blobId(draft.message.id, null),
       threadId: "t_" + draft.message.threadId,
       size: raw.length,
       mailboxIds: { all: true, l_DRAFT: true },
@@ -958,6 +978,7 @@ export class GmailCompose {
     if (Object.keys(emails).length > 20) fail("requestTooLarge", "Too many imports");
     const oldState = await this.c.state();
     if (a.ifInState != null && a.ifInState !== oldState) fail("stateMismatch", "Email state changed");
+    const tag = await this.c.tags();
     const created: Record<string, unknown> = Object.create(null),
       notCreated: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(emails))
@@ -967,12 +988,12 @@ export class GmailCompose {
           if (!["blobId", "mailboxIds", "keywords", "receivedAt"].includes(k))
             fail("invalidProperties", "Unsupported import property");
         // receivedAt is accepted for compatibility; Gmail orders imported mail by its Date header.
-        const labelIds = await this.importLabels(p);
+        const labelIds = await this.importLabels(p, tag);
         if (typeof p.blobId !== "string") fail("blobNotFound", "Missing MIME blob");
         const data = await this.c.download(p.blobId as string);
         if (!data.body.length || data.body.length > MAX_RAW) fail("tooLarge", "MIME import exceeds limit");
         if (labelIds) {
-          created[key] = await this.importRaw(data.body, labelIds);
+          created[key] = await this.importRaw(data.body, labelIds, tag);
           continue;
         }
         if (!(await this.c.enabled())) fail("accountReadOnly", "Composition disabled");

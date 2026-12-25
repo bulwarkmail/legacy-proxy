@@ -285,7 +285,8 @@ export class GmailMail {
       enabled: () => this.canCompose(),
       state: () => this.state(),
       download: (id) => this.download(id),
-      labels: () => this.labels(),
+      labels: () => this.labelList(),
+      tags: () => this.tags(),
       exclusive: (work) => this.exclusive(work),
       ...(aliasesEnabled
         ? { sendAs: (fresh: boolean) => this.sendAs(fresh) }

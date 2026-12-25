@@ -110,6 +110,11 @@ const CROWD_RETRY_MS = 150;
 /** A Google answer slower than this is worth a line of its own in the log. */
 const SLOW_UPSTREAM_MS = 3000;
 
+/** How long a call may take, its request body included. */
+const REQUEST_TIMEOUT_MS = 15_000;
+/** The same for a write that carries a whole message: up to 25 MB, a third more as base64. */
+const MESSAGE_UPLOAD_TIMEOUT_MS = 60_000;
+
 /** In-flight requests per account, high enough that the quota pacer above stays the limit rather than the socket count. */
 export const MAX_CONCURRENT = 12;
 
@@ -611,7 +616,10 @@ export class GmailApi {
                 }
               : {
                   url: url.href,
-                  timeout: 15_000,
+                  timeout:
+                    method === "POST" && (resource === "messages/import" || resource === "drafts")
+                      ? MESSAGE_UPLOAD_TIMEOUT_MS
+                      : REQUEST_TIMEOUT_MS,
                   retry: false,
                   ...(method
                     ? { method, ...(body === undefined ? {} : { data: body }) }

@@ -699,6 +699,56 @@ it("imports foreign mail into a writable mailbox through messages.import, mappin
   expect(get.mock.calls.some((c) => c[0] === "messages/imsg1" && c[2]?.format === "minimal")).toBe(true);
   expect(mutate.mock.calls.some((c) => c[0] === "drafts")).toBe(false);
 });
+it("answers a finished import as created when the stored message can't be read back", async () => {
+  const { mail, get } = await setup();
+  const raw = Buffer.from("From: a@example.test\r\nTo: writer@example.test\r\nSubject: Old\r\n\r\nBody\r\n");
+  const blob = await mail.upload(raw, "message/rfc822");
+  const implementation = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) => {
+    if (resource === "messages/imsg1") throw new JmapError("serverUnavailable", "Google rate limit; retry later");
+    return implementation(resource, cost, params);
+  });
+  const r = (await mail.methods()["Email/import"]!({
+    accountId: mail.accountId,
+    emails: { m: { blobId: blob, mailboxIds: { l_INBOX: true }, keywords: { $seen: true } } },
+  })) as any;
+  expect(r.notCreated).toBeNull();
+  expect(r.created.m).toEqual({
+    id: "m_imsg1",
+    blobId: blobId("imsg1", null),
+    size: raw.length,
+    mailboxIds: { all: true, l_INBOX: true },
+    keywords: { $seen: true },
+  });
+});
+it("imports a tagged message with the Gmail label the tag names", async () => {
+  const { mail, mutate, get } = await setup();
+  const raw = Buffer.from("From: a@example.test\r\nTo: writer@example.test\r\nSubject: Old\r\n\r\nBody\r\n");
+  const blob = await mail.upload(raw, "message/rfc822");
+  const implementation = get.getMockImplementation()!;
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels"
+      ? { labels: [...labels, { id: "Label_1", name: "To Do", type: "user" }] }
+      : implementation(resource, cost, params),
+  );
+  const r = (await mail.methods()["Email/import"]!({
+    accountId: mail.accountId,
+    emails: {
+      m: {
+        blobId: blob,
+        mailboxIds: { l_INBOX: true },
+        keywords: { $seen: true, "$label:to_do": true, "$label:elsewhere": true },
+      },
+    },
+  })) as any;
+  expect(mutate.mock.calls.find((c) => c[0] === "messages/import")![3].labelIds).toEqual(["INBOX", "Label_1"]);
+  // The tag this account has no label for is left out, and the answer says so.
+  expect(r.created.m.keywords).toEqual({ $seen: true, "$label:to_do": true });
+});
+it("answers a new draft with the blob of its message", async () => {
+  const { save } = await setup();
+  expect((await save()).blobId).toBe(blobId("dmsg1", null));
+});
 it("imports seen mail into All mail alone as an archived message with no labels", async () => {
   const { mail, request, mutate } = await setup();
   const raw = Buffer.from("From: a@example.test\r\nTo: writer@example.test\r\nSubject: Old\r\n\r\nBody\r\n");
