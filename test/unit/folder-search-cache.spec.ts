@@ -132,9 +132,10 @@ it("searches again only the folders that changed", async () => {
 
 it("takes a refused search for no answer, not for an empty folder", async () => {
   const account = store.upsertAccount({ slug: "e", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  // Modseqs of its own: search results outlive a test, and account and folder ids repeat.
   const { client, refused } = fakeServer({
-    INBOX: { uids: [1, 2], labelled: [1], modseq: 10 },
-    Archive: { uids: [1], labelled: [1], modseq: 20 },
+    INBOX: { uids: [1, 2], labelled: [1], modseq: 110 },
+    Archive: { uids: [1], labelled: [1], modseq: 120 },
     Trash: { uids: [], labelled: [], modseq: 40 },
   });
   const ctx = { account, client, store };
