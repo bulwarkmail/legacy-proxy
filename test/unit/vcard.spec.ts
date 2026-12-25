@@ -197,6 +197,29 @@ describe("serializeVCard", () => {
     expect(back!.nicknames).toEqual(card.nicknames);
   });
 
+  it("keeps dates, address parts and phone details through a parse and a write", () => {
+    const lines = [
+      "ANNIVERSARY:20100612",
+      "ANNIVERSARY;X-KIND=other:20150101",
+      "DEATHDATE:20200102",
+      'ADR;TYPE=home;PREF=2;LABEL="Hauptstr. 1^nBerlin, Mitte":PO 12;Apt 4;Hauptstr. 1;Berlin;;10115;Germany',
+      "TEL;TYPE=work,pager;PREF=1:+49 30 1",
+    ];
+    const [c] = parseVCards(["BEGIN:VCARD", "VERSION:4.0", "UID:k", "FN:K", ...lines, "TEL;TYPE=CELL,pref:+49 30 2", "END:VCARD"].join("\r\n"));
+    expect(Object.values(c!.anniversaries!).map((a) => a.kind)).toEqual(["wedding", "other", "death"]);
+    expect(c!.addresses!["a1"]).toMatchObject({
+      full: "Hauptstr. 1\nBerlin, Mitte",
+      pref: 2,
+      components: expect.arrayContaining([
+        { kind: "postOfficeBox", value: "PO 12" },
+        { kind: "apartment", value: "Apt 4" },
+      ]),
+    });
+    expect(c!.phones!["p1"]).toEqual({ number: "+49 30 1", contexts: { work: true }, features: { pager: true }, pref: 1 });
+    const back = serializeVCard(c!).replace(/\r\n /g, "").split("\r\n");
+    for (const line of [...lines, "TEL;TYPE=cell;PREF=1:+49 30 2"]) expect(back).toContain(line);
+  });
+
   it("derives FN from components, org, or email when no full name is given", () => {
     expect(serializeVCard({ uid: "1", name: { components: [{ kind: "given", value: "Ada" }, { kind: "surname", value: "Lovelace" }] } }))
       .toContain("FN:Ada Lovelace");

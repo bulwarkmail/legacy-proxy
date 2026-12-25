@@ -1,8 +1,9 @@
 // vCard 3.0 / 4.0 parser → JSContact (RFC 9553) projection used by JMAP for
 // Contacts (RFC 9610), and the reverse serialiser used by ContactCard/set.
 // We don't aim for full fidelity - we cover the properties webmail actually
-// displays: FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE, URL, BDAY, NICKNAME,
-// KIND, MEMBER, UID, REV. Anything else is passed through untouched on update.
+// displays: FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE, URL, BDAY,
+// ANNIVERSARY, DEATHDATE, NICKNAME, KIND, MEMBER, UID, REV. Anything else is
+// passed through untouched on update.
 
 import { Buffer } from "node:buffer";
 
@@ -39,6 +40,7 @@ export interface JsContact {
       components?: Array<{ kind: string; value: string }>;
       full?: string;
       contexts?: Record<string, boolean>;
+      pref?: number;
       // Flat fields kept for the webmail UI's legacy reader.
       street?: string;
       locality?: string;
@@ -91,7 +93,7 @@ export function parseVCards(text: string): JsContact[] {
       continue;
     }
     if (!current) continue;
-    const parsed = parseLine(line);
+    const parsed = parseLine(line, true);
     if (parsed) current.push(parsed);
   }
   return out;
@@ -103,7 +105,7 @@ export function unfold(text: string): string {
   return text.replace(/\r?\n[ \t]/g, "");
 }
 
-// `keepCase` preserves parameter values: iCalendar's TZID=Europe/Berlin is case-sensitive.
+// `keepCase` preserves parameter values: iCalendar's TZID=Europe/Berlin and vCard's LABEL are case-sensitive.
 export function parseLine(line: string, keepCase = false): ParsedLine | null {
   // Property syntax:  GROUP.NAME;PARAM=val;PARAM=val:value
   // Values can contain ":" if escaped or inside quoted parameters; we look
@@ -176,6 +178,24 @@ export function unescapeValue(v: string): string {
   return v.replace(/\\([nN,;:\\])/g, (_m, c: string) => (c === "n" || c === "N" ? "\n" : c));
 }
 
+/** PREF=1 (vCard 4.0) or TYPE=pref (3.0). */
+function prefOf(p: ParsedLine): { pref?: number } {
+  const pref = parseFloat((p.params["PREF"] ?? [])[0] ?? "");
+  if (Number.isFinite(pref)) return { pref };
+  return (p.params["TYPE"] ?? []).some((x) => x.toLowerCase() === "pref") ? { pref: 1 } : {};
+}
+
+/** The text of a parameter: RFC 6868's escapes, and the \n RFC 6350 shows for LABEL. */
+function unescapeParam(v: string): string {
+  return v.replace(/\^([n'^])|\\n/gi, (_m, c: string | undefined) => (c === "^" ? "^" : c === "'" ? '"' : "\n"));
+}
+
+// TEL types and the JSContact features they stand for.
+const PHONE_FEATURES: Record<string, string> = {
+  cell: "mobile", mobile: "mobile", fax: "fax", voice: "voice", text: "text", sms: "text",
+  pager: "pager", video: "video", textphone: "textphone", "main-number": "main-number",
+};
+
 function toJsContact(props: ParsedLine[]): JsContact {
   const c: JsContact = { uid: "" };
   const emailIdxByCount: { i: number } = { i: 0 };
@@ -186,6 +206,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
   const noteIdxByCount: { i: number } = { i: 0 };
   const linkIdxByCount: { i: number } = { i: 0 };
   const nickIdxByCount: { i: number } = { i: 0 };
+  const weddingIdxByCount: { i: number } = { i: 0 };
 
   for (const p of props) {
     switch (p.name) {
@@ -233,12 +254,11 @@ function toJsContact(props: ParsedLine[]): JsContact {
         const ctx: Record<string, boolean> = {};
         if (types.includes("home")) ctx["private"] = true;
         if (types.includes("work")) ctx["work"] = true;
-        const pref = parseFloat((p.params["PREF"] ?? [])[0] ?? "");
         c.emails = c.emails ?? {};
         c.emails[id] = {
           address: unescapeValue(p.value),
           ...(Object.keys(ctx).length ? { contexts: ctx } : {}),
-          ...(Number.isFinite(pref) ? { pref } : {}),
+          ...prefOf(p),
         };
         break;
       }
@@ -249,15 +269,13 @@ function toJsContact(props: ParsedLine[]): JsContact {
         if (types.includes("home")) ctx["private"] = true;
         if (types.includes("work")) ctx["work"] = true;
         const features: Record<string, boolean> = {};
-        if (types.includes("cell") || types.includes("mobile")) features["mobile"] = true;
-        if (types.includes("fax")) features["fax"] = true;
-        if (types.includes("voice")) features["voice"] = true;
-        if (types.includes("text") || types.includes("sms")) features["text"] = true;
+        for (const t of types) if (Object.hasOwn(PHONE_FEATURES, t)) features[PHONE_FEATURES[t]!] = true;
         c.phones = c.phones ?? {};
         c.phones[id] = {
           number: unescapeValue(p.value),
           ...(Object.keys(ctx).length ? { contexts: ctx } : {}),
           ...(Object.keys(features).length ? { features } : {}),
+          ...prefOf(p),
         };
         break;
       }
@@ -294,12 +312,17 @@ function toJsContact(props: ParsedLine[]): JsContact {
         if (types.includes("home")) ctx["private"] = true;
         if (types.includes("work")) ctx["work"] = true;
         const components: Array<{ kind: string; value: string }> = [];
+        const pobox = parts[0] ?? "";
+        const ext = parts[1] ?? "";
         const street = parts[2] ?? "";
         const locality = parts[3] ?? "";
         const region = parts[4] ?? "";
         const postcode = parts[5] ?? "";
         const country = parts[6] ?? "";
+        const full = unescapeParam((p.params["LABEL"] ?? []).join(","));
+        if (pobox) components.push({ kind: "postOfficeBox", value: pobox });
         if (street) components.push({ kind: "name", value: street });
+        if (ext) components.push({ kind: "apartment", value: ext });
         if (locality) components.push({ kind: "locality", value: locality });
         if (region) components.push({ kind: "region", value: region });
         if (postcode) components.push({ kind: "postcode", value: postcode });
@@ -307,7 +330,9 @@ function toJsContact(props: ParsedLine[]): JsContact {
         c.addresses = c.addresses ?? {};
         c.addresses[id] = {
           ...(components.length ? { components } : {}),
+          ...(full ? { full } : {}),
           ...(Object.keys(ctx).length ? { contexts: ctx } : {}),
+          ...prefOf(p),
           ...(street ? { street } : {}),
           ...(locality ? { locality } : {}),
           ...(region ? { region } : {}),
@@ -331,6 +356,18 @@ function toJsContact(props: ParsedLine[]): JsContact {
       case "BDAY": {
         c.anniversaries = c.anniversaries ?? {};
         c.anniversaries["b1"] = { kind: "birth", date: unescapeValue(p.value) };
+        break;
+      }
+      case "ANNIVERSARY": {
+        const id = `w${++weddingIdxByCount.i}`;
+        const other = p.params["X-KIND"]?.[0]?.toLowerCase() === "other";
+        c.anniversaries = c.anniversaries ?? {};
+        c.anniversaries[id] = { kind: other ? "other" : "wedding", date: unescapeValue(p.value) };
+        break;
+      }
+      case "DEATHDATE": {
+        c.anniversaries = c.anniversaries ?? {};
+        c.anniversaries["d1"] = { kind: "death", date: unescapeValue(p.value) };
         break;
       }
       case "REV":
@@ -464,11 +501,11 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     if (!p?.number) continue;
     const types = contextTypes(p.contexts);
     const f = p.features ?? {};
-    if (f["mobile"]) types.push("cell");
+    if (f["mobile"] || f["cell"]) types.push("cell");
     if (f["fax"]) types.push("fax");
     if (f["voice"]) types.push("voice");
     if (f["text"]) types.push("text");
-    if (f["pager"]) types.push("pager");
+    for (const same of ["pager", "video", "textphone", "main-number"]) if (f[same]) types.push(same);
     push("TEL", { TYPE: types, PREF: prefParam(p.pref) }, escapeValue(p.number));
   }
 
@@ -488,7 +525,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     if (!a) continue;
     const fields = addressFields(a);
     if (fields.every((x) => !x)) continue;
-    const params: Record<string, string[] | undefined> = { TYPE: contextTypes(a.contexts) };
+    const params: Record<string, string[] | undefined> = { TYPE: contextTypes(a.contexts), PREF: prefParam(a.pref) };
     if (a.full) params["LABEL"] = [a.full];
     push("ADR", params, fields.map(escapeComponent).join(";"));
   }
@@ -506,7 +543,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     const date = formatDate(an.date);
     if (!date) continue;
     const prop = an.kind === "birth" ? "BDAY" : an.kind === "death" ? "DEATHDATE" : "ANNIVERSARY";
-    push(prop, {}, date);
+    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined }, date);
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
@@ -627,7 +664,8 @@ function escapeComponent(v: string): string {
 }
 
 function quoteParam(v: string): string {
-  const clean = v.replace(/["\r\n]/g, "");
+  // RFC 6868: the characters a parameter can't hold.
+  const clean = v.replace(/\^/g, "^^").replace(/\r?\n|\r/g, "^n").replace(/"/g, "^'");
   return /[;:,]/.test(clean) ? `"${clean}"` : clean;
 }
 
