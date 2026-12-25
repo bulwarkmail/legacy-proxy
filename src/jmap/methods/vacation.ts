@@ -43,10 +43,11 @@ export function resetVacationCache(): void {
   vacationCache.clear();
 }
 
-function rememberVacation(store: Store, accountId: number, props: VacationProps): void {
+/** Keeps `props`, read or written at the state `state`. */
+function rememberVacation(accountId: number, props: VacationProps, state: number): void {
   vacationCache.set(accountId, {
     props,
-    state: store.getState(accountId, "vacation"),
+    state,
     refreshedAt: Date.now(),
   });
 }
@@ -57,6 +58,8 @@ export async function vacationGet(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (!ctx.provider.sieve) throw forbidden();
+  // Taken before the read, so a change made while it runs makes the answer old, not current.
+  const state = ctx.store.getState(ctx.account.id, "vacation");
   let v = cachedVacation(ctx.store, ctx.account.id);
   if (!v) {
     const c = new SieveClient({ ...ctx.provider.sieve, creds: ctx.creds });
@@ -66,14 +69,14 @@ export async function vacationGet(
     } finally {
       await c.logout();
     }
-    rememberVacation(ctx.store, ctx.account.id, v);
+    rememberVacation(ctx.account.id, v, state);
   }
   const all = [{ id: "singleton", ...v }];
   const list = args.ids ? all.filter((i) => args.ids!.includes(i.id)) : all;
   const notFound = args.ids ? args.ids.filter((id) => !all.some((i) => i.id === id)) : [];
   return {
     accountId: args.accountId,
-    state: vacationState(ctx.store, ctx.account.id),
+    state: encodeCounterState(state),
     list,
     notFound,
   };
@@ -153,7 +156,7 @@ export async function vacationSet(
       ctx.store.bumpState(ctx.account.id, "sieve");
       // Write through: we just wrote `v`, so the next read is free. Cache after
       // the bump so the entry carries the new counter.
-      rememberVacation(ctx.store, ctx.account.id, v);
+      rememberVacation(ctx.account.id, v, ctx.store.getState(ctx.account.id, "vacation"));
       return {
         accountId: args.accountId,
         oldState,
