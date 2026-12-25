@@ -1180,13 +1180,17 @@ export class Store {
     return res.changes > 0;
   }
 
-  // Subscriptions older than ~90 days that never authenticated their
-  // verification code are abandoned client attempts; drop them so the table
-  // doesn't grow unboundedly. Active verified subs are untouched.
-  pruneStalePushSubscriptions(maxUnverifiedAgeMs: number): void {
-    const cutoff = Date.now() - maxUnverifiedAgeMs;
-    this.prep(`DELETE FROM push_subscription WHERE verified = 0 AND created_at < ?`)
-      .run(cutoff);
+  /**
+   * Deletes the account's push subscriptions that are over: expired
+   * (RFC 8620 §7.2), or never verified within `maxUnverifiedAgeMs`. Answers
+   * how many there were.
+   */
+  pruneStalePushSubscriptions(accountId: number, maxUnverifiedAgeMs: number): number {
+    const now = Date.now();
+    return this.prep(
+      `DELETE FROM push_subscription
+       WHERE account_id = ? AND (expires <= ? OR (verified = 0 AND created_at < ?))`,
+    ).run(accountId, now, now - maxUnverifiedAgeMs).changes;
   }
 
   // --- email_cache -----------------------------------------------------

@@ -103,6 +103,9 @@ const ALLOWED_TYPES = new Set([
 // global, because each account's IDLE worker and connections are isolated.
 const MAX_SUBS_PER_ACCOUNT = 50;
 
+// How long a subscription may wait for its verification code to come back.
+const MAX_UNVERIFIED_MS = 24 * 60 * 60_000;
+
 // PushVerification rate limit per spec: do not flood a freshly verified
 // endpoint. We store the timestamp of the last send and refuse to re-send
 // the verification payload faster than this — covers the "client rapidly
@@ -147,6 +150,10 @@ export async function pushSubscriptionSet(
   let dirty = false; // any change that should reset the IDLE worker set
 
   // -- create -------------------------------------------------------------
+  // Those that are over make room for new ones.
+  if (Object.keys(args.create ?? {}).length > 0) {
+    if (ctx.store.pruneStalePushSubscriptions(ctx.account.id, MAX_UNVERIFIED_MS) > 0) mutated = true;
+  }
   const existingCount = ctx.store.listPushSubscriptions(ctx.account.id).length;
   let pendingCreates = 0;
   for (const [creationKey, raw] of Object.entries(args.create ?? {})) {
