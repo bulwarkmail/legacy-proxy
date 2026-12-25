@@ -175,7 +175,6 @@ export async function listMailboxes(
   const list = await client.list({
     statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
   });
-  if (writes.running > 0 || writes.ended !== endedBefore) return projectMailboxes(account, store);
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
     const st = it.status;
@@ -187,7 +186,10 @@ export async function listMailboxes(
       ...(st.highestModseq != null ? { highestModseq: Number(st.highestModseq) } : {}),
     });
   }
+  // The statuses stand also beside a folder write: they hold UIDVALIDITY, and
+  // the ones from before would pass a changed folder off as unchanged.
   liveStatus.set(account.id, statusByPath);
+  if (writes.running > 0 || writes.ended !== endedBefore) return projectMailboxes(account, store);
   const idByPath = new Map<string, number>();
   const noselect = new Set(list.filter((it) => isNoselect(it.flags)).map((it) => it.path));
   const roles = assignRoles(list.filter((it) => !noselect.has(it.path)));

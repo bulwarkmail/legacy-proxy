@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ImapFlow } from "imapflow";
 import { Store } from "../../src/state/store.js";
-import { listMailboxes, mailboxSet } from "../../src/jmap/methods/mailbox.js";
+import { listMailboxes, liveMailboxStatus, mailboxSet } from "../../src/jmap/methods/mailbox.js";
 
 let dir: string;
 let store: Store;
@@ -102,12 +102,15 @@ it("keeps a renamed folder's id when a list from before the rename arrives after
   const id = (await listMailboxes(imap, account, store, { force: true })).find((m) => m.name === "Bills")!.id;
 
   const old = answer();
+  old[0]!.status.uidNext = 5;
   let arrive!: () => void;
   const slow = { list: () => new Promise((resolve) => (arrive = () => resolve(old))) } as unknown as ImapFlow;
   const refresh = listMailboxes(slow, account, store, { force: true });
   await mailboxSet({ accountId: String(account.id), update: { [id]: { name: "Invoices" } } }, { account, client: imap, store });
   arrive();
   await refresh;
+  // What it says about new mail still counts.
+  expect(liveMailboxStatus(account.id, "INBOX")?.uidNext).toBe(5);
 
   const after = await listMailboxes(imap, account, store, { force: true });
   expect(after.find((m) => m.name === "Invoices")?.id).toBe(id);
