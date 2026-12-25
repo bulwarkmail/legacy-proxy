@@ -25,6 +25,7 @@ import {
   type SessionToken,
 } from "./auth/session.js";
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
+import { currentEmailId } from "./jmap/movedEmails.js";
 import { buildSession, sessionState } from "./jmap/session.js";
 import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
@@ -33,7 +34,7 @@ import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.
 import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
 import { isSameMailbox } from "./imap/sameMailbox.js";
-import { imapErrorDetails, isCredentialRefusal, openImap } from "./imap/client.js";
+import { imapErrorDetails, isCredentialRefusal, isFolderOf, openImap } from "./imap/client.js";
 import { LoginLimiter } from "./auth/loginLimit.js";
 import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
 import { BasicLoginCache } from "./auth/basicCache.js";
@@ -1015,7 +1016,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     }
     let emailParts;
     try {
-      emailParts = decodeEmailId(parsed.emailId);
+      emailParts = decodeEmailId(currentEmailId(store, account.id, parsed.emailId));
     } catch {
       return reply.code(404).send({ error: "blob not found" });
     }
@@ -1070,6 +1071,10 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     };
 
     try {
+      if (!isFolderOf(client, emailParts.uidvalidity)) {
+        release();
+        return reply.code(404).send({ error: "blob not found" });
+      }
       const dl = await client.download(
         `${emailParts.uid}`,
         parsed.partId ?? undefined,

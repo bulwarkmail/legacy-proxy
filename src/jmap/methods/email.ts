@@ -1,11 +1,11 @@
 import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId } from "../../mapping/ids.js";
+import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
 import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
-import { withMailbox } from "../../imap/client.js";
-import { fetchByUid } from "../../imap/uids.js";
+import { isFolderOf, withMailbox } from "../../imap/client.js";
+import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
@@ -14,10 +14,13 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
+import { selectBodies, structureToBodyParts } from "../../mapping/structure.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
-import { buildRfc822, checkEmailCreate, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
+import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
+import { currentEmailId, rememberMove } from "../movedEmails.js";
+import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
   changesFromLog,
@@ -702,29 +705,10 @@ async function postFilterByHasAttachment(
   return ids.filter((id) => keep.has(id));
 }
 
-// Walk a BODYSTRUCTURE tree and decide whether the message has attachments.
-// Definition matches the JMAP convention: a part is an attachment if it has
-// a Content-Disposition: attachment, or it isn't a top-level text/* / multipart.
+// Whether the message has attachments, by the same rule as Email/get.
 function bodyStructureHasAttachment(bs: unknown): boolean {
   if (!bs || typeof bs !== "object") return false;
-  const node = bs as { type?: string; disposition?: string; childNodes?: unknown[]; description?: unknown };
-  const type = (node.type ?? "").toLowerCase();
-  if (Array.isArray(node.childNodes)) {
-    for (const c of node.childNodes) if (bodyStructureHasAttachment(c)) return true;
-  }
-  if (typeof node.disposition === "string" && node.disposition.toLowerCase() === "attachment") {
-    return true;
-  }
-  // Inline image attachments / unknown leaf parts that aren't text or
-  // multipart count as attachments per JMAP convention.
-  if (
-    !type.startsWith("multipart/") &&
-    !type.startsWith("text/") &&
-    !Array.isArray(node.childNodes)
-  ) {
-    return true;
-  }
-  return false;
+  return selectBodies(structureToBodyParts(bs, () => null)).hasAttachment;
 }
 
 async function emailQuerySingleMailboxFull(
@@ -1047,12 +1031,12 @@ export async function emailGet(
   // Group ids by mailbox so we can do one SELECT + one batched FETCH per
   // mailbox, instead of one per id. UI flows (open thread, open folder)
   // typically request many ids in the same mailbox.
-  type Group = { mailboxIdx: number; entries: { id: string; uid: number }[] };
+  type Group = { mailboxIdx: number; entries: { id: string; uidvalidity: number; uid: number }[] };
   const groups = new Map<number, Group>();
   for (const id of args.ids) {
     let parts;
     try {
-      parts = decodeEmailId(id);
+      parts = decodeEmailId(currentEmailId(ctx.store, ctx.account.id, id));
     } catch {
       notFound.push(id);
       continue;
@@ -1062,7 +1046,7 @@ export async function emailGet(
       g = { mailboxIdx: parts.mailboxIdx, entries: [] };
       groups.set(parts.mailboxIdx, g);
     }
-    g.entries.push({ id, uid: parts.uid });
+    g.entries.push({ id, uidvalidity: parts.uidvalidity, uid: parts.uid });
   }
 
   for (const group of groups.values()) {
@@ -1075,8 +1059,14 @@ export async function emailGet(
       for (const e of group.entries) notFound.push(e.id);
       continue;
     }
-    const uids = group.entries.map((e) => e.uid);
+    let entries = group.entries;
     const fetched = await withMailbox(ctx.client, mboxRow.name, async () => {
+      entries = group.entries.filter((e) => {
+        const same = isFolderOf(ctx.client, e.uidvalidity);
+        if (!same) notFound.push(e.id);
+        return same;
+      });
+      const uids = entries.map((e) => e.uid);
       // Use the live uidvalidity from the SELECTed mailbox so the response
       // ids round-trip with what Email/query returned. The cached value in
       // the mailbox row starts at 0 and is never refreshed by listMailboxes.
@@ -1107,9 +1097,9 @@ export async function emailGet(
       for (const [uid, meta] of retried) got.set(uid, meta);
       return got;
     });
-    for (const e of group.entries) {
+    for (const e of entries) {
       const meta = fetched.get(e.uid);
-      if (meta) list.push(meta);
+      if (meta) list.push({ ...meta, id: e.id });
       else notFound.push(e.id);
     }
   }
@@ -1221,31 +1211,31 @@ export async function emailSet(
   const notDestroyed: Record<string, SetError> = {};
 
   const touchedMailboxes = new Set<number>();
+  const changes: EmailChanges = { created: [], updated: [], destroyed: [], incomplete: false };
 
   for (const [cid, payload] of Object.entries(args.create ?? {})) {
     try {
       const res = await applyEmailCreate(payload as Record<string, unknown>, ctx);
       created[cid] = res;
+      changes.created.push(res.id);
       try { touchedMailboxes.add(decodeEmailId(res.id).mailboxIdx); } catch { /* opaque id */ }
     } catch (e) {
       notCreated[cid] = toSetError(e);
     }
   }
 
-  await applyEmailUpdatesBatched(args.update ?? {}, ctx, { updated, notUpdated, touchedMailboxes });
-  await applyEmailDestroysBatched(args.destroy ?? [], ctx, { destroyed, notDestroyed, touchedMailboxes });
+  await applyEmailUpdatesBatched(args.update ?? {}, ctx, { updated, notUpdated, touchedMailboxes, changes });
+  await applyEmailDestroysBatched(args.destroy ?? [], ctx, { destroyed, notDestroyed, touchedMailboxes, changes });
 
   const mutated =
     Object.keys(created).length > 0 ||
     Object.keys(updated).length > 0 ||
-    destroyed.length > 0;
+    destroyed.length > 0 ||
+    changes.incomplete;
   if (mutated) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", {
-      created: Object.entries(created).map(([, r]) => (r as { id: string }).id),
-      updated: Object.keys(updated),
-      destroyed: [...destroyed],
-    });
+    ctx.store.recordChanges(ctx.account.id, "email", changes);
+    if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
     // Folder counts (totalEmails / unreadEmails) move whenever we add, move,
     // delete, or change Seen — so any successful Email/set mutation also
     // invalidates the Mailbox state. Without this, clients keyed on
@@ -1398,9 +1388,21 @@ function computeNewMailboxIds(
   return [...next];
 }
 
+// What an Email/set did, by the ids the messages have now.
+interface EmailChanges {
+  created: string[];
+  updated: string[];
+  destroyed: string[];
+  /** There are messages whose id the server didn't tell, so clients must read the folder again. */
+  incomplete: boolean;
+}
+
 interface UpdateOp {
+  /** The id the client used. */
   id: string;
-  patch: Record<string, unknown>;
+  /** The id the message has now (see movedEmails.ts). */
+  currentId: string;
+  uidvalidity: number;
   uid: number;
   srcMbox: MailboxLookup;
   resolved: ResolvedPatch;
@@ -1425,6 +1427,7 @@ async function applyEmailUpdatesBatched(
     updated: Record<string, unknown | null>;
     notUpdated: Record<string, SetError>;
     touchedMailboxes: Set<number>;
+    changes: EmailChanges;
   },
 ): Promise<void> {
   const groups = new Map<string, UpdateOp[]>();
@@ -1432,8 +1435,7 @@ async function applyEmailUpdatesBatched(
     // Per-id validation mirrors applyEmailUpdate; anything invalid fails just
     // that id, exactly as the sequential path did.
     try {
-      const parts = decodeEmailIdSafe(id);
-      if (parts.accountIdx !== ctx.account.id) throw notFound();
+      const { currentId, ...parts } = locateEmail(id, ctx);
       const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
       if (!srcMbox) throw notFound();
       const resolved = resolvePatch(patch as Record<string, unknown>);
@@ -1463,6 +1465,7 @@ async function applyEmailUpdatesBatched(
           // apply individually.
           await applyEmailDestroy(id, ctx);
           out.updated[id] = null;
+          out.changes.destroyed.push(currentId);
           out.touchedMailboxes.add(srcMbox.id);
           continue;
         }
@@ -1478,8 +1481,8 @@ async function applyEmailUpdatesBatched(
         const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, first);
         if (target.id !== srcMbox.id) destMbox = target;
       }
-      const op: UpdateOp = { id, patch: patch as Record<string, unknown>, uid: parts.uid, srcMbox, resolved, destMbox };
-      const key = `${srcMbox.id}|${updateOpSignature(op)}`;
+      const op: UpdateOp = { id, currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox };
+      const key = `${srcMbox.id}|${parts.uidvalidity}|${updateOpSignature(op)}`;
       const arr = groups.get(key) ?? [];
       arr.push(op);
       groups.set(key, arr);
@@ -1488,55 +1491,178 @@ async function applyEmailUpdatesBatched(
     }
   }
 
+  const done = (op: UpdateOp, result: UpdateResult): void => {
+    if (result.gone.has(op.uid)) {
+      out.notUpdated[op.id] = toSetError(notFound());
+      return;
+    }
+    out.updated[op.id] = null;
+    out.touchedMailboxes.add(op.srcMbox.id);
+    if (!op.destMbox) {
+      out.changes.updated.push(op.currentId);
+      return;
+    }
+    out.touchedMailboxes.add(op.destMbox.id);
+    out.changes.destroyed.push(op.currentId);
+    const newId = result.newIds.get(op.uid);
+    if (newId) out.changes.created.push(newId);
+    else out.changes.incomplete = true;
+  };
+
   for (const ops of groups.values()) {
-    const { srcMbox, resolved, destMbox } = ops[0]!;
-    const uids = ops.map((o) => o.uid);
     try {
-      await withMailbox(ctx.client, srcMbox.name, async () => {
-        // Flag changes precede the move: after MOVE the source UIDs are gone.
-        if (resolved.keywordSet !== null) {
-          const flags = Object.keys(resolved.keywordSet).map(keywordToFlag);
-          await ctx.client.messageFlagsSet(uids, flags, { uid: true });
-        } else {
-          if (resolved.keywordAdd.size > 0) {
-            const flags = [...resolved.keywordAdd].map(keywordToFlag);
-            await ctx.client.messageFlagsAdd(uids, flags, { uid: true });
-          }
-          if (resolved.keywordRemove.size > 0) {
-            const flags = [...resolved.keywordRemove].map(keywordToFlag);
-            await ctx.client.messageFlagsRemove(uids, flags, { uid: true });
-          }
+      const result = await runUpdate(ops, ctx);
+      for (const op of ops) done(op, result);
+    } catch (err) {
+      const { srcMbox, destMbox } = ops[0]!;
+      // Said of the folder, so it holds for every message, and nothing moved yet.
+      const forAll = err instanceof JmapError && err.type !== "serverFail";
+      // Without the MOVE extension a move is a copy and then a delete. When
+      // the delete was refused the copies are there, and a retry would add more.
+      const copied = destMbox !== null && !forAll && !ctx.client.capabilities.has("MOVE");
+      if (forAll || copied || ops.length === 1) {
+        for (const op of ops) out.notUpdated[op.id] = toSetError(err);
+        if (copied) {
+          out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+          out.changes.incomplete = true;
         }
-        if (destMbox) {
-          const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
-          if (!moved) {
-            throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
-          }
-        }
-      });
-      if (destMbox) {
-        // Source rows are gone; the copies in destMbox have new UIDs that the
-        // next scan / Email/get will cache under their own ids.
-        ctx.store.deleteEmailCacheUids(ctx.account.id, srcMbox.id, uids);
+        continue;
       }
-      for (const op of ops) out.updated[op.id] = null;
-      out.touchedMailboxes.add(srcMbox.id);
-      if (destMbox) out.touchedMailboxes.add(destMbox.id);
-    } catch {
       // The batched command failed as a unit — retry each id individually so
       // per-id success/error reporting stays exact.
       for (const op of ops) {
         try {
-          await applyEmailUpdate(op.id, op.patch, ctx);
-          out.updated[op.id] = null;
-          out.touchedMailboxes.add(op.srcMbox.id);
-          if (op.destMbox) out.touchedMailboxes.add(op.destMbox.id);
+          const result = await runUpdate([op], ctx);
+          if (destMbox && result.gone.has(op.uid)) {
+            // A MOVE that failed may have moved some of its messages.
+            out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+            out.changes.incomplete = true;
+          }
+          done(op, result);
         } catch (e) {
           out.notUpdated[op.id] = toSetError(e);
         }
       }
     }
   }
+}
+
+interface UpdateResult {
+  /** UIDs the source folder no longer holds. */
+  gone: Set<number>;
+  /** After a move: the new email id by old UID, where the server told it (UIDPLUS). */
+  newIds: Map<number, string>;
+}
+
+/** The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is answered with OK. */
+async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number>> {
+  const missing = new Set(uids);
+  const look = async () => {
+    for (const set of uidSets(missing)) {
+      const found = await client.search({ uid: set }, { uid: true });
+      if (!Array.isArray(found)) throw new JmapError("serverFail", "the mail server could not look the message up");
+      for (const uid of found) missing.delete(uid);
+    }
+  };
+  await look();
+  if (missing.size > 0) {
+    // A message that arrived moments ago is outside this session's view until
+    // the server syncs it.
+    await client.noop();
+    await look();
+  }
+  return missing;
+}
+
+/**
+ * Changes keywords in the open folder and fails when they aren't stored.
+ * imapflow answers false when the server refused the STORE, and leaves out
+ * flags the folder doesn't keep (PERMANENTFLAGS) without a word. With a move
+ * those are left out here too: "mark as spam" files the message in Junk also
+ * where the folder can't keep $junk. imapflow compares flags with their case,
+ * so each goes out as the folder spells it.
+ */
+async function storeFlags(
+  client: ImapFlow,
+  action: "set" | "add" | "remove",
+  uids: number[],
+  keywords: string[],
+  moving: boolean,
+): Promise<void> {
+  let flags = keywords.map(keywordToFlag);
+  const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+  if ((action !== "remove" || moving) && folder?.permanentFlags && !folder.permanentFlags.has("\\*")) {
+    const kept = new Map([...folder.permanentFlags].map((f) => [f.toLowerCase(), f]));
+    flags = flags.map((f) => kept.get(f.toLowerCase()) ?? f);
+    const refused = flags.filter((f) => !kept.has(f.toLowerCase()));
+    if (refused.length > 0) {
+      if (!moving) {
+        throw new JmapError("invalidProperties", `this folder doesn't keep these flags: ${refused.join(", ")}`, {
+          properties: ["keywords"],
+        });
+      }
+      flags = flags.filter((f) => !refused.includes(f));
+      // Setting none still clears the flags the message has.
+      if (flags.length === 0 && action !== "set") return;
+    }
+  }
+  const stored =
+    action === "set"
+      ? await client.messageFlagsSet(uids, flags, { uid: true })
+      : action === "add"
+        ? await client.messageFlagsAdd(uids, flags, { uid: true })
+        : await client.messageFlagsRemove(uids, flags, { uid: true });
+  if (stored) return;
+  if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+  throw new JmapError("serverFail", "the mail server refused to change the message's flags");
+}
+
+/** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
+async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
+  const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
+  const newIds = new Map<number, string>();
+  const gone = await withMailbox(ctx.client, srcMbox.name, async () => {
+    if (!isFolderOf(ctx.client, uidvalidity)) throw notFound();
+    const gone = await missingUids(ctx.client, ops.map((o) => o.uid));
+    const uids = ops.map((o) => o.uid).filter((uid) => !gone.has(uid));
+    if (uids.length === 0) return gone;
+    // Flag changes precede the move: after MOVE the source UIDs are gone.
+    const moving = destMbox !== null;
+    if (resolved.keywordSet !== null) {
+      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving);
+    } else {
+      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving);
+      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
+    }
+    if (destMbox) {
+      const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
+      if (!moved) {
+        throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
+      }
+      for (const [uid, newUid] of moved.uidMap ?? []) {
+        newIds.set(
+          uid,
+          encodeEmailId({
+            accountIdx: ctx.account.id,
+            mailboxIdx: destMbox.id,
+            uidvalidity: Number(moved.uidValidity ?? 0n),
+            uid: newUid,
+          }),
+        );
+      }
+    }
+    return gone;
+  });
+  if (destMbox) {
+    // Source rows are gone; the copies in destMbox have new UIDs that the
+    // next scan / Email/get will cache under their own ids.
+    ctx.store.deleteEmailCacheUids(ctx.account.id, srcMbox.id, ops.map((o) => o.uid));
+    for (const op of ops) {
+      const newId = newIds.get(op.uid);
+      if (newId) rememberMove(ctx.store, ctx.account.id, op.currentId, newId);
+    }
+  }
+  return { gone, newIds };
 }
 
 async function applyEmailDestroysBatched(
@@ -1546,21 +1672,22 @@ async function applyEmailDestroysBatched(
     destroyed: string[];
     notDestroyed: Record<string, SetError>;
     touchedMailboxes: Set<number>;
+    changes: EmailChanges;
   },
 ): Promise<void> {
-  const groups = new Map<number, { mbox: MailboxLookup; entries: { id: string; uid: number }[] }>();
+  const groups = new Map<string, { mbox: MailboxLookup; uidvalidity: number; entries: { id: string; currentId: string; uid: number }[] }>();
   for (const id of ids) {
     try {
-      const parts = decodeEmailIdSafe(id);
-      if (parts.accountIdx !== ctx.account.id) throw notFound();
+      const { currentId, ...parts } = locateEmail(id, ctx);
       const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
       if (!mbox) throw notFound();
-      let g = groups.get(mbox.id);
+      const key = `${mbox.id}|${parts.uidvalidity}`;
+      let g = groups.get(key);
       if (!g) {
-        g = { mbox, entries: [] };
-        groups.set(mbox.id, g);
+        g = { mbox, uidvalidity: parts.uidvalidity, entries: [] };
+        groups.set(key, g);
       }
-      g.entries.push({ id, uid: parts.uid });
+      g.entries.push({ id, currentId, uid: parts.uid });
     } catch (e) {
       out.notDestroyed[id] = toSetError(e);
     }
@@ -1569,16 +1696,21 @@ async function applyEmailDestroysBatched(
     const uids = g.entries.map((e) => e.uid);
     try {
       await withMailbox(ctx.client, g.mbox.name, async () => {
+        if (!isFolderOf(ctx.client, g.uidvalidity)) throw notFound();
         await deleteMessages(ctx.client, uids);
       });
       ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
-      for (const e of g.entries) out.destroyed.push(e.id);
+      for (const e of g.entries) {
+        out.destroyed.push(e.id);
+        out.changes.destroyed.push(e.currentId);
+      }
       out.touchedMailboxes.add(g.mbox.id);
     } catch {
       for (const e of g.entries) {
         try {
           await applyEmailDestroy(e.id, ctx);
           out.destroyed.push(e.id);
+          out.changes.destroyed.push(e.currentId);
           out.touchedMailboxes.add(g.mbox.id);
         } catch (err) {
           out.notDestroyed[e.id] = toSetError(err);
@@ -1593,8 +1725,7 @@ export async function applyEmailUpdate(
   patch: Record<string, unknown>,
   ctx: MailCtx,
 ): Promise<void> {
-  const parts = decodeEmailIdSafe(id);
-  if (parts.accountIdx !== ctx.account.id) throw notFound();
+  const { currentId, ...parts } = locateEmail(id, ctx);
 
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!srcMbox) throw notFound();
@@ -1645,29 +1776,8 @@ export async function applyEmailUpdate(
     if (target.id !== srcMbox.id) destMbox = target;
   }
 
-  // Apply flag changes in the source mailbox first, then move. After MOVE the
-  // UID in the source is gone, so flag operations must precede the move.
-  await withMailbox(ctx.client, srcMbox.name, async () => {
-    if (resolved.keywordSet !== null) {
-      const flags = Object.keys(resolved.keywordSet).map(keywordToFlag);
-      await ctx.client.messageFlagsSet(`${parts.uid}`, flags, { uid: true });
-    } else {
-      if (resolved.keywordAdd.size > 0) {
-        const flags = [...resolved.keywordAdd].map(keywordToFlag);
-        await ctx.client.messageFlagsAdd(`${parts.uid}`, flags, { uid: true });
-      }
-      if (resolved.keywordRemove.size > 0) {
-        const flags = [...resolved.keywordRemove].map(keywordToFlag);
-        await ctx.client.messageFlagsRemove(`${parts.uid}`, flags, { uid: true });
-      }
-    }
-    if (destMbox) {
-      const moved = await ctx.client.messageMove(`${parts.uid}`, destMbox.name, { uid: true });
-      if (!moved) {
-        throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
-      }
-    }
-  });
+  const { gone } = await runUpdate([{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }], ctx);
+  if (gone.has(parts.uid)) throw notFound();
 }
 
 /**
@@ -1691,6 +1801,48 @@ interface CreatedEmailResult {
   blobId: string;
   threadId: string;
   size: number;
+}
+
+/**
+ * The UID a message just stored in `folder` got, for servers that don't tell
+ * (no UIDPLUS): the newest message with its Message-ID, or without one the
+ * newest message.
+ */
+async function newestUid(
+  ctx: MailCtx,
+  folder: MailboxLookup,
+  messageId: string | null,
+): Promise<{ uid: number; uidvalidity: number }> {
+  return await withMailbox(ctx.client, folder.name, async () => {
+    // Without a NOOP a folder that was open already doesn't show the message.
+    await ctx.client.noop();
+    const query = messageId ? { header: { "message-id": messageId } } : { uid: "*" };
+    const uids = await ctx.client.search(query, { uid: true });
+    if (!Array.isArray(uids) || uids.length === 0) {
+      throw new JmapError("serverFail", "the message was stored, but the mail server does not list it");
+    }
+    const live = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox.uidValidity : undefined;
+    return { uid: uids.reduce((a, b) => Math.max(a, b)), uidvalidity: Number(live ?? folder.uidvalidity) };
+  });
+}
+
+/** Stores a message in a folder and returns the email id it got. */
+async function appendMessage(
+  ctx: MailCtx,
+  folder: MailboxLookup,
+  raw: Buffer,
+  flags: string[],
+  idate: Date | undefined,
+): Promise<string> {
+  const res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
+  // the last message of the folder, which another delivery can be.
+  const stored =
+    res.uid != null && res.uidValidity != null
+      ? { uid: res.uid, uidvalidity: Number(res.uidValidity) }
+      : await newestUid(ctx, folder, messageIdOf(raw.subarray(0, 256 * 1024)));
+  return encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, ...stored });
 }
 
 async function applyEmailCreate(
@@ -1735,6 +1887,7 @@ async function applyEmailCreate(
 
   // Before any blob is read: blobIds and bodyValues must be strings.
   checkEmailCreate(payload);
+  const headers = [...((payload as JmapEmailCreate).headers ?? []), ...headerProperties(payload as Record<string, unknown>)];
 
   // buildRfc822 looks blobs up synchronously, so load them first. Besides
   // uploads these can be parts of existing mail: a re-opened draft or a
@@ -1757,7 +1910,7 @@ async function applyEmailCreate(
   let mime: Buffer;
   try {
     mime = await buildRfc822(
-      payload as JmapEmailCreate,
+      { ...payload, headers },
       ctx.account.host || "localhost",
       (blobId) => blobs.get(blobId) ?? null,
     );
@@ -1770,23 +1923,7 @@ async function applyEmailCreate(
   }
 
   const idate = typeof payload.receivedAt === "string" ? new Date(payload.receivedAt) : undefined;
-  const res = await ctx.client.append(target.name, mime, flags.length ? flags : undefined, idate);
-  if (!res) {
-    throw new JmapError("serverFail", `APPEND to "${target.name}" failed`);
-  }
-
-  // UIDPLUS gives us the new UID; without it we can't form a stable JMAP id.
-  // Most modern servers (Stalwart, Dovecot, Cyrus) advertise it.
-  if (res.uid == null) {
-    throw new JmapError("serverFail", "server did not return UID for APPEND (no UIDPLUS)");
-  }
-  const uidvalidity = res.uidValidity != null ? Number(res.uidValidity) : target.uidvalidity;
-  const emailId = encodeEmailId({
-    accountIdx: ctx.account.id,
-    mailboxIdx: target.id,
-    uidvalidity,
-    uid: res.uid,
-  });
+  const emailId = await appendMessage(ctx, target, mime, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
@@ -1807,21 +1944,26 @@ async function applyEmailDestroy(
   id: string,
   ctx: MailCtx,
 ): Promise<void> {
-  const parts = decodeEmailIdSafe(id);
-  if (parts.accountIdx !== ctx.account.id) throw notFound();
+  const parts = locateEmail(id, ctx);
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
   await withMailbox(ctx.client, mbox.name, async () => {
+    if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
     await deleteMessages(ctx.client, [parts.uid]);
   });
 }
 
-function decodeEmailIdSafe(id: string): ReturnType<typeof decodeEmailId> {
+/** Where the message with this id is now, also when it was moved since the client learned the id. */
+function locateEmail(id: string, ctx: MailCtx): EmailIdParts & { currentId: string } {
+  const currentId = currentEmailId(ctx.store, ctx.account.id, id);
+  let parts;
   try {
-    return decodeEmailId(id);
+    parts = decodeEmailId(currentId);
   } catch {
     throw notFound();
   }
+  if (parts.accountIdx !== ctx.account.id) throw notFound();
+  return { ...parts, currentId };
 }
 
 // Distinct mailbox indexes referenced by a set of email ids; undecodable ids
@@ -2050,17 +2192,7 @@ async function applyEmailImport(
     }
   }
   const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
-  const res = await ctx.client.append(target.name, upload.body, flags.length ? flags : undefined, idate);
-  if (!res || res.uid == null) {
-    throw new JmapError("serverFail", "APPEND did not return a UID (no UIDPLUS)");
-  }
-  const uidvalidity = res.uidValidity != null ? Number(res.uidValidity) : target.uidvalidity;
-  const emailId = encodeEmailId({
-    accountIdx: ctx.account.id,
-    mailboxIdx: target.id,
-    uidvalidity,
-    uid: res.uid,
-  });
+  const emailId = await appendMessage(ctx, target, upload.body, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
@@ -2158,13 +2290,14 @@ export async function emailQueryChanges(
   }
   const entries = ctx.store.entriesSince(ctx.account.id, "email", sinceNumeric, currentNumeric);
   if (!entries) throw new JmapError("cannotCalculateChanges", "out-of-window");
+  // Whether an updated message matched the query before isn't known, so
+  // neither is whether it left the result or came into it.
+  if (entries.some((e) => e.action === "updated")) {
+    throw new JmapError("cannotCalculateChanges", "messages were updated since this state");
+  }
 
   // Re-run the query to know which ids the client should currently see.
-  // The diff is then: removed = (destroyed ∪ updated-and-no-longer-matches);
-  // added = (created-now-matches ∪ updated-now-matches). For an MVP we only
-  // surface destroyed and created against the live result set — that covers
-  // the after-add and after-remove conformance cases without claiming more
-  // accuracy than the log gives us.
+  // The diff is then the destroyed ids and the created ones that match.
   const fresh = await emailQuery(args, ctx);
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
@@ -2211,13 +2344,11 @@ export interface EmailCopyResponse {
 }
 
 // Cross-account copy is not supported: providers don't share IMAP namespaces.
-// Within the same account we copy with IMAP COPY, which preserves UIDs only
-// on UIDPLUS-aware servers (the same UIDPLUS dependency Email/set already
-// has — see applyEmailCreate).
+// Within the same account we copy with IMAP COPY.
 export async function emailCopy(
   args: EmailCopyArgs,
   ctx: MailCtx,
-): Promise<EmailCopyResponse> {
+): Promise<EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (args.fromAccountId !== args.accountId) {
     throw new JmapError(
@@ -2247,12 +2378,19 @@ export async function emailCopy(
     }
   }
 
+  // The ids as the client gave them, and as the messages have them now.
+  const destroyed: string[] = [];
+  const destroyedNow: string[] = [];
+  const notDestroyed: Record<string, SetError> = {};
   if (args.onSuccessDestroyOriginal === true) {
-    for (const id of successfulOriginals) {
+    for (const id of new Set(successfulOriginals)) {
       try {
+        const { currentId } = locateEmail(id, ctx);
         await applyEmailDestroy(id, ctx);
-      } catch {
-        // best effort - the copy already succeeded
+        destroyed.push(id);
+        destroyedNow.push(currentId);
+      } catch (e) {
+        notDestroyed[id] = toSetError(e);
       }
     }
   }
@@ -2261,32 +2399,49 @@ export async function emailCopy(
     invalidateSearchCacheForAccount(ctx.account.id);
     ctx.store.recordChanges(ctx.account.id, "email", {
       created: Object.values(created).map((c) => c.id),
-      destroyed: args.onSuccessDestroyOriginal ? successfulOriginals : [],
+      destroyed: destroyedNow,
     });
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
-      ...(args.onSuccessDestroyOriginal ? successfulOriginals : []),
+      ...destroyedNow,
     ]);
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
 
-  return {
+  const newState = accountEmailState(ctx.store, ctx.account.id);
+  const response: EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     fromAccountId: args.fromAccountId,
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState,
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
+  if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
+    // RFC 8620 §5.4: the implicit Email/set gets a response of its own. The
+    // dispatch loop fills in the call id.
+    const implicitSet: EmailSetResponse = {
+      accountId: args.fromAccountId,
+      oldState,
+      newState,
+      created: null,
+      notCreated: null,
+      updated: null,
+      notUpdated: null,
+      destroyed: destroyed.length ? destroyed : null,
+      notDestroyed: Object.keys(notDestroyed).length ? notDestroyed : null,
+    };
+    response[SIDE_RESPONSES] = [["Email/set", implicitSet, ""] as unknown as MethodCall];
+  }
+  return response;
 }
 
 async function applyEmailCopy(
   payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> },
   ctx: MailCtx,
 ): Promise<{ id: string; blobId: string; threadId: string; size: number }> {
-  const srcParts = decodeEmailIdSafe(payload.id);
-  if (srcParts.accountIdx !== ctx.account.id) throw notFound();
+  const srcParts = locateEmail(payload.id, ctx);
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, srcParts.mailboxIdx);
   if (!srcMbox) throw notFound();
 
@@ -2305,29 +2460,37 @@ async function applyEmailCopy(
   }
   const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, targetIds[0]!);
 
-  const copyResult = await withMailbox(ctx.client, srcMbox.name, async () => {
-    return ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
-  });
-  if (!copyResult) {
-    throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
-  }
-  // imapflow returns `uidMap` (src UID → dst UID) when UIDPLUS is advertised.
-  const newUid = copyResult.uidMap?.get(srcParts.uid) ?? null;
-  if (newUid == null) {
-    throw new JmapError("serverFail", "server did not return UID for COPY (no UIDPLUS)");
-  }
-  const uidvalidity =
-    copyResult.uidValidity != null ? Number(copyResult.uidValidity) : target.uidvalidity;
-
-  // Apply keyword changes on the new copy if requested.
   const keywords = payload.keywords ?? {};
   const flags: string[] = [];
-  for (const [kw, v] of Object.entries(keywords)) {
-    if (v === true) flags.push(keywordToFlag(kw));
+  for (const kw of Object.keys(keywords)) {
+    if (keywords[kw] !== true) continue;
+    try {
+      flags.push(keywordToFlag(kw));
+    } catch (e) {
+      throw new JmapError("invalidProperties", (e as Error).message, { properties: ["keywords"] });
+    }
   }
+
+  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { messageId: string | null }>(ctx.client, srcMbox.name, async () => {
+    if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
+    const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
+    if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
+    const uid = res.uidMap?.get(srcParts.uid);
+    if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };
+    // A COPY of a UID the folder doesn't hold is answered with OK.
+    const src = await ctx.client.fetchOne(`${srcParts.uid}`, { uid: true, envelope: true }, { uid: true });
+    if (!src) throw notFound();
+    return { messageId: src.envelope?.messageId ?? null };
+  });
+  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await newestUid(ctx, target, copied.messageId);
+
+  // Apply keyword changes on the new copy if requested. As with a create or an
+  // import, a flag the folder doesn't keep is left out: the copy is made, and
+  // a client told that it failed would make another.
   if (flags.length > 0) {
     await withMailbox(ctx.client, target.name, async () => {
-      await ctx.client.messageFlagsSet(`${newUid}`, flags, { uid: true });
+      await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
     });
   }
 

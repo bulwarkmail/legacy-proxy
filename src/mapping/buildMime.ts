@@ -9,6 +9,7 @@
 // strict address-list parser below (also used to derive a submission's
 // envelope), so the message names exactly the mailboxes the client gave.
 
+import { isUtf8 } from "node:buffer";
 import { domainToASCII } from "node:url";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
 import * as mimeFuncs from "nodemailer/lib/mime-funcs/index.js";
@@ -321,6 +322,40 @@ export function isReservedHeader(name: string): boolean {
   return RESERVED_HEADERS.has(lower) || lower.startsWith("content-");
 }
 
+/**
+ * The header fields a create names as `header:<Name>` properties (RFC 8621
+ * §4.1.3), as asText or asRaw and one or `:all`, for headers buildRfc822
+ * doesn't write itself. Any other form, a header it does write and a value
+ * that isn't one line of text refuse the create, naming the property.
+ */
+export function headerProperties(create: Record<string, unknown>): { name: string; value: string }[] {
+  const out: { name: string; value: string }[] = [];
+  const seen = new Set<string>();
+  for (const [property, given] of Object.entries(create)) {
+    if (!property.startsWith("header:")) continue;
+    const [, name, form = "Raw", all] = /^header:([!-9;-~]+)(?::as(Text|Raw))?(:all)?$/.exec(property) ?? [];
+    if (!name) throw invalid(property, "is not a supported header property");
+    if (isReservedHeader(name)) throw invalid(property, "is a header with a property of its own");
+    if (seen.has(name.toLowerCase())) throw invalid(property, "names a header that is given twice");
+    seen.add(name.toLowerCase());
+    if (given == null) continue;
+    if (all && !Array.isArray(given)) throw invalid(property, "must be a list of strings");
+    for (const v of all ? (given as unknown[]) : [given]) {
+      if (typeof v !== "string") throw invalid(property, "must be a string");
+      const value = form === "Raw" ? v.replace(/\r?\n(?=[ \t])/g, "").trim() : v;
+      if (/[\r\n\0]/.test(value)) throw invalid(property, "must be one line of text");
+      if (name.toLowerCase() === "disposition-notification-to") {
+        const entries = parseAddressList(value);
+        if (entries.length === 0 || entries.some((e) => !e.address || !isPlainAddress(e.address))) {
+          throw invalid(property, "must be an email address");
+        }
+      }
+      out.push({ name, value });
+    }
+  }
+  return out;
+}
+
 // A header line may not be longer than 998 characters (RFC 5322 §2.1.1),
 // and MimeNode folds only at whitespace. A run without whitespace that long,
 // such as Autocrypt keydata, gets a space every 76 characters so the line can
@@ -554,6 +589,11 @@ export function checkEmailCreate(create: unknown): asserts create is JmapEmailCr
   }
 }
 
+/** Body text with CRLF line endings: RFC 5322 has no others, and some IMAP servers refuse an APPEND with a bare LF. */
+function withCrlf(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, "\r\n");
+}
+
 // Walk a bodyStructure tree into a nodemailer MimeNode. Multipart parts
 // (type starting with "multipart/") get child nodes; leaves are filled from
 // either bodyValues[partId] (text/* parts) or getBlob(blobId) (attachments).
@@ -579,23 +619,30 @@ function nodeFromBodyStructure(
     headers["Content-Disposition"] = `${disp}${filename}`;
   }
   if (part.cid) headers["Content-ID"] = `<${part.cid}>`;
+  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
+  const blob = value === undefined && part.blobId ? getBlob(part.blobId) : null;
   let contentType = type;
   if (type.toLowerCase().startsWith("text/")) {
-    contentType = `${type}; charset=${part.charset ?? "utf-8"}`;
+    // A file is labelled UTF-8 only when it is: the label of a file in another
+    // charset would turn its umlauts into broken characters.
+    const charset = part.charset ?? (blob && !isUtf8(blob.body) ? null : "utf-8");
+    if (charset) contentType = `${type}; charset=${charset}`;
   }
   const node = newNode(contentType, hostname);
   for (const [k, v] of Object.entries(headers)) node.setHeader(k, v);
 
-  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
   if (value !== undefined) {
     // Only text: nodemailer reads an object with a path or href from that file or URL.
     if (typeof value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
-    node.setContent(value);
+    node.setContent(withCrlf(value));
   } else if (part.blobId) {
-    const blob = getBlob(part.blobId);
     // An empty part would go out as a blank file or a broken inline image;
     // refuse the message instead.
     if (!blob) throw new MissingBlobError(part.blobId);
+    // Base64 keeps every byte of a file; nodemailer writes a text file as
+    // quoted-printable, which leaves its line endings to the mail servers. An
+    // attached email may not be base64 (RFC 2046 §5.2.1).
+    if (!type.toLowerCase().startsWith("message/")) node.setHeader("Content-Transfer-Encoding", "base64");
     node.setContent(blob.body);
   }
   return node;
@@ -677,14 +724,14 @@ export async function buildRfc822(
     const html = resolveBody(create.htmlBody, create.bodyValues);
     if (text && html) {
       root = newNode("multipart/alternative", hostname);
-      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(text);
-      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(html);
+      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(withCrlf(text));
+      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(withCrlf(html));
     } else if (html) {
       root = newNode("text/html; charset=utf-8", hostname);
-      root.setContent(html);
+      root.setContent(withCrlf(html));
     } else {
       root = newNode("text/plain; charset=utf-8", hostname);
-      root.setContent(text ?? "");
+      root.setContent(withCrlf(text ?? ""));
     }
     root = wrapAttachments(root, create.attachments ?? [], html !== null, getBlob, hostname);
   }
@@ -728,7 +775,11 @@ export async function buildRfc822(
   for (const h of create.headers ?? []) {
     const name = h?.name?.trim() ?? "";
     if (!name || isReservedHeader(name)) continue;
-    root.addHeader(name, foldLongRuns(h.value ?? ""));
+    const value = foldLongRuns(h.value ?? "");
+    // MimeNode also encodes ASCII text that holds a quote. Plain ASCII on one
+    // line goes out as it is; anything else is left to MimeNode's encoding.
+    // (The type package declares strings only.)
+    root.addHeader(name, (/^[\t\x20-\x7e]+$/.test(value) ? { prepared: true, foldLines: true, value } : value) as string);
   }
 
   // MimeNode drops Bcc from the output by default. Keep it: the stored draft

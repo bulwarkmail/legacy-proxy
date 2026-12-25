@@ -67,8 +67,10 @@ export function structureToBodyParts(
     const isMulti = (p.type ?? "").toLowerCase().startsWith("multipart/");
     // imapflow omits `.part` for single-part messages; IMAP convention is "1".
     const partId = p.part ?? fallbackPartId ?? null;
-    const children = p.childNodes
-      ? p.childNodes.map((child, i) => walk(child, partId ? `${partId}.${i + 1}` : `${i + 1}`))
+    // An attached email (message/rfc822) has childNodes too, the parts of that
+    // email; here it is one part.
+    const children = isMulti
+      ? (p.childNodes ?? []).map((child, i) => walk(child, partId ? `${partId}.${i + 1}` : `${i + 1}`))
       : null;
     return {
       partId: isMulti ? null : partId,
@@ -96,48 +98,42 @@ export interface SelectedBodies {
   hasAttachment: boolean;
 }
 
-// Implements RFC 8621 §4.1.4 selection algorithm.
+// Selects by RFC 8621 §4.1.4: a text/plain or text/html part is body text
+// unless it is marked as an attachment, or has a file name and isn't the first
+// part of its multipart. Everything else is an attachment. In an alternative
+// the name says nothing: each part is a version of the text.
 export function selectBodies(root: EmailBodyPart): SelectedBodies {
   const textBody: EmailBodyPart[] = [];
   const htmlBody: EmailBodyPart[] = [];
   const attachments: EmailBodyPart[] = [];
 
-  function walk(node: EmailBodyPart, multipartType: string | null, inAlternative: boolean): void {
+  function walk(node: EmailBodyPart, multipartType: string | null, index: number): void {
     const ct = node.type;
     if (node.subParts === null) {
-      const isAttachment =
-        node.disposition === "attachment" ||
-        (multipartType !== "alternative" && !ct.startsWith("text/") && !ct.startsWith("multipart/"));
-      if (isAttachment) {
-        attachments.push(node);
-      } else if (ct === "text/plain") {
-        textBody.push(node);
-        if (inAlternative) {
-          // alt: also surface as html (RFC 8621 §4.1.4 chooses the matching one)
-        }
-      } else if (ct === "text/html") {
-        htmlBody.push(node);
-      } else if (ct.startsWith("text/")) {
-        textBody.push(node);
-        htmlBody.push(node);
-      }
+      const isBody =
+        (ct === "text/plain" || ct === "text/html") &&
+        node.disposition !== "attachment" &&
+        (index === 0 || node.name === null || multipartType === "alternative");
+      if (!isBody) attachments.push(node);
+      else if (ct === "text/plain") textBody.push(node);
+      else htmlBody.push(node);
       return;
     }
     const sub = ct.replace(/^multipart\//, "");
     if (sub === "alternative") {
       const plain = node.subParts.find((p) => p.type === "text/plain") ?? null;
       const html = node.subParts.find((p) => p.type === "text/html") ?? null;
-      if (plain) walk(plain, sub, true);
-      if (html) walk(html, sub, true);
-      for (const child of node.subParts) {
-        if (child !== plain && child !== html) walk(child, sub, true);
-      }
+      if (plain) walk(plain, sub, 0);
+      if (html) walk(html, sub, 0);
+      node.subParts.forEach((child, i) => {
+        if (child !== plain && child !== html) walk(child, sub, i);
+      });
       return;
     }
-    for (const child of node.subParts) walk(child, sub, false);
+    node.subParts.forEach((child, i) => walk(child, sub, i));
   }
 
-  walk(root, null, false);
+  walk(root, null, 0);
   return {
     textBody,
     htmlBody,

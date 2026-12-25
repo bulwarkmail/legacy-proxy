@@ -22,6 +22,8 @@ import type { AppConfig } from "../../src/util/config.js";
 const smtpLines: string[] = [];
 /** The message each DATA command carried, as it reached the server. */
 const smtpData: string[] = [];
+/** Addresses the server refuses at RCPT TO. */
+const refused = new Set<string>();
 let smtp: net.Server;
 let dir: string;
 let store: Store;
@@ -56,7 +58,9 @@ beforeAll(async () => {
         const cmd = line.split(" ")[0]!.toUpperCase();
         if (cmd === "EHLO") sock.write("250-test\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n");
         else if (cmd === "AUTH") sock.write("235 ok\r\n");
-        else if (cmd === "DATA") {
+        else if (cmd === "RCPT" && refused.has(line.slice("RCPT TO:<".length, line.indexOf(">")))) {
+          sock.write("550 5.1.1 no such user\r\n");
+        } else if (cmd === "DATA") {
           data = true;
           sock.write("354 go\r\n");
         } else if (cmd === "QUIT") {
@@ -100,6 +104,7 @@ beforeAll(async () => {
 beforeEach(() => {
   smtpLines.length = 0;
   smtpData.length = 0;
+  refused.clear();
 });
 afterAll(async () => {
   await new Promise<void>((r) => smtp.close(() => r()));
@@ -529,6 +534,20 @@ describe("the client envelope and the sender", () => {
     draft = mail(headers);
     expect((await send()).notCreated?.s?.type).toBe("invalidEmail");
     expect(smtpLines).toEqual([]);
+  });
+});
+
+describe("deliveryStatus", () => {
+  it("names the recipient the server refused, with its reply", async () => {
+    draft = mail(`From: alice@corp.example\r\nTo: bob@corp.example, nobody@corp.example`);
+    refused.add("nobody@corp.example");
+    const id = (await send()).created?.s?.id ?? "";
+    expect(smtpData).toHaveLength(1);
+    const got = await emailSubmissionGet({ accountId: String(account.id), ids: [id] }, { account, store });
+    expect(got.list[0]?.deliveryStatus).toEqual({
+      "bob@corp.example": { smtpReply: "250 queued", delivered: "unknown", displayed: "unknown" },
+      "nobody@corp.example": { smtpReply: "550 5.1.1 no such user", delivered: "no", displayed: "unknown" },
+    });
   });
 });
 

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
-import { buildRfc822, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
+import { buildRfc822, headerProperties, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
 import type { JmapError } from "../../src/jmap/errors.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
@@ -46,6 +46,22 @@ describe("buildRfc822 attachments (RFC 8621 §4.6)", () => {
     }, "example.org", getBlob)).toString();
     const types = [...mime.matchAll(/^Content-Type: ([\w/-]+)/gm)].map((m) => m[1]);
     expect(types).toEqual(["multipart/mixed", "text/plain", "image/png"]);
+  });
+
+  it.each([
+    ["Windows-1252", Buffer.from("Gr\xfc\xdfe;1\n", "latin1"), null],
+    ["UTF-8 with LF", Buffer.from("#!/bin/sh\necho Gr\u00fc\u00dfe\n"), "utf-8"],
+  ])("sends a text file in %s byte for byte, with the charset it has", async (_label, body, charset) => {
+    const raw = await buildRfc822(
+      { ...base, attachments: [{ blobId: "Utxt", type: "text/csv", name: "a.csv", disposition: "attachment" }] },
+      "example.org",
+      () => ({ body, ctype: "text/csv" }),
+    );
+    const part = raw.toString("latin1").split(/\r\n--[^\r\n]*/).find((p) => /^Content-Type: text\/csv/m.test(p))!;
+    const [head, content] = part.split("\r\n\r\n") as [string, string];
+    expect(/charset=([\w-]+)/.exec(head)?.[1] ?? null).toBe(charset);
+    expect(head).toContain("Content-Transfer-Encoding: base64");
+    expect(Buffer.from(content, "base64").equals(body)).toBe(true);
   });
 
   it("fails instead of sending an empty part for an unknown blob", async () => {
@@ -154,5 +170,54 @@ describe("buildRfc822 addresses", () => {
       "other@evil.example",
     );
     await expect(build({ to: [{ email: "jane@corp.example" }] })).rejects.toMatchObject({ type: "invalidProperties" });
+  });
+});
+
+it("writes only CRLF line endings, whatever the body text has", async () => {
+  const text = "one\ntwo\r\nthree \u00fc\n";
+  const forms = [
+    { textBody: [{ partId: "1" }] },
+    { htmlBody: [{ partId: "1" }] },
+    { textBody: [{ partId: "1" }], htmlBody: [{ partId: "1" }] },
+    { bodyStructure: { type: "text/plain", partId: "1" } },
+  ];
+  for (const form of forms) {
+    const { from, to, subject } = base;
+    const raw = (await buildRfc822({ from, to, subject, ...form, bodyValues: { "1": { value: text } } }, "example.org")).toString("latin1");
+    expect(raw.replaceAll("\r\n", "")).not.toMatch(/[\r\n]/);
+    expect(raw).toContain("one\r\ntwo\r\nthree");
+  }
+});
+
+describe("header:<Name> properties of a create", () => {
+  it("writes them into the message", async () => {
+    const headers = headerProperties({
+      "header:Disposition-Notification-To:asText": "a@example.org",
+      "header:X-Priority:asText": "1 (Highest)",
+      "header:X-Label:asRaw": 'marking="C";\r\n fgcolor=#000000',
+      "header:X-Tag:asText:all": ["one", "two"],
+      "header:X-None:asText": null,
+      subject: "s",
+    });
+    const raw = await buildRfc822({ ...base, headers }, "example.org");
+    const read = (name: string) => headerValues(raw, name).map((v) => v.trim());
+    expect(read("disposition-notification-to")).toEqual(["a@example.org"]);
+    expect(read("x-priority")).toEqual(["1 (Highest)"]);
+    expect(read("x-label")).toEqual(['marking="C"; fgcolor=#000000']);
+    expect(read("x-tag")).toEqual(["one", "two"]);
+  });
+
+  it.each<[string, unknown]>([
+    ["header:X-A:asDate", "2026-01-01T00:00:00Z"],
+    ["header:Subject:asText", "s"],
+    ["header:X-A:asText", "v\r\nX-B: 1"],
+    ["header:X-A:asRaw", "v\nX-B: 1"],
+    ["header:X-A:asText", 1],
+    ["header:X-A:asText:all", "v"],
+    ["header:Disposition-Notification-To:asText", "nobody"],
+  ])("refuses %s with %j, naming the property", (property, value) => {
+    expect(() => headerProperties({ [property]: value })).toThrow(
+      expect.objectContaining({ type: "invalidProperties", properties: { properties: [property] } }),
+    );
   });
 });
