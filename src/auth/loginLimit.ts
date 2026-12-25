@@ -6,6 +6,10 @@
 //   for that pair (or from that address) are answered before anything is sent
 //   to the mail server, the right password included, until the oldest failure
 //   leaves the window. A successful login clears its pair's count.
+// - A login the proxy validated a moment ago (auth/basicCache.ts) needs no
+//   login at the mail server. The caller may answer it while only the address
+//   is held (validatedMayPass), and counts every other password offered in
+//   that time against the pair (noteWhileHeld), so the tries stay bounded.
 // - Attempts that are still running count against the budget too, so parallel
 //   requests are counted when they start, not when they end.
 // - At most `maxInFlight` such logins run at once; more wait briefly for a
@@ -122,6 +126,10 @@ export class LoginLimiter {
   private readonly now: () => number;
   private readonly byUser: FailureLog;
   private readonly byAddress: FailureLog;
+  // Passwords offered for a pair while its address was held. Apart from
+  // byUser: they were never tried at the mail server, so they don't hold the
+  // pair's logins there once the address is free again.
+  private readonly whileHeld: FailureLog;
   // Failed lookups of bridge secrets, per address: a budget of their own, so
   // made-up secrets never hold mail logins.
   private readonly lookupsByAddress: FailureLog;
@@ -140,6 +148,7 @@ export class LoginLimiter {
     this.now = now ?? Date.now;
     this.byUser = new FailureLog(this.opts.maxPerUser, this.opts.windowMs, this.opts.maxKeys);
     this.byAddress = new FailureLog(this.opts.maxPerAddress, this.opts.windowMs, this.opts.maxKeys);
+    this.whileHeld = new FailureLog(this.opts.maxPerUser, this.opts.windowMs, this.opts.maxKeys);
     this.lookupsByAddress = new FailureLog(this.opts.maxPerAddress, this.opts.windowMs, this.opts.maxKeys);
   }
 
@@ -184,6 +193,7 @@ export class LoginLimiter {
           this.byUser.add(user, now);
         } else if (outcome === "accepted") {
           this.byUser.clear(user);
+          this.whileHeld.clear(user);
         }
       },
     };
@@ -215,11 +225,29 @@ export class LoginLimiter {
   /**
    * The hold on this address and user name right now, or null. Checked before
    * anything answers a credential, a login already validated or one still
-   * running included, so a held pair learns nothing from the answer.
+   * running included, so a held pair learns nothing from the answer. The one
+   * exception is a validated login while `validatedMayPass`.
    */
   check(address: string, username: string): LoginGate | null {
     const addr = addressKey(address);
     return this.hold(addr, userKey(addr, username));
+  }
+
+  /**
+   * True while the pair itself has tries left, so that a hold on it comes from
+   * its address alone. A login validated before may then be answered; every
+   * other password must be counted with `noteWhileHeld`.
+   */
+  validatedMayPass(address: string, username: string): boolean {
+    const user = userKey(addressKey(address), username);
+    const now = this.now();
+    const tries = this.byUser.count(user, now) + this.whileHeld.count(user, now) + (this.pending.get(user) ?? 0);
+    return tries < this.opts.maxPerUser;
+  }
+
+  /** Count a password for this pair that was answered with its address's hold. */
+  noteWhileHeld(address: string, username: string): void {
+    this.whileHeld.add(userKey(addressKey(address), username), this.now());
   }
 
   /**
@@ -240,7 +268,7 @@ export class LoginLimiter {
 
   /** Number of tracked keys, for tests and diagnostics. */
   get trackedKeys(): number {
-    return this.byUser.size + this.byAddress.size + this.lookupsByAddress.size;
+    return this.byUser.size + this.byAddress.size + this.whileHeld.size + this.lookupsByAddress.size;
   }
 
   private hold(addr: string, user: string): LoginGate | null {

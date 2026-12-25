@@ -2,10 +2,12 @@
 // a Basic header: a header validated earlier from another address, and a
 // login for the same header that is still running, are answered 429 from the
 // held address too. The user's own client on another address is a different
-// pair and keeps working.
+// pair and keeps working. While only the address is held, a login validated in
+// the last five minutes keeps working from it, and other passwords for the same
+// user still count.
 
 import fs from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { bootProxy, startFakeImap, type FakeImap } from "./fake-imap.js";
 
@@ -13,7 +15,13 @@ let imap: FakeImap;
 let app: FastifyInstance;
 let dir: string;
 beforeAll(async () => {
-  imap = await startFakeImap({ "xia@test.local": "right-password", "yan@test.local": "right-password" });
+  imap = await startFakeImap({
+    "xia@test.local": "right-password",
+    "yan@test.local": "right-password",
+    "zoe@test.local": "right-password",
+    "abe@test.local": "right-password",
+    "ben@test.local": "right-password",
+  });
   ({ app, dir } = await bootProxy(imap));
 }, 60_000);
 afterAll(async () => {
@@ -59,5 +67,53 @@ describe("a held address and a Basic header validated elsewhere", () => {
     ]);
     expect(mine.statusCode).toBe(200);
     expect(held.statusCode).toBe(429);
+  });
+});
+
+/** Wrong passwords for 50 user names, one each: the address is held, no pair is. */
+const holdAddress = async (address: string) => {
+  for (let i = 0; i < 50; i++) expect((await session(`nobody${i}@test.local`, "wrong", address)).statusCode).toBe(401);
+};
+
+describe("a held address that several users share", () => {
+  it("keeps a login validated just before working and holds every other one", async () => {
+    const shared = "203.0.113.5";
+    expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
+    await holdAddress(shared);
+    const loginsAtHold = imap.logins;
+    for (let i = 0; i < 20; i++) expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
+    // Never validated here, so it would need a login at the mail server.
+    expect((await session("abe@test.local", "right-password", shared)).statusCode).toBe(429);
+    expect(imap.logins).toBe(loginsAtHold);
+  });
+
+  it("counts wrong passwords for the same user and then holds the right one too", async () => {
+    const shared = "203.0.113.6";
+    expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
+    await holdAddress(shared);
+    const loginsAtHold = imap.logins;
+    for (let i = 0; i < 9; i++) expect((await session("zoe@test.local", `wrong-${i}`, shared)).statusCode).toBe(429);
+    expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
+    expect((await session("Zoe@Test.Local", "wrong-9", shared)).statusCode).toBe(429);
+    expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(429);
+    expect(imap.logins).toBe(loginsAtHold);
+    // From another address the user is a different pair.
+    expect((await session("zoe@test.local", "right-password", "192.0.2.30")).statusCode).toBe(200);
+  });
+
+  it("holds the login again once its validation is more than five minutes old", async () => {
+    const shared = "203.0.113.7";
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(start);
+      expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(200);
+      await holdAddress(shared);
+      expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(200);
+      vi.setSystemTime(start + 6 * 60_000);
+      expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(429);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

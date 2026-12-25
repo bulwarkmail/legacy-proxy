@@ -1319,11 +1319,14 @@ async function authn(req: {
     if (username.length > MAX_USERNAME_LENGTH || password.length > MAX_SECRET_LENGTH) return UNAUTHORIZED;
     // The hold on this address and user name comes first: a held pair gets
     // 429 whatever it sends, a header validated earlier or one whose login
-    // is still running included.
+    // is still running included. While only the address is held, a login
+    // still valid in the cache is answered: others may share that address.
     const held = logins.check(req.ip, username);
-    if (held && !held.ok) return held;
+    if (held && !held.ok && !logins.validatedMayPass(req.ip, username)) return held;
 
     // The same credentials give the same key however the header spells them.
+    // The lookup compares keyed tags, never passwords, so the time it takes
+    // says nothing about how close a wrong password is.
     const tag = credentialTag(cfg.vaultKey, { mech: "PLAIN", username, password });
     const cached = basicCache.valid(tag);
     if (cached) {
@@ -1336,6 +1339,12 @@ async function authn(req: {
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);
+    }
+    if (held && !held.ok) {
+      // Only a name with an account can have a validated login. Counting no
+      // others keeps made-up names from pushing real ones out of the count.
+      if (store.hasAccountForUsername(username)) logins.noteWhileHeld(req.ip, username);
+      return held;
     }
     // An entry left over from a validation that lapsed: this login re-validates
     // a signed-in client and takes a slot of the queue for those.
