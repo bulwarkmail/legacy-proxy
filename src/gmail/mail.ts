@@ -2099,8 +2099,9 @@ export class GmailMail {
         const list: Record<string, unknown>[] = [];
         const notFound: string[] = [];
         const tag = await this.tags();
+        // An id Gmail can't have is left to the loop below, which answers `notFound` for it alone.
         await this.prefetch(
-          ids.map((id) => upstreamId(id, "m_")),
+          ids.filter((id) => /^m_[A-Za-z0-9_-]{1,128}$/.test(id)).map((id) => upstreamId(id, "m_")),
           format,
         );
         // Keep the outstanding work bounded even for a large caller-supplied batch.

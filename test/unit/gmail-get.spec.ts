@@ -335,3 +335,21 @@ it("reports the state the records were read under when mail changes during the r
     });
   }
 });
+
+it("answers a malformed id with notFound and still reads the others", async () => {
+  const store = open();
+  const get = vi.fn(async (resource: string) => {
+    if (resource === "profile") return profile;
+    if (resource === "labels") return { labels: [] };
+    if (resource === "messages/a") return message;
+    throw Error("Unexpected fixture resource " + resource);
+  });
+  const mail = new GmailMail(email, { get } as any, store);
+  const read = async (ids: string[]) =>
+    (await mail.methods()["Email/get"]!({ accountId: mail.accountId, ids, properties: ["subject"] })) as any;
+  expect(await read(["m_a", "not an id", "t_a"])).toMatchObject({
+    list: [{ id: "m_a", subject: "Hello" }],
+    notFound: ["not an id", "t_a"],
+  });
+  expect(await read(["m_../x"])).toMatchObject({ list: [], notFound: ["m_../x"] });
+});
