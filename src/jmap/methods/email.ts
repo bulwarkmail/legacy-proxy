@@ -14,6 +14,7 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
+import { selectBodies, structureToBodyParts } from "../../mapping/structure.js";
 import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
@@ -703,29 +704,10 @@ async function postFilterByHasAttachment(
   return ids.filter((id) => keep.has(id));
 }
 
-// Walk a BODYSTRUCTURE tree and decide whether the message has attachments.
-// Definition matches the JMAP convention: a part is an attachment if it has
-// a Content-Disposition: attachment, or it isn't a top-level text/* / multipart.
+// Whether the message has attachments, by the same rule as Email/get.
 function bodyStructureHasAttachment(bs: unknown): boolean {
   if (!bs || typeof bs !== "object") return false;
-  const node = bs as { type?: string; disposition?: string; childNodes?: unknown[]; description?: unknown };
-  const type = (node.type ?? "").toLowerCase();
-  if (Array.isArray(node.childNodes)) {
-    for (const c of node.childNodes) if (bodyStructureHasAttachment(c)) return true;
-  }
-  if (typeof node.disposition === "string" && node.disposition.toLowerCase() === "attachment") {
-    return true;
-  }
-  // Inline image attachments / unknown leaf parts that aren't text or
-  // multipart count as attachments per JMAP convention.
-  if (
-    !type.startsWith("multipart/") &&
-    !type.startsWith("text/") &&
-    !Array.isArray(node.childNodes)
-  ) {
-    return true;
-  }
-  return false;
+  return selectBodies(structureToBodyParts(bs, () => null)).hasAttachment;
 }
 
 async function emailQuerySingleMailboxFull(

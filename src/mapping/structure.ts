@@ -67,8 +67,10 @@ export function structureToBodyParts(
     const isMulti = (p.type ?? "").toLowerCase().startsWith("multipart/");
     // imapflow omits `.part` for single-part messages; IMAP convention is "1".
     const partId = p.part ?? fallbackPartId ?? null;
-    const children = p.childNodes
-      ? p.childNodes.map((child, i) => walk(child, partId ? `${partId}.${i + 1}` : `${i + 1}`))
+    // An attached email (message/rfc822) has childNodes too, the parts of that
+    // email; here it is one part.
+    const children = isMulti
+      ? (p.childNodes ?? []).map((child, i) => walk(child, partId ? `${partId}.${i + 1}` : `${i + 1}`))
       : null;
     return {
       partId: isMulti ? null : partId,

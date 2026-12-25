@@ -44,6 +44,31 @@ describe("body part selection (RFC 8621 §4.1.4)", () => {
     expect(sel.attachments[0]!.name).toBe("x.pdf");
     expect(sel.hasAttachment).toBe(true);
   });
+
+  it("lists an attached email as one attachment and keeps its text out of the body", () => {
+    const parsed = structureToBodyParts(
+      {
+        type: "multipart/mixed",
+        childNodes: [
+          { type: "text/plain", part: "1", size: 10 },
+          {
+            type: "message/rfc822",
+            part: "2",
+            size: 500,
+            childNodes: [
+              { type: "text/plain", part: "2.1", size: 10 },
+              { type: "text/html", part: "2.2", size: 20 },
+            ],
+          },
+        ],
+      },
+      (p) => `blob:${p}`,
+    );
+    const sel = selectBodies(parsed);
+    expect(sel.textBody.map((p) => p.partId)).toEqual(["1"]);
+    expect(sel.htmlBody).toEqual([]);
+    expect(sel.attachments.map((p) => [p.partId, p.blobId, p.subParts])).toEqual([["2", "blob:2", null]]);
+  });
 });
 
 describe("part size after transfer decoding (RFC 8621 §4.1.4)", () => {
