@@ -42,7 +42,8 @@ services:
       HOSTNAME: 0.0.0.0
       PORT: 3000
       JMAP_INTERNAL_SERVER_URL: http://legacy-proxy:8080
-      # Bulwark's setup uses the proxy through these.
+      # For the setup of Bulwark releases after 1.25.1. Up to 1.25.1 they do
+      # nothing: set up the mail server at /proxy/.
       LEGACY_PROXY_URL: http://legacy-proxy:8080
       LEGACY_PROXY_TOKEN_FILE: /run/legacy-proxy/token
     volumes:
