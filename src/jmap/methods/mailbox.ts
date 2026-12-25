@@ -891,6 +891,8 @@ async function applyMailboxDestroy(
   } catch (e) {
     throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
   }
+  // Its parent can be deleted by the same call.
+  ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
 }
 
 function decodeMailboxIdSafe(id: string): ReturnType<typeof decodeMailboxId> {

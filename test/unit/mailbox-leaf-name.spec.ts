@@ -176,3 +176,13 @@ it("creates and moves folders to the top level of a server that keeps them all u
   const inbox = after.find((m) => m.name === "INBOX")!.id;
   expect(after.find((m) => m.id === bills)).toMatchObject({ name: "Bills", parentId: inbox, sortOrder: 4 });
 });
+
+it("deletes a folder and the one it was in with one call", async () => {
+  const acc = account();
+  const { client } = fakeServer("/", ["INBOX", "Projects", "Projects/Bills"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const ids = ["Bills", "Projects"].map((name) => boxes.find((m) => m.name === name)!.id);
+  const result = await mailboxSet({ accountId: String(acc.id), destroy: ids, onDestroyRemoveEmails: true }, { account: acc, client, store });
+  expect(result.notDestroyed).toBeNull();
+  expect(result.destroyed).toEqual(ids);
+});
