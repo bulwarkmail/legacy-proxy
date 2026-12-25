@@ -683,25 +683,32 @@ async function applyMailboxCreate(
       .get(ctx.account.id) as { delim: string } | undefined;
     if (any?.delim) delim = any.delim;
   }
-  const fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
+  let fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
 
   // RFC 8621 §2.5: reject duplicate (parent, name). The proxy's cache was
   // refreshed at the top of mailboxSet, so a hit here means the name really
   // does exist on the server (no race with an external client).
-  const existing = ctx.store
-    .prep(`SELECT id FROM mailbox WHERE account_id = ? AND name = ?`)
-    .get(ctx.account.id, fullPath) as { id: number } | undefined;
-  if (existing) {
+  const refuseExisting = (): void => {
+    const existing = ctx.store
+      .prep(`SELECT id FROM mailbox WHERE account_id = ? AND name = ?`)
+      .get(ctx.account.id, fullPath) as { id: number } | undefined;
+    if (!existing) return;
     throw new JmapError("alreadyExists", `mailbox "${fullPath}" already exists`, {
       existingId: encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: existing.id }),
     });
-  }
+  };
+  refuseExisting();
 
+  let made;
   try {
-    await ctx.client.mailboxCreate(fullPath);
+    made = await ctx.client.mailboxCreate(fullPath);
   } catch (e) {
     throw new JmapError("serverFail", `IMAP CREATE "${fullPath}" failed: ${(e as Error).message}`);
   }
+  // On a server that keeps every folder under a prefix ("INBOX."), imapflow
+  // puts it in front and answers with the path the folder has there.
+  fullPath = made?.path ?? fullPath;
+  if (made?.created === false) refuseExisting();
   if (payload.isSubscribed !== false) {
     try {
       await ctx.client.mailboxSubscribe(fullPath);
@@ -794,7 +801,9 @@ async function applyMailboxUpdate(
 
   if (nextPath !== row.name) {
     try {
-      await ctx.client.mailboxRename(row.name, nextPath);
+      const renamed = await ctx.client.mailboxRename(row.name, nextPath);
+      // With the server's prefix, as in applyMailboxCreate.
+      nextPath = renamed?.newPath ?? nextPath;
     } catch (e) {
       throw new JmapError("serverFail", `IMAP RENAME "${row.name}" -> "${nextPath}" failed: ${(e as Error).message}`);
     }
