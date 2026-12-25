@@ -256,7 +256,9 @@ it("rejects other accounts and writes, invalidates mailbox state on label change
     type: "accountReadOnly",
   });
   const old = await mail.mailboxState();
-  store.cache(email, "labels:g123", [{ ...labels[0], name: "renamed" }], 60000);
+  const renamed = [{ ...labels[0], name: "renamed" }];
+  store.cache(email, "labellist:g123", { labels: renamed }, 60000);
+  store.cache(email, "labels:g123", renamed, 60000);
   expect(await mail.mailboxState()).not.toBe(old);
   expect(
     await methods["Mailbox/changes"]!({

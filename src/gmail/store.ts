@@ -874,6 +874,11 @@ export class GmailStore {
         .run(now, email, key);
     return value;
   }
+  /** Drops single cache entries; unlike {@link forget} it says nothing about the account having changed. */
+  uncache(email: string, ...keys: string[]): void {
+    const del = this.db.prepare("DELETE FROM gmail_cache WHERE email=? AND key=?");
+    for (const key of keys) del.run(email, key);
+  }
   /**
    * Caches one entry, sealed for its account and key under the vault key.
    *

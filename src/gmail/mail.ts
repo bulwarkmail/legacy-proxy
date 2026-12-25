@@ -722,10 +722,22 @@ export class GmailMail {
    * The cache key carries the account state, which moves with every history
    * record, so counters are never older than the last change Gmail reported;
    * the time limit only bounds how long an idle account keeps the entry.
+   * A label renamed, added or deleted in Gmail leaves no history record: the
+   * entry also goes when the label listing no longer has the same names.
    */
   async labels(): Promise<GmailLabel[]> {
     const state = await this.state();
-    return this.cached("labels:" + state, LABELS_TTL, async () => {
+    const key = "labels:" + state;
+    const held = this.store.cached<GmailLabel[]>(this.email, key);
+    if (held) {
+      const names = (list: GmailLabel[]) => JSON.stringify(list.map((l) => [l.id, l.name]).sort());
+      // A listing Google doesn't give right now is no reason to drop the counters.
+      const listed = await this.labelList().catch(() => held);
+      if (names(listed) === names(held)) return held;
+      // The listing too: it can be the older of the two.
+      this.store.uncache(this.email, key, "labellist:" + state);
+    }
+    return this.cached(key, LABELS_TTL, async () => {
       const listed = await this.labelList();
       const one = (label: GmailLabel) =>
         this.api.get<GmailLabel>(`labels/${encodeURIComponent(label.id)}`, 1);
