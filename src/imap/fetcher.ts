@@ -143,7 +143,7 @@ function addr(list: { name?: string | null; address?: string | null }[] | null |
 // expansion, and HTML markup overhead before the htmlToPlain step.
 const PREVIEW_FETCH_BYTES = 4096;
 
-function buildPreview(text: string, isHtml: boolean): string {
+export function buildPreview(text: string, isHtml: boolean): string {
   const plain = isHtml ? htmlToPlain(text) : text;
   return plain.replace(/\s+/g, " ").trim().slice(0, 256);
 }

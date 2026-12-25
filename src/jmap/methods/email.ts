@@ -3,7 +3,7 @@ import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
+import { buildPreview, dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
@@ -2016,6 +2016,52 @@ interface ParsedEmail {
   textBody: { partId: string; type: string }[] | null;
   htmlBody: { partId: string; type: string }[] | null;
   bodyValues: Record<string, { value: string; isEncodingProblem: false; isTruncated: false }> | null;
+  hasAttachment: boolean;
+  attachments?: ParsedAttachment[];
+  preview?: string;
+  headers?: { name: string; value: string }[];
+}
+
+interface ParsedAttachment {
+  partId: string;
+  /** Null when the account's upload storage has no room for the part. */
+  blobId: string | null;
+  size: number;
+  name: string | null;
+  type: string;
+  charset: null;
+  disposition: string | null;
+  cid: string | null;
+  language: null;
+  location: null;
+}
+
+// As much of a body as a preview is made from.
+const PREVIEW_SOURCE_CHARS = 20_000;
+
+/**
+ * Stores part `partId` of the upload `blobId` as an upload of its own, so it
+ * can be downloaded and attached like one, and answers its blobId; null when
+ * that would exceed the account's upload storage. Its id follows from the
+ * two, so a message parsed again takes no more room.
+ */
+function storeUploadPart(
+  ctx: { account: AccountRow; store: Store; maxUploadStorage: number },
+  blobId: string,
+  partId: string,
+  part: { type: string; body: Buffer },
+): string | null {
+  const id = `${blobId}.${partId}`;
+  if (ctx.store.getUpload(id, ctx.account.id)) return id;
+  if (ctx.store.uploadBytes(ctx.account.id) + part.body.length > ctx.maxUploadStorage) return null;
+  ctx.store.putUpload({ id, accountId: ctx.account.id, ctype: part.type, body: part.body });
+  return id;
+}
+
+/** The header block at the start of a raw message. */
+function headerBlockOf(raw: Buffer): Buffer {
+  const ends = [raw.indexOf("\r\n\r\n"), raw.indexOf("\n\n")].filter((i) => i >= 0);
+  return ends.length ? raw.subarray(0, Math.min(...ends)) : raw;
 }
 
 // Email/parse: turn a previously-uploaded RFC822 blob into a JMAP Email
@@ -2023,14 +2069,15 @@ interface ParsedEmail {
 // importing it into a mailbox. We use mailparser (already a dep), which also
 // handles QP/base64 transfer encoding for body parts internally.
 export async function emailParse(
-  args: { accountId: string; blobIds: string[] },
-  ctx: { account: AccountRow; store: Store },
+  args: { accountId: string; blobIds: string[]; properties?: string[] | null },
+  ctx: { account: AccountRow; store: Store; maxUploadStorage: number },
 ): Promise<{ accountId: string; parsed: Record<string, ParsedEmail>; notParsable: string[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const { simpleParser } = await import("mailparser");
   const parsed: Record<string, ParsedEmail> = {};
   const notFound: string[] = [];
   const notParsable: string[] = [];
+  const wants = (property: string) => args.properties == null || args.properties.includes(property);
   for (const blobId of args.blobIds ?? []) {
     if (!blobId.startsWith("U")) {
       notFound.push(blobId);
@@ -2044,8 +2091,9 @@ export async function emailParse(
     try {
       // Without the text-to-HTML step (it linkifies the text, which costs far
       // more than the size of the text). Email/parse returns `text` and
-      // `html`, not mailparser's `textAsHtml`.
-      const m = await simpleParser(upload.body, { skipTextToHtml: true });
+      // `html`, not mailparser's `textAsHtml`. The `cid:` links stay as they
+      // are: they name parts listed in `attachments`.
+      const m = await simpleParser(upload.body, { skipTextToHtml: true, keepCidLinks: true });
       const collect = (
         f: { value?: { name?: string; address?: string }[] }
           | { value?: { name?: string; address?: string }[] }[]
@@ -2075,6 +2123,25 @@ export async function emailParse(
         htmlBody.push({ partId: "2", type: "text/html" });
         bodyValues["2"] = { value: m.html, isEncodingProblem: false, isTruncated: false };
       }
+      const attachments = wants("attachments")
+        ? m.attachments.map((a, i): ParsedAttachment => {
+            const partId = String(i + 3);
+            const type = (a.contentType || "application/octet-stream").toLowerCase();
+            return {
+              partId,
+              blobId: storeUploadPart(ctx, blobId, partId, { type, body: a.content }),
+              size: a.content.length,
+              name: a.filename ?? null,
+              type,
+              charset: null,
+              // mailparser calls a part that doesn't say an attachment.
+              disposition: a.headers.has("content-disposition") ? a.contentDisposition?.toLowerCase() || null : null,
+              cid: a.cid || null,
+              language: null,
+              location: null,
+            };
+          })
+        : null;
       parsed[blobId] = {
         id: null,
         threadId: null,
@@ -2100,6 +2167,14 @@ export async function emailParse(
         textBody: textBody.length ? textBody : null,
         htmlBody: htmlBody.length ? htmlBody : null,
         bodyValues: Object.keys(bodyValues).length ? bodyValues : null,
+        hasAttachment: m.attachments.length > 0,
+        ...(attachments ? { attachments } : {}),
+        ...(wants("preview")
+          ? { preview: buildPreview((m.text || m.html || "").slice(0, PREVIEW_SOURCE_CHARS), !m.text) }
+          : {}),
+        ...(args.properties?.includes("headers")
+          ? { headers: headersToEmailHeaders(parseHeaderBlock(headerBlockOf(upload.body))) }
+          : {}),
       };
     } catch {
       notParsable.push(blobId);

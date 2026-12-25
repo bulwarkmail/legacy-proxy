@@ -261,7 +261,11 @@ function makeMethodTable(): Record<string, Handler> {
         emailImport(a as never, { account: c.account, client, store: c.store }),
       ),
     "Email/parse": async (a, c) =>
-      emailParse(a as never, { account: c.account, store: c.store }),
+      emailParse(a as never, {
+        account: c.account,
+        store: c.store,
+        maxUploadStorage: c.cfg.limits.maxUploadStoragePerAccount,
+      }),
     "SearchSnippet/get": async (a, c) =>
       searchSnippetGet(a as never, { account: c.account }),
     "Thread/get": async (a, c) =>
