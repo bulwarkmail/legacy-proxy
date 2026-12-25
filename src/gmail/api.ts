@@ -703,6 +703,22 @@ export class GmailApi {
             networkFailure ||
             rateLimited ||
             (status !== undefined && [500, 502, 503, 504].includes(status));
+          const retryAfter = response?.headers?.get?.("retry-after");
+          const requestedDelay = retryAfter
+            ? /^\d+$/.test(retryAfter)
+              ? Number(retryAfter) * 1000
+              : Date.parse(retryAfter) - Date.now()
+            : 0;
+          const delay = Math.max(
+            1000 * 2 ** attempt,
+            Number.isFinite(requestedDelay) ? requestedDelay : 0,
+          );
+          // A write is not repeated here, but one Google held off holds the
+          // account's next requests like a read does.
+          if (rateLimited || (temporary && !method))
+            this.blockedUntil = Math.max(this.blockedUntil, Date.now() + delay);
+          // A refusal means Google's minute holds less than the books here say.
+          if (rateLimited) this.book(this.perMinute / 10);
           if (method) {
             // A 4xx answer means Google refused the write; timeouts, resets and 5xx leave the outcome unknown.
             if (status === 404) throw new GmailNotSent("notFound");
@@ -742,19 +758,6 @@ export class GmailApi {
               );
             throw error;
           }
-          const retryAfter = response?.headers?.get?.("retry-after");
-          const requestedDelay = retryAfter
-            ? /^\d+$/.test(retryAfter)
-              ? Number(retryAfter) * 1000
-              : Date.parse(retryAfter) - Date.now()
-            : 0;
-          const delay = Math.max(
-            1000 * 2 ** attempt,
-            Number.isFinite(requestedDelay) ? requestedDelay : 0,
-          );
-          this.blockedUntil = Math.max(this.blockedUntil, Date.now() + delay);
-          // A refusal means Google's minute holds less than the books here say.
-          if (rateLimited) this.book(this.perMinute / 10);
           if (attempt >= 2 || delay > 10_000)
             throw new JmapError(
               "serverUnavailable",

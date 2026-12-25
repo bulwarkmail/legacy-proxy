@@ -433,7 +433,7 @@ it("sends a large account's label reads fifty at a time", async () => {
   expect(sizes).toEqual([50, 50]);
 });
 
-it("gives a write that carries a whole message a minute", async () => {
+async function openWritable() {
   const store = await open();
   await store.save(
     email,
@@ -447,6 +447,39 @@ it("gives a write that carries a whole message a minute", async () => {
     },
     { profile: { emailAddress: email, historyId: "1", messagesTotal: 1, threadsTotal: 1 }, labels: [] },
   );
+  return store;
+}
+
+it("holds the next requests for as long as Google asked when it refused a write", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const store = await openWritable();
+  const start = Date.now();
+  const sent: { at: number; url: string }[] = [];
+  const client = google(async (options) => {
+    sent.push({ at: Date.now() - start, url: options.url.replace(/^.*\/users\/me\//, "") });
+    if (options.url.endsWith("/modify"))
+      throw { response: { status: 429, headers: new Headers({ "retry-after": "5" }) } };
+    return { data: { ok: true } };
+  });
+  const api = new GmailApi(
+    email,
+    new GmailConnection({ ...config, writeEnabled: true } as GmailConfig, store, () => client),
+    store,
+  );
+  expect(await api.mutate("messages/a/modify", 5, "POST", {}).catch((error: unknown) => error)).toBeInstanceOf(GmailNotSent);
+  const read = api.get("labels/INBOX", 1);
+  await vi.advanceTimersByTimeAsync(6_000);
+  await read;
+  expect(sent).toEqual([
+    { at: 0, url: "messages/a/modify" },
+    { at: 5_000, url: "labels/INBOX" },
+  ]);
+  // A tenth of the minute is written off with it.
+  expect(api.spare()).toBe(5400 - 600 - 5 - 1);
+});
+
+it("gives a write that carries a whole message a minute", async () => {
+  const store = await openWritable();
   const timeouts: Record<string, number> = {};
   const client = google(async (options: any) => {
     timeouts[options.url.replace(/^.*\/users\/me\//, "")] = options.timeout;
