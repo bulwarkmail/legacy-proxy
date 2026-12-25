@@ -138,3 +138,16 @@ it("preserves an existing NOT alongside repeated text criteria", () => {
     ] },
   });
 });
+
+describe("message sizes", () => {
+  it("searches from minSize on, which every message meets at 0", () => {
+    expect(compileFilter({ minSize: 5000 })).toEqual({ larger: 4999 });
+    expect(compileFilter({ minSize: 0 })).toEqual({ all: true });
+  });
+
+  it.each(["5", -1, 1.5])("refuses %j as a size", (size) => {
+    for (const property of ["minSize", "maxSize"]) {
+      expect(() => compileFilter({ [property]: size } as never)).toThrow(expect.objectContaining({ type: "invalidArguments" }));
+    }
+  });
+});
