@@ -469,7 +469,7 @@ export async function emailQuery(
 
   // A client anchors on the copy it was shown, which may not be the All Mail id.
   const anchor =
-    searchScope && args.anchor !== undefined && !orderedIds.includes(args.anchor)
+    searchScope && args.anchor != null && !orderedIds.includes(args.anchor)
       ? orderedIds.find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
       : args.anchor;
   const start = resolveQueryStart(orderedIds, { ...args, anchor });

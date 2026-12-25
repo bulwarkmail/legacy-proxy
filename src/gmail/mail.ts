@@ -1348,7 +1348,7 @@ export class GmailMail {
     )
       throw invalidArguments("Invalid sort direction");
     const ascending = sort.length > 0 && sort[0].isAscending !== false;
-    const limit = args.limit === undefined ? MAX_GET : args.limit;
+    const limit = args.limit ?? MAX_GET;
     if (!Number.isSafeInteger(limit) || (limit as number) < 0)
       throw invalidArguments("Invalid limit");
     if (
@@ -1435,7 +1435,7 @@ export class GmailMail {
       unreadIn !== undefined ||
       readIn !== undefined;
     const pos = args.position ?? 0;
-    const anchored = args.anchor !== undefined;
+    const anchored = args.anchor != null;
     const anchorOffset = args.anchorOffset ?? 0;
     if (anchored && !Number.isSafeInteger(anchorOffset))
       throw invalidArguments("Invalid anchorOffset");
@@ -1645,7 +1645,7 @@ export class GmailMail {
     let position = args.position ?? 0;
     if (!Number.isSafeInteger(position))
       throw invalidArguments("Invalid position");
-    if (args.anchor !== undefined) {
+    if (anchored) {
       const anchor = ids.indexOf(String(args.anchor));
       if (anchor < 0) throw new JmapError("anchorNotFound");
       const offset = args.anchorOffset ?? 0;

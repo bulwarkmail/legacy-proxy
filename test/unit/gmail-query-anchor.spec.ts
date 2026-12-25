@@ -22,6 +22,15 @@ it("lists the page after an anchor from the folder's newest pages, not the whole
   expect(listings.length).toBeLessThanOrEqual(1);
 });
 
+it("takes a null anchor and limit for the defaults", async () => {
+  const g = await fakeGmail({ older: 50 });
+  for (const filter of [inbox.filter, { text: "x" }]) {
+    const query = async (args: Record<string, unknown>) =>
+      (await g.methods["Email/query"]!({ accountId: g.mail.accountId, ...inbox, filter, ...args })) as Answer;
+    expect(await query({ anchor: null, limit: null })).toEqual(await query({}));
+  }
+});
+
 it("answers anchorNotFound for an anchor outside a small folder without searching #85", async () => {
   const g = await fakeGmail({ older: 50 });
   g.get.mockClear();
