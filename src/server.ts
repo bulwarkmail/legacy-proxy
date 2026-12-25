@@ -1335,7 +1335,8 @@ async function authn(req: {
     // The hold on this address and user name comes first: a held pair gets
     // 429 whatever it sends, a header validated earlier or one whose login
     // is still running included. While only the address is held, a login
-    // still valid in the cache is answered: others may share that address.
+    // still valid in the cache is answered if this address signed in as that
+    // user before: others may share the address.
     const held = logins.check(req.ip, username);
     if (held && !held.ok && !logins.validatedMayPass(req.ip, username)) return held;
 
@@ -1351,14 +1352,13 @@ async function authn(req: {
       const account = store.getAccountById(cached.accountId);
       // A login validated under an older credential generation is asked again.
       if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by) && hasLoginForServer(account)) {
+        logins.noteValidated(req.ip, username);
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);
     }
     if (held && !held.ok) {
-      // Only a name with an account can have a validated login. Counting no
-      // others keeps made-up names from pushing real ones out of the count.
-      if (store.hasAccountForUsername(username)) logins.noteWhileHeld(req.ip, username);
+      logins.noteWhileHeld(req.ip, username);
       return held;
     }
     // An entry left over from a validation that lapsed: this login re-validates
@@ -1383,7 +1383,9 @@ async function authn(req: {
       });
       basicLogins.set(runningKey, running);
     }
-    return running;
+    const outcome = await running;
+    if (outcome.ok) logins.noteValidated(req.ip, username);
+    return outcome;
   }
 
   return UNAUTHORIZED;

@@ -3,8 +3,8 @@
 // login for the same header that is still running, are answered 429 from the
 // held address too. The user's own client on another address is a different
 // pair and keeps working. While only the address is held, a login validated in
-// the last five minutes keeps working from it, and other passwords for the same
-// user still count.
+// the last five minutes keeps working from it if that address signed in as the
+// user before, and other passwords for the same user still count.
 
 import fs from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -23,6 +23,8 @@ beforeAll(async () => {
     "zoe@test.local": "right-password",
     "abe@test.local": "right-password",
     "ben@test.local": "right-password",
+    "cat@test.local": "right-password",
+    "dan@test.local ": "right-password",
   });
   ({ app, dir } = await bootProxy(imap));
   const { log } = await import("../../src/util/log.js");
@@ -105,6 +107,24 @@ describe("a held address that several users share", () => {
     expect(imap.logins).toBe(loginsAtHold);
     // From another address the user is a different pair.
     expect((await session("zoe@test.local", "right-password", "192.0.2.30")).statusCode).toBe(200);
+  });
+
+  it("answers a login validated only from another address like a wrong password", async () => {
+    const other = "203.0.113.10";
+    await holdAddress(other);
+    // The user's own client, before and after.
+    expect((await session("cat@test.local", "right-password", "192.0.2.40")).statusCode).toBe(200);
+    expect((await session("cat@test.local", "wrong", other)).statusCode).toBe(429);
+    expect((await session("cat@test.local", "right-password", other)).statusCode).toBe(429);
+    expect((await session("cat@test.local", "right-password", "192.0.2.40")).statusCode).toBe(200);
+  });
+
+  it("counts wrong passwords for a user name validated with a space after it", async () => {
+    const shared = "203.0.113.11";
+    expect((await session("dan@test.local ", "right-password", shared)).statusCode).toBe(200);
+    await holdAddress(shared);
+    for (let i = 0; i < 10; i++) expect((await session("dan@test.local ", `wrong-${i}`, shared)).statusCode).toBe(429);
+    expect((await session("dan@test.local ", "right-password", shared)).statusCode).toBe(429);
   });
 
   it("holds the login again once its validation is more than five minutes old", async () => {
