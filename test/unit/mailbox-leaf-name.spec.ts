@@ -25,7 +25,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function fakeServer(delimiter: string, paths: string[]) {
+function fakeServer(delimiter: string, paths: string[], specialUse: Record<string, string> = {}) {
   const renames: [string, string][] = [];
   const deletes: string[] = [];
   const folders = [...paths];
@@ -39,7 +39,7 @@ function fakeServer(delimiter: string, paths: string[]) {
           parentPath: cut >= 0 ? p.slice(0, cut) : undefined,
           delimiter,
           subscribed: true,
-          specialUse: p === "INBOX" ? "\\Inbox" : undefined,
+          specialUse: p === "INBOX" ? "\\Inbox" : specialUse[p],
           status: { messages: 0, unseen: 0, uidNext: 1, uidValidity: 1n },
         };
       }),
@@ -135,4 +135,15 @@ it("leaves a folder with a role where it is, as its rights say", async () => {
   expect(gone.destroyed).toEqual([id("Projects")]);
   expect(renames).toEqual([]);
   expect(deletes).toEqual(["Projects"]);
+});
+
+it("keeps a system folder below its parent when the server lists it first", async () => {
+  const acc = account();
+  const { client, deletes } = fakeServer("/", ["INBOX", "Mail/Sent", "Mail"], { "Mail/Sent": "\\Sent" });
+  const boxes = await listMailboxes(client, acc, store);
+  const mail = boxes.find((m) => m.name === "Mail")!.id;
+  expect(boxes.find((m) => m.name === "Sent")).toMatchObject({ role: "sent", parentId: mail });
+  const result = await mailboxSet({ accountId: String(acc.id), destroy: [mail], onDestroyRemoveEmails: true }, { account: acc, client, store });
+  expect(result.notDestroyed?.[mail]).toMatchObject({ type: "mailboxHasChild" });
+  expect(deletes).toEqual([]);
 });

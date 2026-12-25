@@ -161,28 +161,26 @@ export async function listMailboxes(
   }
   liveStatus.set(account.id, statusByPath);
   const idByPath = new Map<string, number>();
-  const roles = assignRoles(list.filter((it) => !isNoselect(it.flags)));
+  const noselect = new Set(list.filter((it) => isNoselect(it.flags)).map((it) => it.path));
+  const roles = assignRoles(list.filter((it) => !noselect.has(it.path)));
 
   const upsert = store.prep(
-    `INSERT INTO mailbox(account_id, name, parent_id, delim, role, special_use,
+    `INSERT INTO mailbox(account_id, name, delim, role, special_use,
                          uidvalidity, highest_modseq, total, unread, subscribed, last_seen, noselect)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(account_id, name) DO UPDATE SET
-       parent_id=COALESCE(excluded.parent_id, parent_id),
        delim=excluded.delim, role=excluded.role, special_use=excluded.special_use,
        total=excluded.total, unread=excluded.unread, subscribed=excluded.subscribed,
        last_seen=excluded.last_seen, noselect=excluded.noselect
      RETURNING id`,
   );
+  const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
 
   const txn = store.db.transaction((items: typeof list) => {
     for (const it of items) {
-      const parentName = it.parentPath ?? null;
-      const parentId = parentName ? idByPath.get(parentName) ?? null : null;
       const row = upsert.get(
         account.id,
         it.path,
-        parentId,
         it.delimiter ?? "/",
         roles.get(it.path) ?? null,
         it.specialUse ?? null,
@@ -192,9 +190,17 @@ export async function listMailboxes(
         it.status?.unseen ?? 0,
         it.subscribed ? 1 : 0,
         Date.now(),
-        isNoselect(it.flags) ? 1 : 0,
+        noselect.has(it.path) ? 1 : 0,
       ) as { id: number };
       idByPath.set(it.path, row.id);
+    }
+    // In a second pass, as the list names system folders before their parents.
+    // A system folder whose parent only holds folders (Gmail's "[Gmail]")
+    // shows at the top level.
+    for (const it of items) {
+      const hoisted = roles.has(it.path) && noselect.has(it.parentPath ?? "");
+      const parentId = it.parentPath && !hoisted ? idByPath.get(it.parentPath) ?? null : null;
+      setParent.run(parentId, idByPath.get(it.path)!);
     }
   });
   txn(list);
@@ -746,7 +752,9 @@ async function applyMailboxUpdate(
   // Where a name or parentId change takes the folder.
   const delim = row.delim || "/";
   const renameName = patch.name == null ? undefined : checkedLeaf(patch.name, delim);
-  const renameParent = "parentId" in patch ? (patch.parentId as string | null | undefined) : undefined;
+  // The parent it is shown under is no move, also where that isn't its place on the server (listMailboxes).
+  const shownParent = row.parent_id ? encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: row.parent_id }) : null;
+  const renameParent = "parentId" in patch && (patch.parentId ?? null) !== shownParent ? (patch.parentId as string | null | undefined) : undefined;
   let nextPath = row.name;
   if (renameName !== undefined || renameParent !== undefined) {
     const nextLeaf = renameName ?? leafName(row.name, delim);
@@ -835,10 +843,12 @@ async function applyMailboxDestroy(
   // As myRights.mayDelete says.
   if (row.role !== null) throw new JmapError("forbidden", `the ${row.role} folder can't be deleted`);
   // §2.5: refuse if the mailbox has child mailboxes — `onDestroyRemoveEmails`
-  // covers messages, not the descendant tree.
+  // covers messages, not the descendant tree. By path, as a system folder can
+  // show elsewhere than below its parent.
+  const below = row.name + (row.delim || "/");
   const child = ctx.store
-    .prep(`SELECT id FROM mailbox WHERE parent_id = ? LIMIT 1`)
-    .get(row.id) as { id: number } | undefined;
+    .prep(`SELECT id FROM mailbox WHERE account_id = ? AND substr(name, 1, length(?)) = ? LIMIT 1`)
+    .get(ctx.account.id, below, below) as { id: number } | undefined;
   if (child) {
     throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
   }

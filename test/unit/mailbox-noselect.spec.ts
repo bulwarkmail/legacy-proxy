@@ -75,7 +75,8 @@ it("answers an empty Email/query for a \\Noselect folder without selecting it", 
 
   expect(parent.myRights.mayReadItems).toBe(false);
   expect(parent.myRights.mayAddItems).toBe(false);
-  expect(sent.parentId).toBe(parent.id);
+  // A system folder below a folder that only holds others shows at the top level.
+  expect(sent.parentId).toBeNull();
   expect(sent.myRights.mayReadItems).toBe(true);
 
   const result = await emailQuery(
