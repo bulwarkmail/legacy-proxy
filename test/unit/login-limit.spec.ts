@@ -54,6 +54,20 @@ describe("LoginLimiter", () => {
     expect(held(await limiter.begin("198.51.100.1", "dave"))).toBe(429);
   });
 
+  it("reports a held address once per hold, not per login", async () => {
+    const c = clock();
+    const reported: string[] = [];
+    const limiter = new LoginLimiter({ now: c.now, maxPerAddress: 3, onAddressHeld: (a) => reported.push(a) });
+    await fail(limiter, "198.51.100.1", "carol", 2);
+    expect(reported).toEqual([]);
+    await fail(limiter, "198.51.100.1", "dave", 1);
+    for (let i = 0; i < 5; i++) expect(held(await limiter.begin("198.51.100.1", "erin"))).toBe(429);
+    expect(reported).toEqual(["198.51.100.1"]);
+    c.advance(15 * 60_000 + 1);
+    await fail(limiter, "198.51.100.1", "carol", 3);
+    expect(reported).toEqual(["198.51.100.1", "198.51.100.1"]);
+  });
+
   it("counts attempts still running against the budget", async () => {
     const limiter = new LoginLimiter({ maxPerUser: 3 });
     const running = await Promise.all([1, 2, 3].map(() => limiter.begin("198.51.100.1", "carol")));

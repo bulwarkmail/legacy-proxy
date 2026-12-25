@@ -210,6 +210,7 @@ const app = Fastify({
 const isSharedAddress = (req: { headers: Record<string, unknown>; ip: string; socket: { remoteAddress?: string } }): boolean =>
   req.headers["x-forwarded-for"] !== undefined && req.ip === req.socket.remoteAddress;
 let sharedAddressLoggedAt = -Infinity;
+let sharedHoldLogged = false;
 app.addHook("onRequest", async (req) => {
   if (!isSharedAddress(req) || Date.now() - sharedAddressLoggedAt < 60 * 60_000) return;
   sharedAddressLoggedAt = Date.now();
@@ -227,7 +228,21 @@ await app.register(compress, { global: true, threshold: 1024 });
 
 // Failed logins by callers without a session are counted before anything
 // reaches the mail server (see auth/loginLimit.ts).
-const logins = new LoginLimiter();
+const logins = new LoginLimiter({ onAddressHeld: warnSharedHold });
+
+/**
+ * One user name is held long before a whole address is, so a held address
+ * usually has many logins behind it. Without TRUST_PROXY that can be the
+ * reverse proxy, and everyone who comes through it. Logged once per start.
+ */
+function warnSharedHold(address: string): void {
+  if (cfg.trustProxy.length > 0 || sharedHoldLogged) return;
+  sharedHoldLogged = true;
+  log.warn(
+    { address },
+    "many logins from this address failed, so new logins from it are on hold for up to 15 minutes, and TRUST_PROXY is not set. If this is your reverse proxy, everyone behind it is on hold: set TRUST_PROXY to its address and have it send X-Forwarded-For, so each client is counted on its own",
+  );
+}
 
 // With LOGIN_GRANT_SECRET set, an address without an account here signs in
 // only with a grant from the operator's webmail (auth/loginGrant.ts).
@@ -1319,11 +1334,15 @@ async function authn(req: {
     if (username.length > MAX_USERNAME_LENGTH || password.length > MAX_SECRET_LENGTH) return UNAUTHORIZED;
     // The hold on this address and user name comes first: a held pair gets
     // 429 whatever it sends, a header validated earlier or one whose login
-    // is still running included.
+    // is still running included. While only the address is held, a login
+    // still valid in the cache is answered if this address signed in as that
+    // user before: others may share the address.
     const held = logins.check(req.ip, username);
-    if (held && !held.ok) return held;
+    if (held && !held.ok && !logins.validatedMayPass(req.ip, username)) return held;
 
     // The same credentials give the same key however the header spells them.
+    // The lookup compares keyed tags, never passwords, so the time it takes
+    // says nothing about how close a wrong password is.
     const tag = credentialTag(cfg.vaultKey, { mech: "PLAIN", username, password });
     const cached = basicCache.valid(tag);
     if (cached) {
@@ -1333,9 +1352,14 @@ async function authn(req: {
       const account = store.getAccountById(cached.accountId);
       // A login validated under an older credential generation is asked again.
       if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by) && hasLoginForServer(account)) {
+        logins.noteValidated(req.ip, username);
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);
+    }
+    if (held && !held.ok) {
+      logins.noteWhileHeld(req.ip, username);
+      return held;
     }
     // An entry left over from a validation that lapsed: this login re-validates
     // a signed-in client and takes a slot of the queue for those.
@@ -1359,7 +1383,9 @@ async function authn(req: {
       });
       basicLogins.set(runningKey, running);
     }
-    return running;
+    const outcome = await running;
+    if (outcome.ok) logins.noteValidated(req.ip, username);
+    return outcome;
   }
 
   return UNAUTHORIZED;
