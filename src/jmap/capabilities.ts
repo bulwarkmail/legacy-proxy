@@ -26,10 +26,11 @@ export const KEYWORDS_CAPABILITY = "https://bulwarkmail.com/ns/jmap/keywords";
  */
 export const EMAIL_PUSH_CAPABILITY = "urn:ietf:params:jmap:emailpush";
 
-// Every capability the /jmap endpoint accepts in a request's `using` list
+// Every capability the /jmap endpoint of an IMAP account accepts in a request's `using` list
 // (RFC 8620 §3.6.1). Must cover everything buildSession can advertise —
 // contacts was once missing here, so clients that saw it on the session
 // object got a 400 unknownCapability back on their first request (issue #3).
+// Keywords and EmailPush are Gmail's (gmail/backend.ts has a list of its own).
 export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
@@ -39,8 +40,6 @@ export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   SIEVE_SCRIPTS_CAPABILITY,
   CONTACTS_CAPABILITY,
   CALENDARS_CAPABILITY,
-  KEYWORDS_CAPABILITY,
-  EMAIL_PUSH_CAPABILITY,
 ]);
 
 export function coreCapabilityProps(cfg: AppConfig) {

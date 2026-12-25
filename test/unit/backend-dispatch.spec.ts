@@ -27,7 +27,7 @@ describe("backend-independent dispatch", () => {
 
   it("preserves mutation barriers, creation references and implicit responses", async () => {
     const events: string[] = [];
-    const result = await dispatch({ using: [MAIL, SUBMISSION], methodCalls: [
+    const result = await dispatch({ using: [MAIL, SUBMISSION], createdIds: {}, methodCalls: [
       ["Email/get", {}, "before"],
       ["Email/set", { create: { draft: {} } }, "create"],
       ["EmailSubmission/set", { create: { submission: { emailId: "#draft" } } }, "send"],

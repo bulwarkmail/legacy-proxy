@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { dispatch, hasCrossCallReference, type MethodCall } from "../../src/jmap/router.js";
 
 const CORE = "urn:ietf:params:jmap:core";
+const MAIL = "urn:ietf:params:jmap:mail";
 
 // Core/echo touches nothing but the envelope, so the surrounding context can
 // be inert -- these tests are about the dispatch loop, not the handlers.
@@ -170,6 +171,15 @@ describe("dispatch", () => {
     await expect(
       dispatch({ using: [CORE], methodCalls: [echo("a"), echo("b"), echo("c")] }, tiny),
     ).rejects.toThrow();
+  });
+
+  it("returns no createdIds to a request without them", async () => {
+    const out = await dispatch(
+      { using: [MAIL], methodCalls: [["Email/set", { create: { a: {} } }, "0"]] },
+      { ...ctx, methods: { "Email/set": async () => ({ created: { a: { id: "e1" } } }) } },
+    );
+    expect(out.methodResponses[0]![1]).toEqual({ created: { a: { id: "e1" } } });
+    expect(out).not.toHaveProperty("createdIds");
   });
 
   it("carries createdIds in from the envelope", async () => {
