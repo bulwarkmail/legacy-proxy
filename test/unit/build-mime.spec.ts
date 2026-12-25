@@ -48,6 +48,22 @@ describe("buildRfc822 attachments (RFC 8621 §4.6)", () => {
     expect(types).toEqual(["multipart/mixed", "text/plain", "image/png"]);
   });
 
+  it.each([
+    ["Windows-1252", Buffer.from("Gr\xfc\xdfe;1\n", "latin1"), null],
+    ["UTF-8 with LF", Buffer.from("#!/bin/sh\necho Gr\u00fc\u00dfe\n"), "utf-8"],
+  ])("sends a text file in %s byte for byte, with the charset it has", async (_label, body, charset) => {
+    const raw = await buildRfc822(
+      { ...base, attachments: [{ blobId: "Utxt", type: "text/csv", name: "a.csv", disposition: "attachment" }] },
+      "example.org",
+      () => ({ body, ctype: "text/csv" }),
+    );
+    const part = raw.toString("latin1").split(/\r\n--[^\r\n]*/).find((p) => /^Content-Type: text\/csv/m.test(p))!;
+    const [head, content] = part.split("\r\n\r\n") as [string, string];
+    expect(/charset=([\w-]+)/.exec(head)?.[1] ?? null).toBe(charset);
+    expect(head).toContain("Content-Transfer-Encoding: base64");
+    expect(Buffer.from(content, "base64").equals(body)).toBe(true);
+  });
+
   it("fails instead of sending an empty part for an unknown blob", async () => {
     await expect(buildRfc822({
       ...base,

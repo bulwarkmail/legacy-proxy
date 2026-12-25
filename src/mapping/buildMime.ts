@@ -9,6 +9,7 @@
 // strict address-list parser below (also used to derive a submission's
 // envelope), so the message names exactly the mailboxes the client gave.
 
+import { isUtf8 } from "node:buffer";
 import { domainToASCII } from "node:url";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
 import * as mimeFuncs from "nodemailer/lib/mime-funcs/index.js";
@@ -613,23 +614,30 @@ function nodeFromBodyStructure(
     headers["Content-Disposition"] = `${disp}${filename}`;
   }
   if (part.cid) headers["Content-ID"] = `<${part.cid}>`;
+  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
+  const blob = value === undefined && part.blobId ? getBlob(part.blobId) : null;
   let contentType = type;
   if (type.toLowerCase().startsWith("text/")) {
-    contentType = `${type}; charset=${part.charset ?? "utf-8"}`;
+    // A file is labelled UTF-8 only when it is: the label of a file in another
+    // charset would turn its umlauts into broken characters.
+    const charset = part.charset ?? (blob && !isUtf8(blob.body) ? null : "utf-8");
+    if (charset) contentType = `${type}; charset=${charset}`;
   }
   const node = newNode(contentType, hostname);
   for (const [k, v] of Object.entries(headers)) node.setHeader(k, v);
 
-  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
   if (value !== undefined) {
     // Only text: nodemailer reads an object with a path or href from that file or URL.
     if (typeof value !== "string") throw invalid("bodyValues", "must map each partId to a value that is a string");
     node.setContent(value);
   } else if (part.blobId) {
-    const blob = getBlob(part.blobId);
     // An empty part would go out as a blank file or a broken inline image;
     // refuse the message instead.
     if (!blob) throw new MissingBlobError(part.blobId);
+    // Base64 keeps every byte of a file; nodemailer writes a text file as
+    // quoted-printable, which leaves its line endings to the mail servers. An
+    // attached email may not be base64 (RFC 2046 §5.2.1).
+    if (!type.toLowerCase().startsWith("message/")) node.setHeader("Content-Transfer-Encoding", "base64");
     node.setContent(blob.body);
   }
   return node;
