@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveProvider, validateProviders } from "../../src/auth/providers.js";
 import { fromProvider, newServerId, parseServer, toProvider, type NewMailServer } from "../../src/admin/servers.js";
 import { readQuery } from "../../src/admin/suggest.js";
+import { AdminService } from "../../src/admin/service.js";
+import type { SettingsFile } from "../../src/admin/settings.js";
 import type { AppConfig } from "../../src/util/config.js";
 
 const typed = () => ({
@@ -88,4 +90,22 @@ describe("what someone types to find their mail server", () => {
   ])("%s", (query, expected) => {
     expect(readQuery(query)).toEqual(expected);
   });
+});
+
+describe("the check of all mail servers", () => {
+  it("runs with more services than the tests of ten minutes, once", async () => {
+    // Nothing listens on port 1.
+    const closed = { host: "127.0.0.1", port: 1, security: "none" };
+    const provider = toProvider(parsed({ domains: [], imap: closed, smtp: closed, sieve: null, carddav: null, caldav: null }));
+    const cfg = {
+      providersFile: "providers.json",
+      providers: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`s${i}`, provider])),
+    } as unknown as AppConfig;
+    const hooks = { changed: () => 0, removed: () => {}, gone: () => {} };
+    const service = new AdminService(cfg, {} as SettingsFile, { gmail: false, hooks, accounts: () => [] });
+    const checked = await service.check();
+    expect(checked.map((s) => s.id)).toEqual(Object.keys(cfg.providers));
+    expect(checked.flatMap((s) => s.services).filter((s) => s.problem)).toHaveLength(102);
+    await expect(service.check()).rejects.toMatchObject({ status: 429 });
+  }, 30_000);
 });

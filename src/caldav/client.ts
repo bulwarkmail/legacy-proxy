@@ -59,6 +59,17 @@ const ETAG_TTL_MS = 60_000;
 const MULTIGET_CHUNK = 100;
 const MULTIGET_CONCURRENCY = 4;
 
+// Entries past their time are of no use: each new one lets the oldest of them go.
+function rememberEtag(key: string, etag: string, now: number): void {
+  // Re-inserted, so the map stays in the order of age.
+  etagCache.delete(key);
+  etagCache.set(key, { etag, at: now });
+  for (const [k, e] of etagCache) {
+    if (now - e.at < ETAG_TTL_MS) break;
+    etagCache.delete(k);
+  }
+}
+
 // The addresses a principal schedules as change rarely (an alias added).
 const addressCache = new Map<string, { addrs: string[]; at: number }>();
 const ADDRESS_TTL_MS = 10 * 60_000;
@@ -205,7 +216,7 @@ export class CalDavClient extends CardDavClient {
       const href = extractHref(r);
       if (!href || href === calHref) continue;
       const etag = textOf(r, "getetag");
-      if (etag) etagCache.set(`${this.cacheKey}|${href}`, { etag, at: now });
+      if (etag) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
       out.push(href);
     }
     return out;
@@ -261,7 +272,7 @@ export class CalDavClient extends CardDavClient {
         continue;
       }
       const etag = textOf(r, "getetag");
-      if (etag) etagCache.set(`${this.cacheKey}|${href}`, { etag, at: now });
+      if (etag) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
       changed.push(href);
     }
     // The new token follows the responses at the top level.

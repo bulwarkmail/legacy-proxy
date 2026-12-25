@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { resolveProvider, type ProviderService } from "../auth/providers.js";
 import { mustSignInAgain } from "../auth/storedLogin.js";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
+import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 import { text, type Params } from "./messages.js";
 import { connectionProblem, Problem } from "./problems.js";
@@ -65,11 +66,14 @@ export interface ServerHooks {
 }
 
 const SERVICE_LIST: readonly string[] = SERVICES;
+/** Connections the tests and checks may open in ten minutes, and how many servers a check asks at once. */
+const MAX_TESTS = 100;
+const CHECKED_AT_ONCE = 20;
 const MAX_LOGIN = 512;
 const MAX_SECRET = 16_384;
 
 export class AdminService {
-  private readonly tests = new Budget(100);
+  private readonly tests = new Budget(MAX_TESTS);
   private readonly suggestions = new Budget(30);
 
   constructor(
@@ -219,23 +223,22 @@ export class AdminService {
   async check() {
     const servers = this.servers();
     const count = (s: MailServer) => SERVICES.filter((name) => s[name]).length;
-    this.tests.take(servers.reduce((n, s) => n + count(s), 0));
-    return Promise.all(
-      servers.map(async (server) => ({
-        id: server.id,
-        services: await Promise.all(
-          SERVICES.filter((name) => server[name]).map(async (service) => {
-            const s = server[service]!;
-            try {
-              await probe(service, s);
-              return { service, problem: null };
-            } catch (e) {
-              return { service, problem: connectionProblem(e, s.host, s.port) };
-            }
-          }),
-        ),
-      })),
-    );
+    // A check of more services than that is one the setup needs: it takes all there is.
+    this.tests.take(Math.min(MAX_TESTS, servers.reduce((n, s) => n + count(s), 0)));
+    return mapWithConcurrency(servers, CHECKED_AT_ONCE, async (server) => ({
+      id: server.id,
+      services: await Promise.all(
+        SERVICES.filter((name) => server[name]).map(async (service) => {
+          const s = server[service]!;
+          try {
+            await probe(service, s);
+            return { service, problem: null };
+          } catch (e) {
+            return { service, problem: connectionProblem(e, s.host, s.port) };
+          }
+        }),
+      ),
+    }));
   }
 
   private saved(id: string): ProviderConfig {

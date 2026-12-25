@@ -17,6 +17,8 @@ export interface FakeImap {
   users: Record<string, string | string[]>;
   /** Mails in a user's inbox, for the few FETCH items a comparison asks for. The first one can delay the answer. */
   mails: Record<string, { uid: number; date: string; size: number; delayMs?: number }[]>;
+  /** Folders the server doesn't have (any more): it lists none by that name and refuses to open it. */
+  gone: string[];
   /** Every line a client sent, in order. */
   lines: string[];
   logins: number;
@@ -32,6 +34,7 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
     port: 0,
     users,
     mails: {},
+    gone: [],
     lines: [],
     logins: 0,
     failedLogins: 0,
@@ -109,7 +112,7 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
             break;
           }
           case "LIST":
-            send('* LIST (\\HasNoChildren) "/" "INBOX"');
+            if (!state.gone.some((name) => rest.includes(name))) send('* LIST (\\HasNoChildren) "/" "INBOX"');
             send(`${tag} OK`);
             break;
           case "STATUS":
@@ -118,6 +121,10 @@ export async function startFakeImap(users: Record<string, string | string[]>): P
             break;
           case "SELECT":
           case "EXAMINE":
+            if (state.gone.some((name) => rest.includes(name))) {
+              send(`${tag} NO [NONEXISTENT] no such folder`);
+              break;
+            }
             send(`* ${state.mails[who]?.length ?? 0} EXISTS`);
             send("* OK [UIDVALIDITY 1] ok");
             send("* OK [UIDNEXT 1] ok");

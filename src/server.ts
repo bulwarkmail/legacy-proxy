@@ -386,6 +386,13 @@ const MAX_USERNAME_LENGTH = 512;
 const MAX_SECRET_LENGTH = 16_384;
 const LOGIN_MECHS = new Set(["PLAIN", "LOGIN", "XOAUTH2"]);
 
+// The mail server gave no answer about the password: it can't be reached, or
+// asks to try again later. Not a wrong password, so not a 401.
+const MAIL_SERVER_UNAVAILABLE = { ok: false, status: 503, retryAfterSec: 30, error: "the mail server can't be reached; try again later" } as const;
+
+/** False for a login without a password or token, which no mail server is asked about. */
+const hasSecret = (creds: Credentials): boolean => !!creds.password || (creds.mech === "XOAUTH2" && !!creds.accessToken);
+
 interface LoginBody {
   username: string;
   password?: string;
@@ -506,10 +513,12 @@ app.post("/api/login", async (req, reply) => {
   try {
     probe = await openImap({ provider, creds });
   } catch (e) {
-    gate.finish(isCredentialRefusal(e) ? "refused" : "error");
+    const refused = isCredentialRefusal(e);
+    gate.finish(refused ? "refused" : "error");
     log.warn({ ...imapErrorDetails(e), provider: providerName }, "login IMAP probe failed");
     // The mail server's answer stays in the log: a caller without a session learns only that it failed.
-    return reply.code(401).send({ error: "auth failed" });
+    if (refused || !hasSecret(creds)) return reply.code(401).send({ error: "auth failed" });
+    return sendLimited(reply, MAIL_SERVER_UNAVAILABLE);
   }
   gate.finish("accepted");
   keepDiscovered(found);
@@ -1041,7 +1050,17 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     // route returns.
     const lease = await pool.acquire(account, "bulk");
     const client = lease.client;
-    const lock = await client.getMailboxLock(mbox.name);
+    let lock;
+    try {
+      lock = await client.getMailboxLock(mbox.name);
+    } catch (e) {
+      // The folder can't be opened (deleted or renamed elsewhere, or refused).
+      lease.release();
+      log.warn({ mailbox: mbox.name, ...imapErrorDetails(e) }, "download: the folder could not be opened");
+      return (e as { mailboxMissing?: boolean }).mailboxMissing
+        ? reply.code(404).send({ error: "mailbox gone" })
+        : reply.code(502).send({ error: "download failed" });
+    }
     let released = false;
     const release = () => {
       if (released) return;
@@ -1152,49 +1171,50 @@ app.addContentTypeParser(
   (_req, body, done) => done(null, body),
 );
 
-app.post<{ Params: { accountId: string } }>(
-  "/jmap/upload/:accountId",
-  { bodyLimit: cfg.limits.maxSizeUpload },
-  async (req, reply) => {
-    const account = await requireAccount(req, reply);
-    if (!account) return reply;
-    if (req.params.accountId !== String(account.id)) {
-      return reply.code(404).send({ error: "not found" });
-    }
-    const ctype =
-      (req.headers["content-type"] as string | undefined)?.split(";")[0]?.trim() ||
-      "application/octet-stream";
-    const raw = req.body;
-    let body: Buffer;
-    if (Buffer.isBuffer(raw)) body = raw;
-    else if (raw instanceof Uint8Array) body = Buffer.from(raw);
-    else if (typeof raw === "string") body = Buffer.from(raw, "utf8");
-    else return reply.code(400).send({ error: "empty body" });
-    if (body.length === 0) return reply.code(400).send({ error: "empty body" });
-    if (body.length > cfg.limits.maxSizeUpload) {
-      return reply.code(413).send({ type: "tooLarge" });
-    }
-    // Opportunistic GC: cheap when the upload table is small, no-op when empty.
-    // Runs first so expired uploads do not count against the account's budget.
-    store.pruneUploads(UPLOAD_RETENTION_MS);
-    if (store.uploadBytes(account.id) + body.length > cfg.limits.maxUploadStoragePerAccount) {
-      return reply.code(413).send({
-        type: "urn:ietf:params:jmap:error:limit",
-        status: 413,
-        limit: "maxUploadStoragePerAccount",
-        detail: `Pending uploads are limited to ${cfg.limits.maxUploadStoragePerAccount} bytes per account; they expire 24 hours after upload.`,
-      });
-    }
-    const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
-    store.putUpload({ id: blobId, accountId: account.id, ctype, body });
-    return {
-      accountId: String(account.id),
-      blobId,
-      type: ctype,
-      size: body.length,
-    };
-  },
-);
+app.register(async (upload) => {
+  // A .json or .txt file is kept byte for byte like any other: without the
+  // built-in parsers, which decode the body, all types take the one above.
+  upload.removeContentTypeParser(["application/json", "text/plain"]);
+
+  upload.post<{ Params: { accountId: string } }>(
+    "/jmap/upload/:accountId",
+    { bodyLimit: cfg.limits.maxSizeUpload },
+    async (req, reply) => {
+      const account = await requireAccount(req, reply);
+      if (!account) return reply;
+      if (req.params.accountId !== String(account.id)) {
+        return reply.code(404).send({ error: "not found" });
+      }
+      const ctype =
+        (req.headers["content-type"] as string | undefined)?.split(";")[0]?.trim() ||
+        "application/octet-stream";
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) return reply.code(400).send({ error: "empty body" });
+      if (body.length > cfg.limits.maxSizeUpload) {
+        return reply.code(413).send({ type: "tooLarge" });
+      }
+      // Opportunistic GC: cheap when the upload table is small, no-op when empty.
+      // Runs first so expired uploads do not count against the account's budget.
+      store.pruneUploads(UPLOAD_RETENTION_MS);
+      if (store.uploadBytes(account.id) + body.length > cfg.limits.maxUploadStoragePerAccount) {
+        return reply.code(413).send({
+          type: "urn:ietf:params:jmap:error:limit",
+          status: 413,
+          limit: "maxUploadStoragePerAccount",
+          detail: `Pending uploads are limited to ${cfg.limits.maxUploadStoragePerAccount} bytes per account; they expire 24 hours after upload.`,
+        });
+      }
+      const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
+      store.putUpload({ id: blobId, accountId: account.id, ctype, body });
+      return {
+        accountId: String(account.id),
+        blobId,
+        type: ctype,
+        size: body.length,
+      };
+    },
+  );
+});
 
 app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>(
   "/jmap/eventsource",
@@ -1374,7 +1394,7 @@ async function basicLogin(
     // Credentials the server refused are no longer ones the proxy knows.
     if (refused) basicCache.delete(tag);
     log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
-    return UNAUTHORIZED;
+    return refused || !hasSecret(creds) ? UNAUTHORIZED : MAIL_SERVER_UNAVAILABLE;
   }
   gate.finish("accepted");
   keepDiscovered(found);
@@ -1396,6 +1416,15 @@ async function basicLogin(
 // where they left off.
 for (const row of store.accountsWithOpenCheck()) resumeCheck(row);
 app.addHook("onClose", async () => checks.closeAll());
+// The server closes once its connections have, and an event stream never ends
+// by itself. Changes still waiting to go out reach the streams first.
+app.addHook("preClose", async () => {
+  try {
+    await dispatcher.flushAll();
+  } finally {
+    hub.closeAll();
+  }
+});
 
 const port = cfg.port;
 app
@@ -1409,10 +1438,16 @@ app
     process.exit(1);
   });
 
+// Connections still busy this long after the stop are cut, so that the rest of
+// the shutdown fits into the 10 seconds Docker gives a container.
+const CLOSE_WAIT_MS = 5_000;
+
 const shutdown = async () => {
   log.info("shutting down");
   try {
+    const cut = setTimeout(() => app.server.closeAllConnections(), CLOSE_WAIT_MS);
     await app.close();
+    clearTimeout(cut);
     calendarWatcher.stop();
     clearInterval(settingsTimer);
     clearInterval(orphanTimer);

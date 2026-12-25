@@ -346,12 +346,10 @@ export async function dispatch(env: RequestEnvelope, ctx: DispatchContext): Prom
     i++;
   }
 
-  const createdIdsOut: Record<string, string> = {};
-  for (const [k, v] of createdIds) createdIdsOut[k] = v;
-
   return {
     methodResponses: responses,
-    createdIds: Object.keys(createdIdsOut).length ? createdIdsOut : undefined,
+    // RFC 8620 §3.4: only for a request that carried one.
+    ...(env.createdIds ? { createdIds: Object.fromEntries(createdIds) } : {}),
     sessionState: ctx.sessionState,
   };
 }

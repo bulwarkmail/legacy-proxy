@@ -108,6 +108,16 @@ describe("icalToEvent", () => {
     expect(icalToEvent("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=/vendor/Nowhere/Atlantis:20261030T110000\r\nEND:VEVENT\r\nEND:VCALENDAR", "e", "c")!.timeZone).toBeNull();
   });
 
+  it("reads an event with an early or impossible date", () => {
+    const event = (...lines: string[]) => icalToEvent(["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", ...lines, "END:VEVENT", "END:VCALENDAR"].join("\r\n"), "e", "c");
+    const start = "DTSTART:20261028T110000Z";
+    expect(event(start, "CREATED:00001231T000000Z")).toMatchObject({ created: null, utcStart: "2026-10-28T11:00:00Z" });
+    expect(event(start, "CREATED:00010101T000000Z")).toMatchObject({ created: "0001-01-01T00:00:00Z" });
+    expect(event(start, "LAST-MODIFIED:20261301T000000Z")).toMatchObject({ updated: null });
+    expect(event("DTSTART:20261301T110000Z")).toMatchObject({ start: null, utcStart: null });
+    expect(event(start, "RECURRENCE-ID:20261301T110000Z")).toMatchObject({ uid: "d", recurrenceId: null, start: "2026-10-28T11:00:00" });
+  });
+
   it("leaves floating time without a UTC instant", () => {
     const floating = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:f\nDTSTART:20261028T110000\nDTEND:20261028T120000\nEND:VEVENT\nEND:VCALENDAR";
     expect(icalToEvent(floating, "e", "c")).toMatchObject({
@@ -142,6 +152,14 @@ describe("time zone helpers", () => {
     const t = localToUtc("2026-10-25T12:00:00", "Europe/Berlin");
     expect(new Date(t).toISOString()).toBe("2026-10-25T11:00:00.000Z");
     expect(utcToLocal(Date.parse("2026-07-01T08:00:00Z"), "Europe/Berlin")).toBe("2026-07-01T10:00:00");
+  });
+
+  it("reads the first and the last year a date can have", () => {
+    for (const tz of ["Etc/UTC", "Europe/Berlin", "America/New_York", "Asia/Tokyo"]) {
+      for (const local of ["0001-01-01T00:00:00", "0800-01-01T00:00:00", "9999-12-31T23:59:59"]) {
+        expect(utcToLocal(localToUtc(local, tz), tz), tz).toBe(local);
+      }
+    }
   });
 });
 
@@ -306,6 +324,42 @@ describe("participant details", () => {
     // The server's own scheduling result is not sent back.
     expect(out).not.toContain("SCHEDULE-STATUS");
     expect(byEmail(icalToEvent(out, "e", "c")!)).toEqual(byEmail(ev));
+  });
+});
+
+describe("durations across a clock change", () => {
+  // Summer time starts on 29 March 2026 in Europe/Berlin.
+  const event = (...lines: string[]) =>
+    icalToEvent(["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", "DTSTART;TZID=Europe/Berlin:20260328T100000", ...lines, "END:VEVENT", "END:VCALENDAR"].join("\r\n"), "e", "c")!;
+
+  it.each([
+    ["P2D", "20260330T100000", "2026-03-30T08:00:00Z"],
+    ["P1DT2H", "20260329T120000", "2026-03-29T10:00:00Z"],
+    ["PT48H", "20260330T110000", "2026-03-30T09:00:00Z"],
+  ])("keeps the time of day over days and counts hours exactly: %s", (duration, end, utcEnd) => {
+    const ev = event(`DURATION:${duration}`);
+    expect(ev).toMatchObject({ duration, utcEnd });
+    expect(eventToIcal(ev)).toMatch(new RegExp(`^DTEND;TZID=Europe/Berlin:${end}\\r?$`, "m"));
+  });
+
+  it("gives the length between a start and an end in hours", () => {
+    const ev = event("DTEND;TZID=Europe/Berlin:20260330T100000");
+    expect(ev).toMatchObject({ duration: "PT47H", utcEnd: "2026-03-30T08:00:00Z" });
+    expect(eventToIcal(ev)).toMatch(/^DTEND;TZID=Europe\/Berlin:20260330T100000\r?$/m);
+    expect(event("DTEND;TZID=Europe/Berlin:20260328T113000")).toMatchObject({ duration: "PT1H30M" });
+  });
+});
+
+describe("quote marks in names", () => {
+  it.each([['Tom 5"', "Tom 5'"], ['Robert "Bob" Smith', "Robert 'Bob' Smith"], ['Smith, Robert "Bob"', "Smith, Robert 'Bob'"]])("keeps the participant %s", (name, read) => {
+    const ics = eventToIcal({
+      uid: "q", start: "2026-10-28T11:00:00", timeZone: "Etc/UTC", duration: "PT1H",
+      participants: { a: { name, email: "tom@example.org", roles: { attendee: true } } },
+      virtualLocations: { v: { uri: "https://meet.example/1", name } },
+    });
+    const ev = icalToEvent(ics, "e", "c")!;
+    expect(Object.values(ev.participants as object)).toMatchObject([{ name: read, email: "tom@example.org" }]);
+    expect(Object.values(ev.virtualLocations as object)).toMatchObject([{ name: read, uri: "https://meet.example/1" }]);
   });
 });
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Buffer } from "node:buffer";
-import { KNOWN_CAPABILITIES } from "../../src/jmap/capabilities.js";
+import { EMAIL_PUSH_CAPABILITY, KEYWORDS_CAPABILITY, KNOWN_CAPABILITIES } from "../../src/jmap/capabilities.js";
 import { buildSession } from "../../src/jmap/session.js";
 import type { AppConfig, ProviderConfig } from "../../src/util/config.js";
 import type { AccountRow } from "../../src/state/store.js";
@@ -42,6 +42,11 @@ describe("capability allowlist", () => {
     for (const cap of Object.keys(session.capabilities)) {
       expect(KNOWN_CAPABILITIES.has(cap), `KNOWN_CAPABILITIES is missing ${cap}`).toBe(true);
     }
+  });
+
+  it("doesn't accept what only a Gmail account offers", () => {
+    expect(KNOWN_CAPABILITIES.has(KEYWORDS_CAPABILITY)).toBe(false);
+    expect(KNOWN_CAPABILITIES.has(EMAIL_PUSH_CAPABILITY)).toBe(false);
   });
 
   it("advertises contacts only when carddav is configured", () => {
