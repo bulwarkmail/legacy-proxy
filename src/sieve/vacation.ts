@@ -7,6 +7,7 @@
 import { SieveCommandError, isNonexistent, type SieveClient, type SieveScriptInfo } from "./client.js";
 import { activateScript, canInclude, keepIncluded, leaveSlot, listScripts, runsIncluded, scriptRenamed, storeIncluded } from "./scripts.js";
 import { JmapError } from "../jmap/errors.js";
+import { htmlToText } from "../util/htmlText.js";
 import { log } from "../util/log.js";
 
 export interface VacationProps {
@@ -250,7 +251,8 @@ export function generateScript(
   // reply's sender address, so no date goes there.)
   const params: string[] = [":days 1"];
   if (v.subject) params.push(`:subject "${escape(v.subject)}"`);
-  const body = v.textBody ?? "I am away.";
+  // The answer is plain text, made from the HTML when that is all there is (RFC 8621 §8).
+  const body = v.textBody || (v.htmlBody ? htmlToText(v.htmlBody) : "") || (v.textBody ?? "I am away.");
   const action = `vacation ${params.join(" ")} "${escape(body)}";`;
 
   const canTestDates = extensions.has("date") && extensions.has("relational");
