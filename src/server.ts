@@ -1152,49 +1152,50 @@ app.addContentTypeParser(
   (_req, body, done) => done(null, body),
 );
 
-app.post<{ Params: { accountId: string } }>(
-  "/jmap/upload/:accountId",
-  { bodyLimit: cfg.limits.maxSizeUpload },
-  async (req, reply) => {
-    const account = await requireAccount(req, reply);
-    if (!account) return reply;
-    if (req.params.accountId !== String(account.id)) {
-      return reply.code(404).send({ error: "not found" });
-    }
-    const ctype =
-      (req.headers["content-type"] as string | undefined)?.split(";")[0]?.trim() ||
-      "application/octet-stream";
-    const raw = req.body;
-    let body: Buffer;
-    if (Buffer.isBuffer(raw)) body = raw;
-    else if (raw instanceof Uint8Array) body = Buffer.from(raw);
-    else if (typeof raw === "string") body = Buffer.from(raw, "utf8");
-    else return reply.code(400).send({ error: "empty body" });
-    if (body.length === 0) return reply.code(400).send({ error: "empty body" });
-    if (body.length > cfg.limits.maxSizeUpload) {
-      return reply.code(413).send({ type: "tooLarge" });
-    }
-    // Opportunistic GC: cheap when the upload table is small, no-op when empty.
-    // Runs first so expired uploads do not count against the account's budget.
-    store.pruneUploads(UPLOAD_RETENTION_MS);
-    if (store.uploadBytes(account.id) + body.length > cfg.limits.maxUploadStoragePerAccount) {
-      return reply.code(413).send({
-        type: "urn:ietf:params:jmap:error:limit",
-        status: 413,
-        limit: "maxUploadStoragePerAccount",
-        detail: `Pending uploads are limited to ${cfg.limits.maxUploadStoragePerAccount} bytes per account; they expire 24 hours after upload.`,
-      });
-    }
-    const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
-    store.putUpload({ id: blobId, accountId: account.id, ctype, body });
-    return {
-      accountId: String(account.id),
-      blobId,
-      type: ctype,
-      size: body.length,
-    };
-  },
-);
+app.register(async (upload) => {
+  // A .json or .txt file is kept byte for byte like any other: without the
+  // built-in parsers, which decode the body, all types take the one above.
+  upload.removeContentTypeParser(["application/json", "text/plain"]);
+
+  upload.post<{ Params: { accountId: string } }>(
+    "/jmap/upload/:accountId",
+    { bodyLimit: cfg.limits.maxSizeUpload },
+    async (req, reply) => {
+      const account = await requireAccount(req, reply);
+      if (!account) return reply;
+      if (req.params.accountId !== String(account.id)) {
+        return reply.code(404).send({ error: "not found" });
+      }
+      const ctype =
+        (req.headers["content-type"] as string | undefined)?.split(";")[0]?.trim() ||
+        "application/octet-stream";
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) return reply.code(400).send({ error: "empty body" });
+      if (body.length > cfg.limits.maxSizeUpload) {
+        return reply.code(413).send({ type: "tooLarge" });
+      }
+      // Opportunistic GC: cheap when the upload table is small, no-op when empty.
+      // Runs first so expired uploads do not count against the account's budget.
+      store.pruneUploads(UPLOAD_RETENTION_MS);
+      if (store.uploadBytes(account.id) + body.length > cfg.limits.maxUploadStoragePerAccount) {
+        return reply.code(413).send({
+          type: "urn:ietf:params:jmap:error:limit",
+          status: 413,
+          limit: "maxUploadStoragePerAccount",
+          detail: `Pending uploads are limited to ${cfg.limits.maxUploadStoragePerAccount} bytes per account; they expire 24 hours after upload.`,
+        });
+      }
+      const blobId = "U" + crypto.randomUUID().replace(/-/g, "");
+      store.putUpload({ id: blobId, accountId: account.id, ctype, body });
+      return {
+        accountId: String(account.id),
+        blobId,
+        type: ctype,
+        size: body.length,
+      };
+    },
+  );
+});
 
 app.get<{ Querystring: { types?: string; closeafter?: string; ping?: string } }>(
   "/jmap/eventsource",

@@ -57,3 +57,19 @@ describe("the type a download is served as", () => {
     expect(String(res.headers["content-type"])).toMatch(/^text\/plain/);
   });
 });
+
+describe("an upload", () => {
+  it.each([
+    ["application/json", Buffer.from('{ "a": 1 }\n')],
+    ["text/plain", Buffer.from("Gr\u00fc\u00dfe", "latin1")],
+    ["text/plain; charset=utf-16le", Buffer.from("Gr\u00fc\u00dfe", "utf16le")],
+  ])("of %s is kept byte for byte", async (type, body) => {
+    const authorization = `Bearer ${token}`;
+    const upload = await app.inject({ method: "POST", url: `/jmap/upload/${accountId}`, headers: { authorization, "content-type": type }, payload: body });
+    expect(upload.statusCode).toBe(200);
+    const stored = upload.json() as { blobId: string; size: number };
+    expect(stored.size).toBe(body.length);
+    const res = await app.inject({ method: "GET", url: `/jmap/download/${accountId}/${stored.blobId}/application%2Foctet-stream/file`, headers: { authorization } });
+    expect(res.rawPayload).toEqual(body);
+  });
+});
