@@ -25,6 +25,7 @@ import {
   type SessionToken,
 } from "./auth/session.js";
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
+import { currentEmailId } from "./jmap/movedEmails.js";
 import { buildSession, sessionState } from "./jmap/session.js";
 import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
@@ -1006,7 +1007,7 @@ app.get<{ Params: { accountId: string; blobId: string; type: string; name: strin
     }
     let emailParts;
     try {
-      emailParts = decodeEmailId(parsed.emailId);
+      emailParts = decodeEmailId(currentEmailId(store, account.id, parsed.emailId));
     } catch {
       return reply.code(404).send({ error: "blob not found" });
     }

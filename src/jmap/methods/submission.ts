@@ -4,6 +4,7 @@ import type { ImapFlow } from "imapflow";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
 import { decodeEmailId } from "../../mapping/ids.js";
+import { currentEmailId } from "../movedEmails.js";
 import { withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
 import { submit } from "../../smtp/submit.js";
@@ -98,7 +99,7 @@ async function fetchRfc822(
 ): Promise<{ raw: Buffer; mailboxName: string }> {
   let parts;
   try {
-    parts = decodeEmailId(emailId);
+    parts = decodeEmailId(currentEmailId(store, accountId, emailId));
   } catch {
     throw notFound();
   }

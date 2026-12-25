@@ -7,6 +7,7 @@ import { Buffer } from "node:buffer";
 import { withMailbox } from "../imap/client.js";
 import type { ImapPool } from "../imap/pool.js";
 import { decodeBlobId, decodeEmailId } from "../mapping/ids.js";
+import { currentEmailId } from "./movedEmails.js";
 import type { AccountRow, Store } from "../state/store.js";
 import { log } from "../util/log.js";
 
@@ -56,7 +57,7 @@ export async function readBlob(
   let email: { mailboxIdx: number; uid: number };
   try {
     part = decodeBlobId(blobId);
-    email = decodeEmailId(part.emailId);
+    email = decodeEmailId(currentEmailId(ctx.store, ctx.account.id, part.emailId));
   } catch {
     return null;
   }
