@@ -54,12 +54,14 @@ export class Budget {
 
 export interface ServerHooks {
   /**
-   * The settings of a saved server changed: accounts whose logins would now go
-   * somewhere else are deleted (auth/storedLogin.ts). Returns how many.
+   * The settings of a saved server changed: stored logins that would now go
+   * somewhere else are erased (auth/storedLogin.ts). Returns how many.
    */
   changed(id: string, before: ProviderConfig): number;
-  /** A saved server is gone, and its accounts with it. */
+  /** An admin removed a server here, and its accounts with it. */
   removed(id: string, before: ProviderConfig): void;
+  /** A server is no longer in the settings, and not because of this process: its accounts stay. */
+  gone(id: string, before: ProviderConfig): void;
 }
 
 const SERVICE_LIST: readonly string[] = SERVICES;
@@ -73,7 +75,7 @@ export class AdminService {
   constructor(
     private readonly cfg: AppConfig,
     private readonly settings: SettingsFile,
-    private readonly options: { gmail: boolean; hooks: ServerHooks; accounts: () => { kind: string; accounts: number }[] },
+    private readonly options: { gmail: boolean; hooks: ServerHooks; accounts: () => { kind: string; accounts: number; logins: number }[] },
   ) {
     this.use();
   }
@@ -81,9 +83,11 @@ export class AdminService {
   /**
    * Put the servers of the settings file in use, unless they come from a
    * providers file. Also called now and then, for what another container
-   * saved. Returns how many accounts were signed out per changed server.
+   * saved. `removed` is the server this process just took out: only its
+   * accounts are deleted, never those of one that is missing for another
+   * reason. Returns how many accounts were signed out per changed server.
    */
-  use(): Map<string, number> {
+  use(removed?: string): Map<string, number> {
     const signedOut = new Map<string, number>();
     if (this.cfg.providersFile) return signedOut;
     const before = this.cfg.providers;
@@ -93,14 +97,14 @@ export class AdminService {
     const named = process.env.DEFAULT_PROVIDER;
     this.cfg.defaultProvider = named && Object.hasOwn(servers, named) ? named : (this.everyoneServer() ?? "");
     for (const [id, was] of Object.entries(before)) {
-      if (!Object.hasOwn(after, id)) this.options.hooks.removed(id, was);
+      if (!Object.hasOwn(after, id)) this.options.hooks[id === removed ? "removed" : "gone"](id, was);
       else if (JSON.stringify(after[id]) !== JSON.stringify(was)) signedOut.set(id, this.options.hooks.changed(id, was));
     }
     return signedOut;
   }
 
-  private accountsOf(id: string): number {
-    return this.options.accounts().find((a) => a.kind === id)?.accounts ?? 0;
+  private accountsOf(id: string): { accounts: number; logins: number } {
+    return this.options.accounts().find((a) => a.kind === id) ?? { accounts: 0, logins: 0 };
   }
 
   private everyoneServer(except?: string): string | undefined {
@@ -113,7 +117,9 @@ export class AdminService {
 
   source() {
     const file = this.cfg.providersFile ?? null;
-    return { source: file ? "file" : "app", path: file, editable: !file } as const;
+    // Why settings.json can't be used right now, while the settings from before are.
+    const problem = file ? null : this.settings.problem();
+    return { source: file ? "file" : "app", path: file, editable: !file, problem } as const;
   }
 
   state(adminPassword: boolean) {
@@ -137,7 +143,7 @@ export class AdminService {
   servers(): (MailServer & { accounts: number })[] {
     return Object.entries(this.cfg.providers).flatMap(([id, raw]) => {
       if (!raw?.imap || !raw.smtp) return [];
-      return [{ ...fromProvider(id, resolveProvider(this.cfg, id), raw.domains ?? []), accounts: this.accountsOf(id) }];
+      return [{ ...fromProvider(id, resolveProvider(this.cfg, id), raw.domains ?? []), accounts: this.accountsOf(id).accounts }];
     });
   }
 
@@ -184,7 +190,7 @@ export class AdminService {
     return { id, ...server };
   }
 
-  /** `signedOut`: the accounts whose stored logins were deleted, because they would have gone somewhere else. */
+  /** `signedOut`: the accounts whose stored logins were erased, because they would have gone somewhere else. */
   async replace(id: string, raw: unknown): Promise<MailServer & { signedOut: number }> {
     this.saved(id);
     const server = await this.checked(raw);
@@ -201,12 +207,12 @@ export class AdminService {
   async preview(id: string, raw: unknown): Promise<{ signedOut: number }> {
     const before = this.saved(id);
     const after = toProvider(await this.checked(raw));
-    return { signedOut: mustSignInAgain(before, after) ? this.accountsOf(id) : 0 };
+    return { signedOut: mustSignInAgain(before, after) ? this.accountsOf(id).logins : 0 };
   }
 
   remove(id: string): void {
     this.saved(id);
-    this.save(({ [id]: _gone, ...rest }) => rest);
+    this.save(({ [id]: _gone, ...rest }) => rest, id);
     log.info({ server: id }, "mail server removed");
   }
 
@@ -277,7 +283,7 @@ export class AdminService {
     }
   }
 
-  private save(change: (servers: Record<string, ProviderConfig>) => Record<string, ProviderConfig>): Map<string, number> {
+  private save(change: (servers: Record<string, ProviderConfig>) => Record<string, ProviderConfig>, removed?: string): Map<string, number> {
     try {
       this.settings.update((current) => ({ servers: change(current.servers) }));
     } catch (e) {
@@ -285,7 +291,7 @@ export class AdminService {
       log.error({ err: (e as Error).message }, "the mail servers could not be saved");
       throw new ApiError(500, "failed");
     }
-    return this.use();
+    return this.use(removed);
   }
 }
 

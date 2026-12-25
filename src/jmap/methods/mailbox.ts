@@ -167,6 +167,7 @@ export async function listMailboxes(
                          uidvalidity, highest_modseq, total, unread, subscribed, last_seen, noselect)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(account_id, name) DO UPDATE SET
+       parent_id=COALESCE(excluded.parent_id, parent_id),
        delim=excluded.delim, role=excluded.role, special_use=excluded.special_use,
        total=excluded.total, unread=excluded.unread, subscribed=excluded.subscribed,
        last_seen=excluded.last_seen, noselect=excluded.noselect
@@ -211,7 +212,11 @@ export async function listMailboxes(
   const delTxn = store.db.transaction((victims: typeof stale) => {
     for (const v of victims) if (!livePaths.has(v.name)) delMbox.run(v.id, account.id);
   });
-  delTxn(stale);
+  // Every mailbox has an INBOX (RFC 3501 §5.1). A list without one is a server
+  // that had a bad moment, and says nothing about folders being gone: their
+  // rows carry the order the user gave them.
+  if (list.some((it) => it.path.toUpperCase() === "INBOX")) delTxn(stale);
+  else log.warn({ accountId: account.id, folders: list.length }, "the mail server listed no INBOX; keeping the folders known before");
 
   const rows = store
     .prep(`SELECT * FROM mailbox WHERE account_id = ?`)
@@ -260,6 +265,12 @@ export async function listMailboxes(
     refreshedAt: Date.now(),
   });
   return projected;
+}
+
+/** Forget what is known of an account's folders, after its mail server changed. */
+export function forgetMailboxLists(accountId: number): void {
+  listCache.delete(accountId);
+  liveStatus.delete(accountId);
 }
 
 /** Forget every account's cached folder list and statuses (tests start each from scratch). */

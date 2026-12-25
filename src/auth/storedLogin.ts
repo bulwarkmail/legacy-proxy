@@ -43,6 +43,13 @@ function targets(p: ProviderConfig): Target[] {
   return [...target("imap", p.imap), ...target("smtp", p.smtp), ...target("sieve", p.sieve), ...dav("carddav", p.carddav), ...dav("caldav", p.caldav)];
 }
 
+/** Whether mail is read from another IMAP server or port. */
+export function mailMoved(before: ProviderConfig, after: ProviderConfig): boolean {
+  const imap = (p: ProviderConfig) => targets(p).find((t) => t.service === "imap");
+  const [was, is] = [imap(before), imap(after)];
+  return was?.host !== is?.host || was?.port !== is?.port;
+}
+
 /** A short name for everywhere `p` sends a login to. */
 export function loginTargets(p: ProviderConfig): string {
   return crypto.createHash("sha256").update(JSON.stringify(targets(p).map((t) => Object.values(t)))).digest("base64url").slice(0, 22);
@@ -85,6 +92,8 @@ export function mayUse(cfg: AppConfig, kind: string, creds: Credentials, provide
  */
 export function storedLogin(cfg: AppConfig, row: Pick<AccountRow, "slug" | "kind" | "vault">): { provider: ProviderConfig; creds: Credentials } {
   const provider = resolveProvider(cfg, row.kind);
+  // Erased, because it was for another server (store.forgetLogin).
+  if (!row.vault.length) throw new LoginForOtherServer();
   const creds = openAccountCredentials(cfg.vaultKey, row);
   if (!mayUse(cfg, row.kind, creds, provider)) throw new LoginForOtherServer();
   return { provider, creds };

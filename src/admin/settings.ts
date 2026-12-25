@@ -4,6 +4,10 @@
 // Others write the file too: the command that forgets the password, a second
 // container on the same volume. So a change is made on what the file holds at
 // that moment, under a lock, and a file that changed is read again.
+//
+// A file that is missing, empty or broken while the proxy runs says nothing
+// about what an admin wants (a volume that went away, a full disk, an editor
+// in the middle of saving). The settings read last stay in use then.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,29 +27,46 @@ export interface Settings {
   adminPassword?: string;
   servers: Record<string, ProviderConfig>;
 }
+/** `missing`: the file is gone. `broken`: it is there and can't be read. */
+export type SettingsProblem = "missing" | "broken";
 export type SettingsChange = Partial<Omit<Settings, "version">>;
 
 export class SettingsFile {
   readonly file: string;
   private current: Settings;
   private stamp: string;
+  private trouble: SettingsProblem | null = null;
 
   /** Reads the file; throws when it is there and can't be used, so nothing is overwritten. */
   constructor(private readonly dataDir: string) {
     this.file = path.join(dataDir, SETTINGS_FILE);
     if (fs.existsSync(this.file)) ownerOnly([this.file]);
     this.stamp = this.stat();
-    this.current = this.read();
+    this.current = this.read() ?? { version: 1, servers: {} };
   }
 
-  /** The settings as the file has them now. */
+  /** What is wrong with the file, while the settings from before are in use. */
+  problem(): SettingsProblem | null {
+    this.get();
+    return this.trouble;
+  }
+
+  private hasContent(): boolean {
+    return !!this.current.adminPassword || Object.keys(this.current.servers).length > 0;
+  }
+
+  /** The settings as the file has them now, or as it had them last when it can't be used. */
   get(): Readonly<Settings> {
     const stamp = this.stat();
     if (stamp !== this.stamp) {
       this.stamp = stamp;
       try {
-        this.current = this.read();
+        const now = this.read();
+        this.trouble = now || !this.hasContent() ? null : "missing";
+        if (now) this.current = now;
+        else if (this.trouble) log.error({ file: this.file }, "the settings file is gone; going on with the settings from before, which are written again with the next change");
       } catch (e) {
+        this.trouble = "broken";
         log.error({ err: (e as Error).message }, "the changed settings can't be used; going on with the ones from before");
       }
     }
@@ -59,12 +80,15 @@ export class SettingsFile {
   update(change: (current: Readonly<Settings>) => SettingsChange | null): boolean {
     const unlock = this.lock();
     try {
-      const wanted = change(this.read());
+      // Gone: the settings in memory are the last anyone has, and are saved with the change.
+      const now = this.read() ?? this.current;
+      const wanted = change(now);
       if (!wanted) return false;
-      const next: Settings = { ...this.read(), ...wanted, version: 1 };
+      const next: Settings = { ...now, ...wanted, version: 1 };
       this.write(next);
       this.stamp = this.stat();
       this.current = next;
+      this.trouble = null;
       return true;
     } finally {
       unlock();
@@ -88,23 +112,44 @@ export class SettingsFile {
     }
   }
 
-  /** One writer at a time. Held for a few milliseconds, so one left behind by a crash is easy to tell. */
+  /**
+   * One writer at a time. The lock is held for a few milliseconds and says
+   * since when, by the writer's own clock: the file server's may be another.
+   * One that is older than that, or stays empty while we wait, was left behind
+   * by a crash.
+   */
   private lock(): () => void {
     const file = `${this.file}.lock`;
+    const mine = JSON.stringify({ at: Date.now(), by: crypto.randomUUID() });
+    const holder = (): string | null => {
+      try {
+        return fs.readFileSync(file, "utf8");
+      } catch {
+        return null;
+      }
+    };
+    const dropIf = (content: string) => {
+      if (holder() === content) fs.rmSync(file, { force: true });
+    };
     for (const until = Date.now() + LOCK_WAIT_MS; ; ) {
       try {
-        fs.closeSync(fs.openSync(file, "wx", 0o600));
-        return () => fs.rmSync(file, { force: true });
+        const fd = fs.openSync(file, "wx", 0o600);
+        try {
+          fs.writeSync(fd, mine);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return () => dropIf(mine);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw writeProblem(this.dataDir, e);
       }
-      try {
-        if (Date.now() - fs.statSync(file).mtimeMs > LOCK_STALE_MS) fs.rmSync(file, { force: true });
-      } catch {
-        continue; // given back meanwhile
-      }
-      if (Date.now() > until) throw new Error(`${file} is held by another process`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      const held = holder();
+      if (held === null) continue; // given back meanwhile
+      const at = lockTime(held);
+      const waited = Date.now() > until;
+      if (at === null ? waited : Math.abs(Date.now() - at) > LOCK_STALE_MS) dropIf(held);
+      else if (waited) throw new Error(`${file} is held by another process`);
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
   }
 
@@ -118,13 +163,14 @@ export class SettingsFile {
     }
   }
 
-  private read(): Settings {
+  /** What the file holds, or null when there is none. Throws when it can't be used. */
+  private read(): Settings | null {
     let text: string;
     try {
       text = fs.readFileSync(this.file, "utf8");
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return { version: 1, servers: {} };
+      if (code === "ENOENT") return null;
       throw new Error(`${this.file} can't be read (${code ?? (e as Error).message})`);
     }
     const unusable = (why: string) =>
@@ -145,5 +191,15 @@ export class SettingsFile {
       throw unusable((e as Error).message);
     }
     return { version: 1, servers, ...(raw.adminPassword ? { adminPassword: raw.adminPassword } : {}) };
+  }
+}
+
+/** Since when a lock is held, or null when it doesn't say (yet). */
+function lockTime(content: string): number | null {
+  try {
+    const { at } = JSON.parse(content) as { at?: unknown };
+    return typeof at === "number" ? at : null;
+  } catch {
+    return null;
   }
 }

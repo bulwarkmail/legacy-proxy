@@ -152,7 +152,8 @@ describe("a mail server's settings", () => {
     await api("PUT", `/servers/${id}`, server(evil.port));
     release();
     expect((await late).statusCode).toBe(503);
-    expect((await api("GET", "/servers")).json().servers[0].accounts).toBe(0);
+    // No login was stored for it: there is none another change could sign out.
+    expect((await api("POST", `/servers/${id}/preview`, server(real.port))).json()).toEqual({ signedOut: 0 });
     slow.close();
   });
 

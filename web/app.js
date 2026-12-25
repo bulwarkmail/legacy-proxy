@@ -733,6 +733,7 @@ function overviewScreen(overview) {
     h("div", {},
       section(t("ui.servers.title"), overview.servers.editable ? button(t("ui.servers.add"), () => findScreen({ overview })) : null,
         overview.servers.editable ? null : h("p", { class: "muted" }, t("ui.servers.from_file", { path: overview.servers.path })),
+        overview.servers.problem ? notice("warning", t(`ui.servers.file_${overview.servers.problem}`)) : null,
         overview.list.length ? list : h("p", { class: "muted" }, t("ui.servers.none")),
         status),
       section(t("ui.address.title"), null, addressBlock(overview)),

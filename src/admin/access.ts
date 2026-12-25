@@ -21,7 +21,9 @@
 //   can't point the proxy at a server that collects passwords. `strict` is for
 //   a page that shares its address with Bulwark, where a script of the webmail
 //   would have the session: then every single change needs it. The proof is a
-//   token only the page that typed the password gets to see.
+//   token only the page that typed the password gets to see. Finding and
+//   testing servers change nothing and only need a password typed in the last
+//   quarter of an hour (mayTest).
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -191,7 +193,13 @@ export class Access {
     return this.proven(session, confirmation) || (!this.strict && this.typedLately(session));
   }
 
-  /** Whether this session may make the proxy connect to servers of its choice. */
+  /**
+   * Whether this session may make the proxy connect to servers of its choice
+   * (finding and testing). For a quarter of an hour after the password was
+   * typed the session alone is enough, also next to Bulwark: a script of the
+   * webmail could then probe for mail servers, within the limits on tests, but
+   * changes nothing and gets nobody's password.
+   */
   mayTest(session: Session, confirmation: unknown): boolean {
     return this.typedLately(session) || this.proven(session, confirmation);
   }

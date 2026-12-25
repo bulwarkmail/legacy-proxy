@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { Transform, pipeline, type Readable } from "node:stream";
 import Fastify, { type FastifyInstance } from "fastify";
+import type { ImapFlow } from "imapflow";
 import cors from "@fastify/cors";
 import compress from "@fastify/compress";
 import { loadConfig, type AppConfig, type ProviderConfig } from "./util/config.js";
@@ -10,10 +11,10 @@ import { corsFor, fromBrowser } from "./util/cors.js";
 import { publicUrlFor } from "./util/publicUrl.js";
 import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
-import { DISCOVERED_PREFIX, discoveredKind, emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
+import { DISCOVERED_PREFIX, discoveredKind, emailDomain, resolveLoginProvider, resolveProviderName, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
 import { sealCredentials, openCredentials, seal, sealPlace, unseal, type Credentials } from "./auth/credentials.js";
-import { isTied, LoginForOtherServer, loginTargets, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
+import { isTied, LoginForOtherServer, loginTargets, mailMoved, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
 import {
   credentialTag,
   generationValid,
@@ -31,6 +32,7 @@ import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
+import { isSameMailbox } from "./imap/sameMailbox.js";
 import { imapErrorDetails, isCredentialRefusal, openImap } from "./imap/client.js";
 import { LoginLimiter } from "./auth/loginLimit.js";
 import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
@@ -39,6 +41,7 @@ import { LOGIN_GRANT_HEADER, LoginGrants } from "./auth/loginGrant.js";
 import { PushDispatcher } from "./push/dispatcher.js";
 import { PushIdleManager } from "./push/idle.js";
 import { CalendarWatcher } from "./push/calendar-watch.js";
+import { forgetMailboxLists } from "./jmap/methods/mailbox.js";
 import { calendarEventState, calendarsAvailable, isKnownEventState, lastServedEventState } from "./jmap/methods/calendars.js";
 
 import { loadGmailConfig } from "./gmail/config.js";
@@ -74,29 +77,40 @@ const access = settingOrExit(
 const service = new AdminService(cfg, settings, {
   gmail: !!gmailConfig,
   accounts: () => store.accountCounts(),
-  hooks: { changed: (id, before) => serverChanged(id, before, resolveProvider(cfg, id)), removed: (id, before) => dropAccounts(id, before) },
+  hooks: {
+    changed: (id, before) => serverChanged(id, before, resolveProvider(cfg, id)),
+    removed: (id, before) => dropAccounts(id, before),
+    gone: (id, before) => serverGone(id, before),
+  },
 });
 // What another container on the same volume saved, or the command that forgets the password.
-const settingsTimer = setInterval(() => service.use(), 5_000);
+const settingsTimer = setInterval(() => service.use(), 2_000);
 settingsTimer.unref();
 configureBlobCache(cfg.blobCache);
-// Accounts whose mail server is gone keep their stored logins for a month, in
-// case it comes back (a providers file that wasn't mounted, usually).
+// Accounts whose mail server is gone keep everything for a month, in case it
+// comes back (a providers file that wasn't mounted, usually). The sweep at the
+// start only takes note of them: whatever went wrong with this start, there is
+// time to see the log and stop it.
 const ORPHANS_KEPT_DAYS = 30;
-function sweepOrphans(): void {
-  const isConfigured = (kind: string) => kind.startsWith(DISCOVERED_PREFIX) || Object.hasOwn(cfg.providers, kind);
-  for (const { kind, accounts, deleted } of store.deleteOrphans(isConfigured, ORPHANS_KEPT_DAYS * 24 * 60 * 60_000)) {
-    log.warn(
-      { server: kind, accounts },
-      deleted
-        ? `deleted the stored logins of accounts whose mail server has not been configured for ${ORPHANS_KEPT_DAYS} days`
-        : `accounts belong to a mail server that is not configured; they can't be used until it is again, and their stored logins are deleted ${ORPHANS_KEPT_DAYS} days after it went missing`,
-    );
+const DAY_MS = 24 * 60 * 60_000;
+/** Whether the accounts of `kind` have a mail server. Discovered ones get theirs back from their domain. */
+const isConfigured = (kind: string): boolean => kind.startsWith(DISCOVERED_PREFIX) || Object.hasOwn(cfg.providers, kind);
+function sweepOrphans(mayDelete: boolean): void {
+  for (const { kind, accounts, deleted } of store.sweepOrphans(isConfigured, { keepMs: ORPHANS_KEPT_DAYS * DAY_MS, gapMs: 2 * DAY_MS, mayDelete })) {
+    if (deleted) {
+      log.warn({ server: kind, accounts }, `deleted accounts whose mail server has not been configured for ${ORPHANS_KEPT_DAYS} days, with their identities and signatures`);
+    } else if (!mayDelete) {
+      log.warn(
+        { server: kind, accounts },
+        `accounts belong to a mail server that is not configured. They can't be used until it is again; after ${ORPHANS_KEPT_DAYS} days they are deleted with their identities and signatures`,
+      );
+    }
   }
 }
-sweepOrphans();
-const orphanTimer = setInterval(sweepOrphans, 24 * 60 * 60_000);
+sweepOrphans(false);
+const orphanTimer = setInterval(() => sweepOrphans(true), 60 * 60_000);
 orphanTimer.unref();
+tieLoginsOfEarlierVersions();
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
@@ -138,14 +152,15 @@ const checks = new StoredPasswordChecks((accountId) => runCheckAttempt(accountId
 // old credentials keeps serving it: pooled connections close, the IDLE worker
 // starts over, and event streams of sessions that are no longer valid end.
 // Cached Basic logins check the generation themselves.
-store.setCredentialListener((accountId) => {
+store.setCredentialListener(credentialsChanged);
+function credentialsChanged(accountId: number): void {
   confirmedAlongside.delete(accountId);
   const row = store.getAccountById(accountId);
   if (!row?.cred_check_tag) checks.close(accountId);
   hub.closeWhere(accountId, (s) => !row || !generationValid(s.gen, s.tag, row.cred_gen, row.cred_rotated_by));
   pool.retire(accountId);
   idleManager.onCredentialsChanged(accountId);
-});
+}
 
 // Spin up idle workers for any verified subscription that survived a previous
 // run. Failure here is non-fatal (the next reconnect will try again), so we
@@ -251,38 +266,60 @@ if (gmailConfig && gmailStore) {
 if (pageOn) await registerPage(app as unknown as FastifyInstance, { access, service, together, sharedAddress: isSharedAddress });
 await registerApi(app as unknown as FastifyInstance, { token: adminToken, service, hasPassword: () => access.hasPassword });
 
-/** Ends everything that is signed in to the account's mail server. */
+/** Ends the account's sessions here, and everything that is signed in to its mail server. */
 function disconnect(accountId: number): void {
+  hub.closeWhere(accountId, () => true);
   pool.retire(accountId);
   idleManager.onCredentialsChanged(accountId);
 }
 
-/** Deletes the accounts of a mail server with their stored logins, and ends their sessions. */
-function dropAccounts(kind: string, before: ProviderConfig): number {
+/**
+ * An admin removed this mail server here: its accounts are deleted with all
+ * that is kept for them. The page says so before (`ui.servers.remove_body`).
+ */
+function dropAccounts(kind: string, before: ProviderConfig): void {
   forgetSieveCapabilities(before);
-  const accounts = store.accountsOfKind(kind);
-  for (const { id } of accounts) {
+  for (const { id } of store.accountsOfKind(kind)) {
     checks.close(id);
     store.deleteAccount(id);
-    hub.closeWhere(id, () => true);
     disconnect(id);
   }
-  return accounts.length;
+}
+
+/**
+ * The mail server is no longer among the settings, but nobody removed it here:
+ * another container did, or somebody edited the file. Its accounts can't be
+ * used and stay for as long as those of any missing server (sweepOrphans).
+ */
+function serverGone(kind: string, before: ProviderConfig): void {
+  forgetSieveCapabilities(before);
+  const accounts = store.accountsOfKind(kind);
+  log.warn({ server: kind, accounts: accounts.length }, "a mail server disappeared from the settings; its accounts are signed out and kept for now");
+  for (const { id } of accounts) disconnect(id);
 }
 
 /**
  * The settings of a mail server changed. Where its accounts' logins would now
- * go somewhere they were not accepted (mustSignInAgain), they are deleted;
- * otherwise they are tied to the new settings and people stay signed in.
+ * go somewhere they were not accepted (mustSignInAgain), they are erased and
+ * their sessions end; otherwise they are tied to the new settings and people
+ * stay signed in. An account that already signed in with the new settings, at
+ * another container, keeps its login. Returns how many were erased.
  */
 function serverChanged(kind: string, before: ProviderConfig, after: ProviderConfig): number {
-  forgetSieveCapabilities(after);
-  if (mustSignInAgain(before, after)) return dropAccounts(kind, before);
   forgetSieveCapabilities(before);
-  tieAccounts(kind, loginTargets(before), after);
-  // Connections made with the old settings end.
-  for (const { id } of store.accountsOfKind(kind)) disconnect(id);
-  return 0;
+  forgetSieveCapabilities(after);
+  if (!mustSignInAgain(before, after)) tieAccounts(kind, loginTargets(before), after);
+  const moved = mailMoved(before, after);
+  let erased = 0;
+  for (const row of store.accountsOfKind(kind)) {
+    // Connections made with the old settings end either way.
+    if (hasLoginForServer(row)) credentialsChanged(row.id);
+    else {
+      if (row.vault.length) erased++;
+      store.forgetLogin(row.id, moved);
+    }
+  }
+  return erased;
 }
 
 /** Seals the logins that are tied to `was` again, tied to the settings in `now`. */
@@ -301,9 +338,31 @@ function tieAccounts(kind: string, was: string | undefined, now: ProviderConfig)
   }
 }
 
-/** False when the account's stored login is not for the server it has now: its sessions sign in again. */
+/**
+ * Versions before 1.2.0 stored the logins of discovered servers without
+ * saying for which server. At the first start of this version they are tied to
+ * the one kept for their domain, once per database: a login without a server
+ * that turns up later (an earlier version ran in between) proves nothing about
+ * the server that is kept then, and its owner signs in again.
+ */
+function tieLoginsOfEarlierVersions(): void {
+  const done = "discovered_logins_tied";
+  if (store.meta(done)) return;
+  for (const row of store.discoveredProviders()) {
+    const p = storedDiscoveredProvider(row.domain, row.config, { sources: [], allowedHosts: [] });
+    if (p) tieAccounts(discoveredKind(row.domain), undefined, p);
+  }
+  store.setMeta(done, "1");
+}
+
+/** False when the account's stored login is not for the server it has now, or there is none: its sessions sign in again. */
 function hasLoginForServer(account: AccountRow): boolean {
   if (!isTied(cfg, account.kind)) return true;
+  try {
+    resolveProvider(cfg, account.kind);
+  } catch {
+    return false;
+  }
   try {
     storedLogin(cfg, account);
     return true;
@@ -394,12 +453,7 @@ function keepDiscovered(found: LoginProvider): void {
   cfg.discovered.set(discovered.domain, structuredClone(found.provider));
   // The domain names other servers now. Whoever signed in at the old ones signs
   // in again; until then nothing sends their logins to the new ones.
-  if (before && mustSignInAgain(before, found.provider)) {
-    for (const { id } of store.accountsOfKind(found.name)) {
-      hub.closeWhere(id, () => true);
-      disconnect(id);
-    }
-  } else if (before) tieAccounts(found.name, loginTargets(before), found.provider);
+  if (before) serverChanged(found.name, before, found.provider);
   try {
     store.saveDiscoveredProvider(discovered.domain, json);
   } catch (e) {
@@ -417,8 +471,6 @@ function loadDiscoveredProviders(): void {
       continue;
     }
     cfg.discovered?.set(row.domain, p);
-    // Logins stored before they were tied to their server belong to this one.
-    tieAccounts(discoveredKind(row.domain), undefined, p);
     kept++;
   }
   if (kept) log.info({ providers: kept }, "discovered providers kept by earlier logins loaded");
@@ -464,7 +516,7 @@ app.post("/api/login", async (req, reply) => {
 
   const slug = `${providerName}:${body.username}`;
   const tag = credentialTag(cfg.vaultKey, creds);
-  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag });
+  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag, probe });
   if (!signedIn.ok) {
     probe.logout().catch(() => {});
     return sendLimited(reply, signedIn);
@@ -642,6 +694,8 @@ interface SignIn {
   creds: Credentials;
   /** `credentialTag` of `creds`. */
   tag: string;
+  /** The connection that signed in. */
+  probe: ImapFlow;
 }
 
 type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 503; retryAfterSec: number; error: string };
@@ -651,7 +705,7 @@ type SignInOutcome = { ok: true; account: AccountRow } | { ok: false; status: 50
  * belongs to, or a 503 while a check of another password is open.
  */
 async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
-  const existing = store.getAccount(s.slug);
+  const existing = store.getAccount(s.slug) ?? leftBehind(s);
   const vault = await sealCredentials(cfg.vaultKey, sealPlace.account(s.slug), tie(s.creds, s.provider));
   // The server was changed or removed while this sign-in ran: it proved
   // nothing about the new one.
@@ -677,11 +731,26 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
     }),
   });
   if (!existing) return save(false);
+  if (!existing.vault.length || !hasLoginForServer(existing)) {
+    // One sign-in at a time finds out what the account goes on with.
+    const running = settling.get(existing.id);
+    if (running) {
+      await running;
+      return again ? retry : recordSignIn(s, true);
+    }
+    const settled = settleAccount(existing, s.probe, outdated);
+    settling.set(existing.id, settled);
+    try {
+      if (!(await settled)) return retry;
+      // The sessions and push subscriptions from before go on: no rotation.
+      return save(false);
+    } finally {
+      settling.delete(existing.id);
+    }
+  }
   // The credentials the row holds: the stored ones, or during a check the
   // ones that opened it.
   const held = await unsealed(existing.slug, existing.vault);
-  // Stored for the servers the account had before: replaced at once.
-  if (held && !mayUse(cfg, existing.kind, held, s.provider)) return save(true);
   if (held && sameCredentials(held, s.creds)) return save(false);
   // Stored credentials that can't be read, or that the server refused
   // already, are replaced at once.
@@ -710,6 +779,42 @@ async function recordSignIn(s: SignIn, again = false): Promise<SignInOutcome> {
   // Streams of the sessions the check holds end; they can open again once it has its answer.
   hub.closeWhere(opened.id, (session) => session.tag !== s.tag);
   return { ok: true, account: opened };
+}
+
+/**
+ * The account this person has from a server that is no longer configured, now
+ * given to the one they just signed in at: after moving from a providers file
+ * to the page, or renaming a server in the file, everybody keeps what they
+ * made. Only for whole addresses, which mean the same person everywhere, and
+ * at the server that is there for the address, not one a caller picked.
+ */
+function leftBehind(s: SignIn): AccountRow | undefined {
+  if (!emailDomain(s.creds.username) || s.providerName.startsWith(DISCOVERED_PREFIX)) return undefined;
+  if (resolveProviderName(cfg, { username: s.creds.username }) !== s.providerName) return undefined;
+  const left = store.accountWithoutServer(s.creds.username, isConfigured);
+  if (!left) return undefined;
+  log.info({ account: left.id, from: left.kind, to: s.providerName }, "an account without a mail server goes on at another one");
+  store.moveAccount(left.id, { slug: s.slug, kind: s.providerName });
+  return store.getAccountById(left.id);
+}
+
+const settling = new Map<number, Promise<boolean>>();
+
+/**
+ * The first sign-in at a mail server that changed. The account goes on with
+ * all its owner made. What was read from the mailbox before stays too when it
+ * is still the same mailbox, and starts over when it isn't. False when the
+ * server changed again meanwhile.
+ */
+async function settleAccount(row: AccountRow, probe: ImapFlow, outdated: () => boolean): Promise<boolean> {
+  // Not erased yet: a login of an earlier version, for no server in particular.
+  if (row.vault.length) store.forgetLogin(row.id, true);
+  const same = !store.getAccountById(row.id)?.mail_moved || (await isSameMailbox(probe, store, row.id));
+  if (outdated() || !store.getAccountById(row.id)) return false;
+  forgetMailboxLists(row.id);
+  store.settleAccount(row.id, !same);
+  log.info({ account: row.id, sameMailbox: same }, "signed in again after the mail server's settings changed");
+  return true;
 }
 
 function bothValid(accountId: number, tag: string): boolean {
@@ -1264,7 +1369,7 @@ async function basicLogin(
   gate.finish("accepted");
   keepDiscovered(found);
   const slug = `${providerName}:${username}`;
-  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag });
+  const signedIn = await recordSignIn({ slug, providerName, provider, creds, tag, probe });
   if (!signedIn.ok) {
     probe.logout().catch(() => {});
     return signedIn;
