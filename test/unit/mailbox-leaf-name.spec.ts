@@ -25,7 +25,9 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function fakeServer(delimiter: string, paths: string[]) {
+function fakeServer(delimiter: string, paths: string[], specialUse: Record<string, string> = {}, prefix = "") {
+  // What imapflow does to the paths it is given.
+  const prefixed = (p: string) => (p === "INBOX" || p.startsWith(prefix) ? p : prefix + p);
   const renames: [string, string][] = [];
   const deletes: string[] = [];
   const folders = [...paths];
@@ -39,11 +41,19 @@ function fakeServer(delimiter: string, paths: string[]) {
           parentPath: cut >= 0 ? p.slice(0, cut) : undefined,
           delimiter,
           subscribed: true,
-          specialUse: p === "INBOX" ? "\\Inbox" : undefined,
+          specialUse: p === "INBOX" ? "\\Inbox" : specialUse[p],
           status: { messages: 0, unseen: 0, uidNext: 1, uidValidity: 1n },
         };
       }),
-    mailboxRename: async (from: string, to: string) => {
+    mailboxCreate: async (p: string) => {
+      const full = prefixed(p);
+      if (folders.includes(full)) return { path: full, created: false };
+      folders.push(full);
+      return { path: full, created: true };
+    },
+    mailboxSubscribe: async () => true,
+    mailboxRename: async (from: string, asked: string) => {
+      const to = prefixed(asked);
       renames.push([from, to]);
       folders.forEach((p, i) => {
         if (p === from || p.startsWith(from + delimiter)) folders[i] = to + p.slice(from.length);
@@ -135,4 +145,44 @@ it("leaves a folder with a role where it is, as its rights say", async () => {
   expect(gone.destroyed).toEqual([id("Projects")]);
   expect(renames).toEqual([]);
   expect(deletes).toEqual(["Projects"]);
+});
+
+it("keeps a system folder below its parent when the server lists it first", async () => {
+  const acc = account();
+  const { client, deletes } = fakeServer("/", ["INBOX", "Mail/Sent", "Mail"], { "Mail/Sent": "\\Sent" });
+  const boxes = await listMailboxes(client, acc, store);
+  const mail = boxes.find((m) => m.name === "Mail")!.id;
+  expect(boxes.find((m) => m.name === "Sent")).toMatchObject({ role: "sent", parentId: mail });
+  const result = await mailboxSet({ accountId: String(acc.id), destroy: [mail], onDestroyRemoveEmails: true }, { account: acc, client, store });
+  expect(result.notDestroyed?.[mail]).toMatchObject({ type: "mailboxHasChild" });
+  expect(deletes).toEqual([]);
+});
+
+it("creates and moves folders to the top level of a server that keeps them all under INBOX", async () => {
+  const acc = account();
+  const { client } = fakeServer(".", ["INBOX", "INBOX.Projects", "INBOX.Projects.Bills"], {}, "INBOX.");
+  const ctx = { account: acc, client, store };
+  const accountId = String(acc.id);
+  const bills = (await listMailboxes(client, acc, store)).find((m) => m.name === "Bills")!.id;
+
+  const first = await mailboxSet({ accountId, create: { c1: { name: "Travel" } } }, ctx);
+  expect(first.created?.c1).toMatchObject({ name: "Travel" });
+  const again = await mailboxSet({ accountId, create: { c1: { name: "Travel" } } }, ctx);
+  expect(again.notCreated?.c1).toMatchObject({ type: "alreadyExists", existingId: first.created!.c1!.id });
+
+  const moved = await mailboxSet({ accountId, update: { [bills]: { parentId: null, sortOrder: 4 } } }, ctx);
+  expect(moved.notUpdated).toBeNull();
+  const after = await listMailboxes(client, acc, store);
+  const inbox = after.find((m) => m.name === "INBOX")!.id;
+  expect(after.find((m) => m.id === bills)).toMatchObject({ name: "Bills", parentId: inbox, sortOrder: 4 });
+});
+
+it("deletes a folder and the one it was in with one call", async () => {
+  const acc = account();
+  const { client } = fakeServer("/", ["INBOX", "Projects", "Projects/Bills"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const ids = ["Bills", "Projects"].map((name) => boxes.find((m) => m.name === name)!.id);
+  const result = await mailboxSet({ accountId: String(acc.id), destroy: ids, onDestroyRemoveEmails: true }, { account: acc, client, store });
+  expect(result.notDestroyed).toBeNull();
+  expect(result.destroyed).toEqual(ids);
 });

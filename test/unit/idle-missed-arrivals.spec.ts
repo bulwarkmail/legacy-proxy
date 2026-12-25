@@ -162,4 +162,56 @@ describe("an IDLE connection that finds INBOX otherwise than the last one left i
     stream.end();
     await idle.closeAll();
   });
+
+  it("logs out a connection that can't open INBOX and keeps to one connection after it", async () => {
+    const { hub, idle, clients } = setup({ uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 });
+    vi.mocked(openImap).mockImplementationOnce(async () => {
+      const c = imapClient({ uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 });
+      c.mailboxOpen.mockRejectedValue(new Error("mailbox is locked"));
+      clients.push(c);
+      return c as never;
+    });
+    const stream = openStream(hub);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(clients).toHaveLength(2);
+    expect(clients[0].logout).toHaveBeenCalledTimes(1);
+
+    // The first one closes only now.
+    clients[0].handlers.get("close")!();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(clients).toHaveLength(2);
+
+    stream.end();
+    await idle.closeAll();
+  });
+
+  it("reports mail that arrived in between as delivered, also after a restart, and none twice", async () => {
+    const inbox = { uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 };
+    const delivered = () => store.getState(account.id, "email_delivery");
+    const first = setup(inbox);
+    const stream = openStream(first.hub);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(delivered()).toBe(0);
+
+    // One arrives on the open connection, and the next connection finds it.
+    first.clients[0].handlers.get("exists")!({ count: 3, prevCount: 2 });
+    expect(delivered()).toBe(1);
+    Object.assign(inbox, { uidNext: 13, highestModseq: 41n, exists: 3 });
+    first.clients[0].handlers.get("close")!();
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(first.clients).toHaveLength(2);
+    expect(delivered()).toBe(1);
+    stream.end();
+    await first.idle.closeAll();
+
+    // Another one arrives while the proxy is down.
+    store.close();
+    store = new Store(dir);
+    const second = setup({ ...inbox, uidNext: 14, highestModseq: 42n, exists: 4 });
+    const again = openStream(second.hub);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(delivered()).toBe(2);
+    again.end();
+    await second.idle.closeAll();
+  });
 });

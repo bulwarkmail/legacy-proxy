@@ -5,18 +5,21 @@
 // give that name a second id, and the id of a SieveScript never changes
 // (RFC 9661 §2.1).
 
-const turns = new Map<number, Promise<void>>();
+export const inTurn = accountTurns();
 
-/** Runs `run` once every earlier call for the account has ended. Not to be nested. */
-export function inTurn<T>(accountId: number, run: () => Promise<T>): Promise<T> {
-  const result = (turns.get(accountId) ?? Promise.resolve()).then(run);
-  const done = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  turns.set(accountId, done);
-  void done.then(() => {
-    if (turns.get(accountId) === done) turns.delete(accountId);
-  });
-  return result;
+/** A queue per account: runs `run` once every earlier call for the account has ended. Not to be nested. */
+export function accountTurns(): <T>(accountId: number, run: () => Promise<T>) => Promise<T> {
+  const turns = new Map<number, Promise<void>>();
+  return (accountId, run) => {
+    const result = (turns.get(accountId) ?? Promise.resolve()).then(run);
+    const done = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    turns.set(accountId, done);
+    void done.then(() => {
+      if (turns.get(accountId) === done) turns.delete(accountId);
+    });
+    return result;
+  };
 }

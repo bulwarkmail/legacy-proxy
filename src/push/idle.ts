@@ -77,11 +77,11 @@ export class PushIdleManager {
       if (row && !row.cred_refused) desired.add(accountId);
     }
 
-    // Drop workers for accounts that no longer need one.
+    // Drop workers for accounts that no longer need one. Their logouts are
+    // waited for at the end: `desired` holds only until something else runs.
+    const stops: Promise<void>[] = [];
     for (const [accountId, worker] of this.workers) {
-      if (!desired.has(accountId)) {
-        await this.stop(accountId, worker);
-      }
+      if (!desired.has(accountId)) stops.push(this.stop(accountId, worker));
     }
 
     // Spin up workers for newly active accounts.
@@ -89,6 +89,7 @@ export class PushIdleManager {
       if (this.workers.has(accountId)) continue;
       this.start(accountId);
     }
+    await Promise.all(stops);
   }
 
   // Hook the dispatcher fires whenever a PushSubscription/set mutation lands.
@@ -122,7 +123,8 @@ export class PushIdleManager {
   // and an account whose worker had stopped gets one again.
   onCredentialsChanged = (accountId: number): void => {
     const worker = this.workers.get(accountId);
-    void (worker ? this.stop(accountId, worker) : Promise.resolve()).then(() => this.sync());
+    if (worker) void this.stop(accountId, worker);
+    void this.sync();
   };
 
   async closeAll(): Promise<void> {
@@ -167,6 +169,9 @@ export class PushIdleManager {
     worker.closing = true;
     if (worker.reconnectTimer) clearTimeout(worker.reconnectTimer);
     if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
+    // Gone before the logout, which can take long on a dead connection: a sync
+    // meanwhile starts a new worker. If one has replaced it already, that stays.
+    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
     if (worker.client) {
       try {
         await worker.client.logout();
@@ -175,8 +180,6 @@ export class PushIdleManager {
       }
       worker.client = null;
     }
-    // A replacement may have started meanwhile; leave it in place.
-    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
   }
 
   private async connect(account: AccountRow, worker: Worker): Promise<void> {
@@ -213,6 +216,7 @@ export class PushIdleManager {
         // New mail arrived. Bump the dedicated counter that the webmail's
         // PushSubscription only opts in to, plus the broader Email/Mailbox
         // counters so SSE-listening tabs refresh right away.
+        this.store.inboxArrivals(account.id, ev.count - ev.prevCount);
         this.store.bumpState(account.id, "email_delivery");
         this.store.bumpState(account.id, "email");
         this.store.bumpState(account.id, "mailbox");
@@ -238,8 +242,11 @@ export class PushIdleManager {
 
     client.on("close", () => {
       log.info({ accountId: account.id }, "idle: connection closed");
+      // One that never became the worker's connection has its reconnect from
+      // the failed connect, and may close after the next one is up.
+      if (worker.client !== client) return;
       if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
-      if (worker.client === client) worker.client = null;
+      worker.client = null;
       this.scheduleReconnect(account, worker);
     });
 
@@ -250,12 +257,18 @@ export class PushIdleManager {
     // Open INBOX. imapflow returns a lock that other ops would normally need;
     // we hold it for the lifetime of the connection so IDLE never gets
     // interrupted by a mid-flight FETCH on this socket.
-    const inbox = await client.mailboxOpen("INBOX");
-    if (worker.closing) {
+    try {
+      const inbox = await client.mailboxOpen("INBOX");
+      if (worker.closing) {
+        client.logout().catch(() => {});
+        return;
+      }
+      this.noteInbox(account.id, inbox);
+    } catch (err) {
+      // The server can refuse INBOX and keep the connection.
       client.logout().catch(() => {});
-      return;
+      throw err;
     }
-    this.noteInbox(account.id, inbox);
 
     worker.client = client;
     worker.backoffMs = RECONNECT_MIN_MS;
@@ -271,9 +284,14 @@ export class PushIdleManager {
   // moved since the last one: whatever happened in between never reached the
   // change log. Bumping drops the log, so `Email/changes` from an older state
   // answers `cannotCalculateChanges` and the client reloads its lists, instead
-  // of an empty diff that would keep a stale list forever.
+  // of an empty diff that would keep a stale list forever. Mail that arrived in
+  // between is a delivery like any other.
   private noteInbox(accountId: number, inbox: unknown): void {
     const m = (inbox ?? {}) as { uidValidity?: unknown; uidNext?: unknown; highestModseq?: unknown; exists?: unknown };
+    const [uidValidity, uidNext] = [Number(m.uidValidity), Number(m.uidNext)];
+    if (uidValidity > 0 && uidNext > 0 && this.store.inboxOpened(accountId, uidValidity, uidNext)) {
+      this.store.bumpState(accountId, "email_delivery");
+    }
     const seen = [m.uidValidity, m.uidNext, m.highestModseq, m.exists].map((v) => String(v ?? "")).join(":");
     const before = this.inboxSeen.get(accountId);
     this.inboxSeen.set(accountId, seen);
