@@ -1416,6 +1416,15 @@ async function basicLogin(
 // where they left off.
 for (const row of store.accountsWithOpenCheck()) resumeCheck(row);
 app.addHook("onClose", async () => checks.closeAll());
+// The server closes once its connections have, and an event stream never ends
+// by itself. Changes still waiting to go out reach the streams first.
+app.addHook("preClose", async () => {
+  try {
+    await dispatcher.flushAll();
+  } finally {
+    hub.closeAll();
+  }
+});
 
 const port = cfg.port;
 app
@@ -1429,10 +1438,16 @@ app
     process.exit(1);
   });
 
+// Connections still busy this long after the stop are cut, so that the rest of
+// the shutdown fits into the 10 seconds Docker gives a container.
+const CLOSE_WAIT_MS = 5_000;
+
 const shutdown = async () => {
   log.info("shutting down");
   try {
+    const cut = setTimeout(() => app.server.closeAllConnections(), CLOSE_WAIT_MS);
     await app.close();
+    clearTimeout(cut);
     calendarWatcher.stop();
     clearInterval(settingsTimer);
     clearInterval(orphanTimer);

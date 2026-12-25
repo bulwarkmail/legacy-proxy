@@ -152,16 +152,16 @@ export class PushDispatcher {
   }
 
   // Force-flush an account's pending bumps. Used during shutdown so the last
-  // burst of changes still gets a push.
+  // burst of changes still gets a push. Resolves once the relays answered.
   async flushAll(): Promise<void> {
-    const accounts = [...this.pending.keys()];
-    for (const accountId of accounts) {
-      const p = this.pending.get(accountId);
-      if (!p) continue;
-      clearTimeout(p.timer);
-      this.pending.delete(accountId);
-      await this.flush(accountId, p.kinds);
-    }
+    const pending = [...this.pending];
+    this.pending.clear();
+    await Promise.all(
+      pending.map(([accountId, p]) => {
+        clearTimeout(p.timer);
+        return this.flush(accountId, p.kinds);
+      }),
+    );
   }
 
   private async flush(accountId: number, kinds: Set<string>): Promise<void> {
@@ -184,6 +184,7 @@ export class PushDispatcher {
 
     // Push relay fan-out: filter by each subscription's `types`.
     const subs = this.store.activePushSubscriptions(accountId);
+    const deliveries: Promise<void>[] = [];
     for (const sub of subs) {
       const throttle = this.throttles.get(sub.id);
       if (throttle?.timer) {
@@ -196,8 +197,9 @@ export class PushDispatcher {
         "@type": "StateChange",
         changed: { [accountIdStr]: filtered },
       };
-      void this.deliver(sub, body, "StateChange");
+      deliveries.push(this.deliver(sub, body, "StateChange"));
     }
+    await Promise.all(deliveries);
   }
 
   // Send the one-shot PushVerification on subscription create. Kept on the

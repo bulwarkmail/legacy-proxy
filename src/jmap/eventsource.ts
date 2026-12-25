@@ -139,6 +139,26 @@ export class EventSourceHub {
     this.dropAccountIfEmpty(accountId, set);
   }
 
+  /** End every stream and its connection, for shutdown. */
+  closeAll(): void {
+    for (const [accountId, set] of [...this.clients]) {
+      for (const sub of [...set]) {
+        set.delete(sub);
+        clearInterval(sub.ping);
+        try {
+          const { raw } = sub.reply;
+          const { socket } = raw;
+          raw.end();
+          // Kept alive, the connection would hold up the server's close.
+          socket?.destroySoon();
+        } catch {
+          // already gone
+        }
+      }
+      this.dropAccountIfEmpty(accountId, set);
+    }
+  }
+
   /** Accounts with at least one open stream. */
   accountIds(): number[] {
     return [...this.clients.keys()];

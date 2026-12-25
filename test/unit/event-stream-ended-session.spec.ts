@@ -138,3 +138,19 @@ describe("an event stream of a session that ends", () => {
     expect(streamSecond.text).toContain("event: state");
   }, 30_000);
 });
+
+describe("an event stream when the proxy stops", () => {
+  it("gets the changes still waiting and is ended, so the stop doesn't wait for it", async () => {
+    imap.users["wes@test.local"] = "pw";
+    const { token, accountId } = await login("wes@test.local", "pw");
+    const stream = openStream(`Bearer ${token}`);
+    await settle(1500);
+    const before = stream.text.length;
+    await changeIdentity(token, accountId, "Just before the stop");
+    await app.close();
+    await settle(50);
+    stream.close();
+    expect(stream.text.slice(before)).toContain('"Identity"');
+    expect(stream.ended).toBe(true);
+  }, 10_000);
+});
