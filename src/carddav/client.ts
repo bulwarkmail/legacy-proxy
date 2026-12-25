@@ -87,9 +87,9 @@ const DISCOVERY_TTL_MS = 60 * 60_000;
 // The address-book list is a single Depth:1 PROPFIND, but the same JMAP
 // envelope typically asks for it three or four times over. Cache it briefly.
 // Correctness comes from invalidation, not the TTL: every write this client
-// issues drops the entry (a PUT changes the book's ctag, which feeds the JMAP
-// state string), so the re-read the mutating paths do after a change still
-// sees the server's new truth.
+// issues drops the entry and the listings below (a PUT changes the book's
+// ctag, which feeds the JMAP state string), so the re-read the mutating paths
+// do after a change still sees the server's new truth.
 interface BookListEntry {
   books: AddressBookInfo[];
   at: number;
@@ -107,6 +107,16 @@ interface ResourceListEntry {
 }
 const resourceListCache = new Map<string, ResourceListEntry>();
 const RESOURCE_LIST_TTL_MS = 15_000;
+
+// Counts the writes sent and answered. A listing that was under way meanwhile
+// may lack one of them and is not cached.
+let writes = 0;
+
+/** Store an entry and let go of the ones past their time, which nobody reads again. */
+export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, key: string, entry: T, ttl: number): void {
+  for (const [k, e] of cache) if (entry.at - e.at >= ttl) cache.delete(k);
+  cache.set(key, entry);
+}
 
 // vCard bodies keyed by (identity, href, etag). An etag names an exact byte
 // sequence, so an entry can never be wrong for its key -- the only staleness
@@ -290,10 +300,12 @@ export class CardDavClient {
 
   private rememberDiscovery(patch: { principal?: string; home?: string }): void {
     const existing = freshEntry(discoveryCache.get(this.cacheKey), DISCOVERY_TTL_MS);
+    const now = Date.now();
+    for (const [k, e] of discoveryCache) if (now - e.at >= DISCOVERY_TTL_MS) discoveryCache.delete(k);
     discoveryCache.set(this.cacheKey, {
       principal: patch.principal ?? existing?.principal,
       home: patch.home ?? existing?.home,
-      at: existing?.at ?? Date.now(),
+      at: existing?.at ?? now,
     });
   }
 
@@ -307,6 +319,7 @@ export class CardDavClient {
 
     const home = await this.addressBookHome();
 
+    const before = writes;
     const xml = await this.propfind(home, 1, [
       "DAV:resourcetype",
       "DAV:displayname",
@@ -330,7 +343,10 @@ export class CardDavClient {
         privileges: currentUserPrivileges(r),
       });
     }
-    bookListCache.set(this.cacheKey, { books, at: Date.now() });
+    // The state comes from these books, so no listing older than them may be
+    // answered under it.
+    this.forgetLists();
+    if (writes === before) rememberEntry(bookListCache, this.cacheKey, { books, at: Date.now() }, BOOK_LIST_TTL_MS);
     return books;
   }
 
@@ -340,6 +356,7 @@ export class CardDavClient {
     const cached = freshEntry(resourceListCache.get(listKey), RESOURCE_LIST_TTL_MS);
     if (cached) return cached.resources;
 
+    const before = writes;
     const xml = await this.propfind(bookHref, 1, ["DAV:getetag", "DAV:resourcetype"]);
     const responses = splitResponses(xml);
     const out: Array<{ href: string; etag: string | null }> = [];
@@ -349,8 +366,14 @@ export class CardDavClient {
       if (!href) continue;
       out.push({ href, etag: textOf(r, "getetag") });
     }
-    resourceListCache.set(listKey, { resources: out, at: Date.now() });
+    if (writes === before) rememberEntry(resourceListCache, listKey, { resources: out, at: Date.now() }, RESOURCE_LIST_TTL_MS);
     return out;
+  }
+
+  /** Drop the account's cached list of books and the listings of their cards. */
+  private forgetLists(): void {
+    bookListCache.delete(this.cacheKey);
+    for (const k of resourceListCache.keys()) if (k.startsWith(`${this.cacheKey}|`)) resourceListCache.delete(k);
   }
 
   /**
@@ -548,12 +571,32 @@ export class CardDavClient {
     body: string | null,
     headers: Record<string, string> = {},
   ): Promise<Response> {
+    if (READ_METHODS.has(method.toUpperCase())) return this.send(method, path, body, headers);
+    // Any write invalidates the cached lists: a PUT or DELETE moves the
+    // collection's ctag (and so its JMAP state) and the resource's etag, and
+    // MKCOL / PROPPATCH change the set itself. They are dropped before the
+    // request, and again once it is over (also when it failed midway) for what
+    // was read while it was under way.
+    this.wrote();
+    try {
+      return await this.send(method, path, body, headers);
+    } finally {
+      this.wrote();
+    }
+  }
+
+  private wrote(): void {
+    writes++;
+    this.forgetLists();
+  }
+
+  private async send(
+    method: string,
+    path: string,
+    body: string | null,
+    headers: Record<string, string>,
+  ): Promise<Response> {
     let url = absolutise(this.origin, path);
-    // Any write invalidates the cached book list before it is issued: a PUT or
-    // DELETE moves the collection's ctag (and so its JMAP state), and MKCOL /
-    // PROPPATCH change the set itself. Dropping it up front rather than after
-    // means a write that fails midway can't leave a stale list behind.
-    if (!READ_METHODS.has(method.toUpperCase())) bookListCache.delete(this.cacheKey);
     // Redirects are followed here rather than by fetch, so every hop goes
     // through absolutise: the request and its Authorization header stay on
     // the configured origin, which also rules out a switch from https to http.

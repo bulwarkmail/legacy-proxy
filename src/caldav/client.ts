@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, escapeXml, extractHref, freshEntry, hasResourceType, httpError, rememberVCard, splitResponses, textOf, type CardDavOpts,
+  CardDavClient, cachedBody, escapeXml, extractHref, freshEntry, hasResourceType, httpError, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 
@@ -101,7 +101,7 @@ export class CalDavClient extends CardDavClient {
       .filter((e) => /^mailto:/i.test(e.value));
     entries.sort((a, b) => Number(b.preferred) - Number(a.preferred));
     const addrs = [...new Set(entries.map((e) => decodeURIComponent(e.value.replace(/^mailto:/i, ""))))];
-    addressCache.set(this.cacheKey, { addrs, at: Date.now() });
+    rememberEntry(addressCache, this.cacheKey, { addrs, at: Date.now() }, ADDRESS_TTL_MS);
     return addrs;
   }
 
@@ -180,7 +180,7 @@ export class CalDavClient extends CardDavClient {
     await mapWithConcurrency(out.filter((c) => !c.ctag), 4, async (c) => {
       c.ctag = await this.memberDigest(c.href).catch(() => null);
     });
-    calListCache.set(this.cacheKey, { cals: out, at: Date.now() });
+    rememberEntry(calListCache, this.cacheKey, { cals: out, at: Date.now() }, CAL_LIST_TTL_MS);
     return out;
   }
 

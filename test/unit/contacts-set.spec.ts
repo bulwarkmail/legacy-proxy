@@ -317,6 +317,39 @@ describe("CardDAV request caching", () => {
     expect(dav.calls.filter((c) => c.method === "PROPFIND" && c.path === HOME).length).toBeGreaterThan(listsBefore);
     expect(bookId).toBeTruthy();
   });
+
+  it("reads a card back as it was just saved, created or deleted", async () => {
+    dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+    const [alice] = (await contactCardGet({ accountId: "7", ids: null }, ctx)).list;
+    const rename = (full: string) => contactCardSet({ accountId: "7", update: { [alice!.id]: { "name/full": full } } }, ctx);
+
+    expect((await rename("Alice One")).notUpdated).toBeNull();
+    const back = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    expect(back.list.map((c) => c.name?.full)).toEqual(["Alice One"]);
+    expect((await rename("Alice Two")).notUpdated).toBeNull();
+
+    const made = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } }, destroy: [alice!.id] }, ctx);
+    expect((await contactCardQuery({ accountId: "7" }, ctx)).ids).toEqual([made.created!["c"]!.id]);
+  });
+
+  it("answers a change made elsewhere together with the state that has it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const href = dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+      const { state } = await addressBookGet({ accountId: "7", ids: null }, ctx);
+      vi.advanceTimersByTime(10_000);
+      await contactCardGet({ accountId: "7", ids: null }, ctx);
+      const card = dav.books.get(href)!.resources.get(href + "alice.vcf")!;
+      card.data = card.data.replace("Alice Example", "Alice Elsewhere");
+      card.etag = dav.nextEtag();
+      vi.advanceTimersByTime(6_000);
+      const got = await contactCardGet({ accountId: "7", ids: null }, ctx);
+      expect(got.state).not.toBe(state);
+      expect(got.list[0]!.name?.full).toBe("Alice Elsewhere");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
