@@ -54,6 +54,39 @@ describe("projectHeaderProp", () => {
   });
 });
 
+describe("header forms", () => {
+  it("reads a character that is split over two encoded words", () => {
+    const parsed = parseHeaderBlock(
+      ["Subject: =?UTF-8?Q?Gr=C3?=", " =?utf-8?Q?=BC=C3=9Fe?= =?iso-8859-1?Q?_=E4?= =?x-none?Q?a?=", ""].join("\r\n"),
+    );
+    expect(projectHeaderProp(parsed, "header:Subject:asText")).toBe("Grüße ä=?x-none?Q?a?=");
+  });
+
+  it("keeps a comma or an address in an encoded name inside the name", () => {
+    const parsed = parseHeaderBlock(
+      [
+        "From: =?utf-8?Q?M=C3=BCller=2C_Hans_?= <h@example.org>, =?utf-8?Q?boss=40example.com=2C?= <other@example.org>",
+        "To: =?utf-8?Q?Caf=C3=A9=3A_all?=: a@example.org, =?utf-8?B?SsO8cmdlbg==?= <j@example.org>;",
+        "",
+      ].join("\r\n"),
+    );
+    expect(projectHeaderProp(parsed, "header:From:asAddresses")).toEqual([
+      { name: "Müller, Hans", email: "h@example.org" },
+      { name: "boss@example.com,", email: "other@example.org" },
+    ]);
+    expect(projectHeaderProp(parsed, "header:To:asGroupedAddresses")).toEqual([
+      { name: "Café: all", addresses: [{ name: null, email: "a@example.org" }, { name: "Jürgen", email: "j@example.org" }] },
+    ]);
+  });
+
+  it("reads a long field of unclosed brackets without delay", () => {
+    const parsed = parseHeaderBlock(`References: ${"<".repeat(200_000)}\r\nFrom: ${"<".repeat(200_000)}\r\n\r\n`);
+    expect(projectHeaderProp(parsed, "header:References:asMessageIds")).toBeNull();
+    expect(projectHeaderProp(parsed, "header:References:asURLs")).toBeNull();
+    expect(projectHeaderProp(parsed, "header:From:asAddresses")).toEqual([]);
+  });
+});
+
 describe("headersToEmailHeaders", () => {
   it("returns every header in order with Raw values, keeping parameters", () => {
     const parsed = parseHeaderBlock(

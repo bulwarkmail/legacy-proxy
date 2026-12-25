@@ -108,12 +108,18 @@ function decodeTransferEncoding(buf: Buffer, encoding: string | null): Buffer {
   return buf;
 }
 
+/** Every tag replaced by a space. Looks no further than the last ">", so that unclosed tags take no time. */
+function withoutTags(html: string): string {
+  const end = html.lastIndexOf(">") + 1;
+  return html.slice(0, end).replace(/<[^>]+>/g, " ") + html.slice(end);
+}
+
 function htmlToPlain(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<\/(p|div|br|h[1-6]|li|tr)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+  const marked = html
+    .replace(/<style[\s\S]*?(?:<\/style>|$)/gi, " ")
+    .replace(/<script[\s\S]*?(?:<\/script>|$)/gi, " ")
+    .replace(/<\/(p|div|br|h[1-6]|li|tr)>/gi, "\n");
+  return withoutTags(marked)
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")

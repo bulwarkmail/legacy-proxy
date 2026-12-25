@@ -6,8 +6,9 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
-import { davOptions } from "../../carddav/client.js";
+import { canWriteContent, davOptions } from "../../carddav/client.js";
 import { eventToIcal, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
@@ -25,18 +26,19 @@ export interface CalendarCtx {
   creds: Credentials;
 }
 
-// Events and calendars can be created, changed and deleted. Sharing is not
-// offered (mayAdmin), CalDAV has no portable way to manage it.
-const RIGHTS = {
+// Events and calendars can be created, changed and deleted, unless the server
+// reports the calendar as read-only. Sharing is not offered (mayAdmin), CalDAV
+// has no portable way to manage it.
+const rights = (writable: boolean) => ({
   mayReadFreeBusy: true,
   mayReadItems: true,
-  mayWriteAll: true,
-  mayWriteOwn: true,
-  mayUpdatePrivate: true,
-  mayRSVP: true,
+  mayWriteAll: writable,
+  mayWriteOwn: writable,
+  mayUpdatePrivate: writable,
+  mayRSVP: writable,
   mayAdmin: false,
-  mayDelete: true,
-};
+  mayDelete: writable,
+});
 
 export function calendarsAvailable(provider: ProviderConfig): boolean {
   return provider.caldav != null;
@@ -134,7 +136,12 @@ function checkAccount(accountId: string, ctx: CalendarCtx): void {
 
 // -- Calendar/get ------------------------------------------------------------------
 
-function projectCalendar(c: CalendarInfo, i: number) {
+/** The first calendar the server lists that can be written to, so that an event without a calendar has somewhere to go. */
+function defaultCalendar(cals: CalendarInfo[]): CalendarInfo | undefined {
+  return cals.find((c) => canWriteContent(c.privileges)) ?? cals[0];
+}
+
+function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
   return {
     id: encodeId(c.href),
     name: c.displayName,
@@ -143,13 +150,13 @@ function projectCalendar(c: CalendarInfo, i: number) {
     sortOrder: c.order ?? i,
     isSubscribed: true,
     isVisible: true,
-    isDefault: i === 0,
+    isDefault: c === defaultCalendar(cals),
     includeInAvailability: "all",
     defaultAlertsWithTime: null,
     defaultAlertsWithoutTime: null,
     timeZone: null,
     shareWith: null,
-    myRights: RIGHTS,
+    myRights: rights(canWriteContent(c.privileges)),
   };
 }
 
@@ -235,9 +242,9 @@ export async function calendarSet(
   let cals = await client.listCalendars(true);
   const oldState = state(cals);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
-  // The default is the first calendar the server lists; CalDAV has no
-  // portable way to change which one that is.
-  const defaultId = cals[0] ? encodeId(cals[0].href) : null;
+  // CalDAV has no portable way to change which calendar is the default.
+  const preferred = defaultCalendar(cals);
+  const defaultId = preferred ? encodeId(preferred.href) : null;
   if (args.onSuccessSetIsDefault != null && args.onSuccessSetIsDefault !== defaultId) {
     throw new JmapError("invalidArguments", "the default calendar can't be changed on this server");
   }
@@ -268,10 +275,16 @@ export async function calendarSet(
       await client.makeCalendar(asked, atCreate);
       const href = await createdCalendarHref(client, asked, known, props.displayName!);
       known.add(href);
-      if (description) await client.updateCalendarProps(href, { description });
+      if (description) {
+        // The calendar is there by now, so a refusal here doesn't undo it: the
+        // answer says below that the description wasn't kept.
+        await client.updateCalendarProps(href, { description }).catch((e: unknown) => {
+          log.warn({ err: (e as Error).message, tempId }, "Calendar/set could not set the description of the new calendar");
+        });
+      }
       requested.set(encodeId(href), raw ?? {});
       createdHref.set(tempId, href);
-      (out.created ??= {})[tempId] = { id: encodeId(href), isDefault: false, myRights: RIGHTS, ...CALENDAR_FIXED };
+      (out.created ??= {})[tempId] = { id: encodeId(href), isDefault: false, myRights: rights(true), ...CALENDAR_FIXED };
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "Calendar/set create failed");
       (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
@@ -322,7 +335,7 @@ export async function calendarSet(
     const kept = (id: string) => {
       const i = cals.findIndex((c) => encodeId(c.href) === id);
       if (i < 0) return {};
-      const now = projectCalendar(cals[i]!, i) as Record<string, unknown>;
+      const now = projectCalendar(cals[i]!, i, cals) as Record<string, unknown>;
       const asked = requested.get(id) ?? {};
       return Object.fromEntries(
         [...CALENDAR_WRITABLE].filter((k) => k in asked && JSON.stringify(normalise(k, asked[k])) !== JSON.stringify(normalise(k, now[k]))).map((k) => [k, now[k]]),
@@ -531,7 +544,7 @@ function matchesText(ev: JsEvent, key: TextKey, needle: string): boolean {
 }
 
 export async function calendarEventQuery(
-  args: { accountId: string; filter?: EventFilter; position?: number; limit?: number; timeZone?: string },
+  args: { accountId: string; filter?: EventFilter; position?: number; anchor?: string; anchorOffset?: number; limit?: number; timeZone?: string },
   ctx: CalendarCtx,
 ) {
   checkAccount(args.accountId, ctx);
@@ -539,7 +552,7 @@ export async function calendarEventQuery(
   // We don't implement `sort`: ids come back in server order, and Bulwark
   // sorts the expanded occurrences itself anyway.
   const { ids, state: s } = await queryAll(ctx, args.filter, args.timeZone);
-  const position = Math.max(0, args.position ?? 0);
+  const position = resolveQueryStart(ids, args);
   const limit = args.limit && args.limit > 0 ? args.limit : ids.length;
   return {
     accountId: args.accountId,
@@ -685,7 +698,7 @@ export async function calendarEventSet(
   for (const [cid, ev] of Object.entries(args.create ?? {})) {
     try {
       const wanted = Object.keys((ev.calendarIds ?? {}) as Record<string, boolean>);
-      const cal = wanted.length ? calById.get(wanted[0]!) : cals[0];
+      const cal = wanted.length ? calById.get(wanted[0]!) : defaultCalendar(cals);
       if (!cal) throw new JmapError("invalidProperties", "unknown calendar in calendarIds");
       const uid = typeof ev.uid === "string" && ev.uid ? ev.uid : crypto.randomUUID();
       // The resource name only has to be unique in the collection; the UID is,

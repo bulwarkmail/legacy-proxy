@@ -10,12 +10,14 @@
 // at element local-names. CardDAV servers (Stalwart, Radicale, SOGo, Baikal,
 // Apple Contacts Server, …) all emit predictable XML for these requests.
 
+import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Credentials } from "../auth/credentials.js";
 import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
 import type { DavConfig } from "../util/config.js";
 import { checkedFetch } from "../util/checkedFetch.js";
+import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 
 export interface CardDavOpts {
@@ -54,7 +56,7 @@ export interface AddressBookInfo {
   href: string;
   displayName: string;
   description: string | null;
-  /** ctag or sync-token, when offered. Used to derive a JMAP state string. */
+  /** ctag or sync-token, when offered, else a digest of the cards' etags. Used to derive a JMAP state string. */
   ctag: string | null;
   /** The current user's privileges on the book, null when not reported. */
   privileges: string[] | null;
@@ -87,9 +89,9 @@ const DISCOVERY_TTL_MS = 60 * 60_000;
 // The address-book list is a single Depth:1 PROPFIND, but the same JMAP
 // envelope typically asks for it three or four times over. Cache it briefly.
 // Correctness comes from invalidation, not the TTL: every write this client
-// issues drops the entry (a PUT changes the book's ctag, which feeds the JMAP
-// state string), so the re-read the mutating paths do after a change still
-// sees the server's new truth.
+// issues drops the entry and the listings below (a PUT changes the book's
+// ctag, which feeds the JMAP state string), so the re-read the mutating paths
+// do after a change still sees the server's new truth.
 interface BookListEntry {
   books: AddressBookInfo[];
   at: number;
@@ -107,6 +109,16 @@ interface ResourceListEntry {
 }
 const resourceListCache = new Map<string, ResourceListEntry>();
 const RESOURCE_LIST_TTL_MS = 15_000;
+
+// Counts the writes sent and answered. A listing that was under way meanwhile
+// may lack one of them and is not cached.
+let writes = 0;
+
+/** Store an entry and let go of the ones past their time, which nobody reads again. */
+export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, key: string, entry: T, ttl: number): void {
+  for (const [k, e] of cache) if (entry.at - e.at >= ttl) cache.delete(k);
+  cache.set(key, entry);
+}
 
 // vCard bodies keyed by (identity, href, etag). An etag names an exact byte
 // sequence, so an entry can never be wrong for its key -- the only staleness
@@ -290,10 +302,12 @@ export class CardDavClient {
 
   private rememberDiscovery(patch: { principal?: string; home?: string }): void {
     const existing = freshEntry(discoveryCache.get(this.cacheKey), DISCOVERY_TTL_MS);
+    const now = Date.now();
+    for (const [k, e] of discoveryCache) if (now - e.at >= DISCOVERY_TTL_MS) discoveryCache.delete(k);
     discoveryCache.set(this.cacheKey, {
       principal: patch.principal ?? existing?.principal,
       home: patch.home ?? existing?.home,
-      at: existing?.at ?? Date.now(),
+      at: existing?.at ?? now,
     });
   }
 
@@ -307,6 +321,7 @@ export class CardDavClient {
 
     const home = await this.addressBookHome();
 
+    const before = writes;
     const xml = await this.propfind(home, 1, [
       "DAV:resourcetype",
       "DAV:displayname",
@@ -324,13 +339,23 @@ export class CardDavClient {
       if (!href) continue;
       books.push({
         href,
-        displayName: textOf(r, "displayname") ?? leafName(href),
-        description: textOf(r, "addressbook-description"),
-        ctag: textOf(r, "getctag") ?? textOf(r, "sync-token"),
+        // A property the server doesn't have comes back empty in a 404 propstat.
+        displayName: textOf(r, "displayname") || leafName(href),
+        description: textOf(r, "addressbook-description") || null,
+        ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         privileges: currentUserPrivileges(r),
       });
     }
-    bookListCache.set(this.cacheKey, { books, at: Date.now() });
+    // The state comes from these books, so no listing older than them may be
+    // answered under it.
+    this.forgetLists();
+    // Neither getctag nor sync-token is required by RFC 6352. For a book with
+    // neither, the etags of its cards tell whether something changed. Left
+    // null if that fails too.
+    await mapWithConcurrency(books.filter((b) => !b.ctag), 4, async (b) => {
+      b.ctag = await this.listResources(b.href).then(etagDigest, () => null);
+    });
+    if (writes === before) rememberEntry(bookListCache, this.cacheKey, { books, at: Date.now() }, BOOK_LIST_TTL_MS);
     return books;
   }
 
@@ -340,6 +365,7 @@ export class CardDavClient {
     const cached = freshEntry(resourceListCache.get(listKey), RESOURCE_LIST_TTL_MS);
     if (cached) return cached.resources;
 
+    const before = writes;
     const xml = await this.propfind(bookHref, 1, ["DAV:getetag", "DAV:resourcetype"]);
     const responses = splitResponses(xml);
     const out: Array<{ href: string; etag: string | null }> = [];
@@ -349,8 +375,14 @@ export class CardDavClient {
       if (!href) continue;
       out.push({ href, etag: textOf(r, "getetag") });
     }
-    resourceListCache.set(listKey, { resources: out, at: Date.now() });
+    if (writes === before) rememberEntry(resourceListCache, listKey, { resources: out, at: Date.now() }, RESOURCE_LIST_TTL_MS);
     return out;
+  }
+
+  /** Drop the account's cached list of books and the listings of their cards. */
+  private forgetLists(): void {
+    bookListCache.delete(this.cacheKey);
+    for (const k of resourceListCache.keys()) if (k.startsWith(`${this.cacheKey}|`)) resourceListCache.delete(k);
   }
 
   /**
@@ -548,12 +580,32 @@ export class CardDavClient {
     body: string | null,
     headers: Record<string, string> = {},
   ): Promise<Response> {
+    if (READ_METHODS.has(method.toUpperCase())) return this.send(method, path, body, headers);
+    // Any write invalidates the cached lists: a PUT or DELETE moves the
+    // collection's ctag (and so its JMAP state) and the resource's etag, and
+    // MKCOL / PROPPATCH change the set itself. They are dropped before the
+    // request, and again once it is over (also when it failed midway) for what
+    // was read while it was under way.
+    this.wrote();
+    try {
+      return await this.send(method, path, body, headers);
+    } finally {
+      this.wrote();
+    }
+  }
+
+  private wrote(): void {
+    writes++;
+    this.forgetLists();
+  }
+
+  private async send(
+    method: string,
+    path: string,
+    body: string | null,
+    headers: Record<string, string>,
+  ): Promise<Response> {
     let url = absolutise(this.origin, path);
-    // Any write invalidates the cached book list before it is issued: a PUT or
-    // DELETE moves the collection's ctag (and so its JMAP state), and MKCOL /
-    // PROPPATCH change the set itself. Dropping it up front rather than after
-    // means a write that fails midway can't leave a stale list behind.
-    if (!READ_METHODS.has(method.toUpperCase())) bookListCache.delete(this.cacheKey);
     // Redirects are followed here rather than by fetch, so every hop goes
     // through absolutise: the request and its Authorization header stay on
     // the configured origin, which also rules out a switch from https to http.
@@ -749,10 +801,17 @@ function isDotSegment(p: string): boolean {
 // encoder writes and some servers decode to a dot or a slash.
 const OVERLONG_UTF8 = /%(?:c0|c1)|%e0%[89][0-9a-f]|%f0%8[0-9a-f]/i;
 
-function leafName(href: string): string {
+/** The last segment of a collection's path, its name when it has no other. */
+export function leafName(href: string): string {
   const trimmed = href.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return decodeURIComponent(idx >= 0 ? trimmed.slice(idx + 1) : trimmed);
+  return decodeSegment(trimmed.slice(trimmed.lastIndexOf("/") + 1));
+}
+
+/** Stands in for the ctag of a collection without one; null when a member has no etag. */
+export function etagDigest(members: Array<{ href: string; etag: string | null }>): string | null {
+  if (members.some((m) => !m.etag)) return null;
+  const lines = members.map((m) => `${m.href}\u0000${m.etag}`).sort();
+  return "etags:" + crypto.createHash("sha1").update(lines.join("\u0000")).digest("base64url");
 }
 
 export function escapeXml(s: string): string {

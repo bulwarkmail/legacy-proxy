@@ -8,6 +8,7 @@ import {
   splitProp,
   currentUserPrivileges,
   canWriteContent,
+  leafName,
 } from "../../src/carddav/client.js";
 
 const MULTISTATUS = `<?xml version="1.0" encoding="utf-8"?>
@@ -79,6 +80,11 @@ describe("CardDAV XML helpers", () => {
       "addressbook-home-set",
     ]);
     expect(splitProp("http://calendarserver.org/ns/ getctag")).toEqual(["http://calendarserver.org/ns/", "getctag"]);
+  });
+
+  it("names a collection by its folder, also when that is no valid encoding", () => {
+    expect(leafName("/dav/u/My%20cards/")).toBe("My cards");
+    expect(leafName("/dav/u/100%-synced/")).toBe("100%-synced");
   });
 
   it("decodes XML entities and CDATA in element text", () => {

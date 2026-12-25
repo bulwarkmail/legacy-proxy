@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, escapeXml, extractHref, freshEntry, hasResourceType, httpError, rememberVCard, splitResponses, textOf, type CardDavOpts,
+  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 
@@ -19,6 +19,8 @@ export interface CalendarInfo {
   syncToken: string | null;
   /** Apple's calendar-order, the user's sort position. */
   order: number | null;
+  /** The current user's privileges on the calendar, null when not reported. */
+  privileges: string[] | null;
 }
 
 export interface ICalResource {
@@ -101,7 +103,7 @@ export class CalDavClient extends CardDavClient {
       .filter((e) => /^mailto:/i.test(e.value));
     entries.sort((a, b) => Number(b.preferred) - Number(a.preferred));
     const addrs = [...new Set(entries.map((e) => decodeURIComponent(e.value.replace(/^mailto:/i, ""))))];
-    addressCache.set(this.cacheKey, { addrs, at: Date.now() });
+    rememberEntry(addressCache, this.cacheKey, { addrs, at: Date.now() }, ADDRESS_TTL_MS);
     return addrs;
   }
 
@@ -156,6 +158,7 @@ export class CalDavClient extends CardDavClient {
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "http://apple.com/ns/ical/ calendar-order",
+      "DAV:current-user-privilege-set",
     ]);
     const out: CalendarInfo[] = [];
     for (const r of splitResponses(xml)) {
@@ -164,7 +167,7 @@ export class CalDavClient extends CardDavClient {
       const color = textOf(r, "calendar-color");
       out.push({
         href,
-        displayName: textOf(r, "displayname") || decodeURIComponent(href.replace(/\/+$/, "").split("/").pop() ?? href),
+        displayName: textOf(r, "displayname") || leafName(href),
         description: textOf(r, "calendar-description") || null,
         // Apple's #RRGGBBAA -> #RRGGBB
         color: color ? color.slice(0, 7) : null,
@@ -172,6 +175,7 @@ export class CalDavClient extends CardDavClient {
         ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         syncToken: textOf(r, "sync-token") || null,
         order: Number.isFinite(Number.parseInt(textOf(r, "calendar-order") ?? "", 10)) ? Number.parseInt(textOf(r, "calendar-order")!, 10) : null,
+        privileges: currentUserPrivileges(r),
       });
     }
     // Neither getctag nor sync-token is required by RFC 4791. For a calendar
@@ -180,23 +184,21 @@ export class CalDavClient extends CardDavClient {
     await mapWithConcurrency(out.filter((c) => !c.ctag), 4, async (c) => {
       c.ctag = await this.memberDigest(c.href).catch(() => null);
     });
-    calListCache.set(this.cacheKey, { cals: out, at: Date.now() });
+    rememberEntry(calListCache, this.cacheKey, { cals: out, at: Date.now() }, CAL_LIST_TTL_MS);
     return out;
   }
 
   private async memberDigest(calHref: string): Promise<string | null> {
     const xml = await this.propfind(calHref, 1, ["DAV:getetag"]);
-    const members: string[] = [];
+    const members: { href: string; etag: string | null }[] = [];
     const self = normalizeHref(calHref).replace(/\/+$/, "");
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
       // The collection answers for itself too, possibly written differently.
       if (!href || normalizeHref(href).replace(/\/+$/, "") === self || hasResourceType(r, "collection")) continue;
-      const etag = textOf(r, "getetag");
-      if (!etag) return null;
-      members.push(`${href}\u0000${etag}`);
+      members.push({ href, etag: textOf(r, "getetag") });
     }
-    return "etags:" + crypto.createHash("sha1").update(members.sort().join("\u0000")).digest("base64url");
+    return etagDigest(members);
   }
 
   /** Hrefs of the VEVENT resources in a calendar, optionally overlapping [after, before) (UTC ms). */

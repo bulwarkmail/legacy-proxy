@@ -39,6 +39,10 @@ let noEtags = false;
 let bareStatus = false;
 // Answers a Depth-1 PROPFIND on a calendar with its own href written as an absolute URL without the slash.
 let oddSelfHref = false;
+// Reports privileges: "birthdays" can only be read, every other calendar written to.
+let readOnly = false;
+// Refuses a calendar-description in PROPPATCH.
+let noDescription = false;
 const propOf = (body: string, name: string) => new RegExp(`<[A-Z]:${name}>([^<]*)</[A-Z]:${name}>`).exec(body)?.[1];
 const logChange = (href: string, gone: boolean) => changeLog.push({ seq: ++syncSeq, href, gone });
 // Like real servers, answer with percent-encoded hrefs (`@` -> `%40`).
@@ -60,6 +64,8 @@ beforeEach(() => {
   noEtags = false;
   bareStatus = false;
   oddSelfHref = false;
+  readOnly = false;
+  noDescription = false;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const auth = (init.headers as Record<string, string>).Authorization;
     if (auth !== "Basic " + Buffer.from("dav-user:dav-pw").toString("base64")) return new Response("", { status: 401 });
@@ -85,6 +91,7 @@ beforeEach(() => {
           `<D:response><D:href>${href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>${c.name}</D:displayname>` +
           (c.color ? `<x:calendar-color xmlns:x="http://apple.com/ns/ical/">${c.color}</x:calendar-color>` : "") +
           (c.order ? `<x:calendar-order xmlns:x="http://apple.com/ns/ical/">${c.order}</x:calendar-order>` : "") +
+          (readOnly ? `<D:current-user-privilege-set><D:privilege><D:read/></D:privilege>${href.includes("birthdays") ? "" : "<D:privilege><D:write-content/></D:privilege>"}</D:current-user-privilege-set>` : "") +
           (c.desc ? `<C:calendar-description>${c.desc}</C:calendar-description>` : "") +
           (plainServer ? "" : `<D:sync-token>http://t/${syncSeq}</D:sync-token>`) + `</D:prop></D:propstat></D:response>`).join("") +
         (birthdaysCtag === null ? "" : `<D:response><D:href>/cal/u/bday/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Birthdays</D:displayname><CS:getctag xmlns:CS="http://calendarserver.org/ns/">${birthdaysCtag}</CS:getctag></D:prop></D:propstat></D:response>`),
@@ -124,6 +131,7 @@ beforeEach(() => {
     if (init.method === "PROPPATCH") {
       const c = collections.get(path);
       if (!c) return new Response("", { status: 404 });
+      if (noDescription && body.includes("calendar-description")) return new Response("", { status: 403 });
       const set = body.split("<D:remove>")[0]!;
       const tags = [["name", "displayname"], ["color", "calendar-color"], ["order", "calendar-order"], ["desc", "calendar-description"]] as const;
       for (const [k, tag] of tags.filter(([k]) => !oxQuirks || (k !== "order" && k !== "desc"))) {
@@ -194,6 +202,25 @@ it("leaves out an event that can't be converted and keeps the others", async () 
   expect(list.map((e) => e.uid)).toEqual(["u1"]);
   expect(notFound).toHaveLength(1);
   expect((await calendarEventQuery({ accountId: "1", filter: { text: "lunch" } }, ctx)).ids).toHaveLength(1);
+});
+
+it("offers a read-only calendar as one and takes the first writable one as the default", async () => {
+  readOnly = true;
+  collections = new Map([["/cal/u/birthdays/", { name: "Birthdays" }], ["/cal/u/work/", { name: "Work" }]]);
+  const { list } = await calendarGet({ accountId: "1" }, plainCtx());
+  expect(list.map((c) => [c.name, c.isDefault, c.myRights.mayWriteAll, c.myRights.mayDelete])).toEqual([
+    ["Birthdays", false, false, false],
+    ["Work", true, true, true],
+  ]);
+  const res = await calendarEventSet({ accountId: "1", create: { n: { uid: "new", title: "T", start: "2026-10-05T10:00:00", timeZone: "Etc/UTC", duration: "PT1H" } } }, plainCtx());
+  expect(res.notCreated).toBeNull();
+  expect(store.has("/cal/u/work/new.ics")).toBe(true);
+});
+
+it("pages events by anchor", async () => {
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2"), etag: `"9"` });
+  const { ids } = await calendarEventQuery({ accountId: "1" }, plainCtx());
+  expect(await calendarEventQuery({ accountId: "1", anchor: ids[0]!, anchorOffset: 1, limit: 5 }, plainCtx())).toMatchObject({ position: 1, total: 2, ids: [ids[1]] });
 });
 
 it("filters by uid and refuses filters it can't evaluate", async () => {
@@ -483,6 +510,14 @@ it("reports what a server kept when it drops description and order", async () =>
   const upd = await calendarSet({ accountId: "1", update: { [id]: { name: "Neu", sortOrder: 3 } } }, ctx);
   expect(upd.updated![id]).toEqual({ sortOrder: 1 });
   expect((await calendarGet({ accountId: "1" }, ctx)).list[1]).toMatchObject({ name: "Neu" });
+});
+
+it("reports a calendar as created when only its description is refused", async () => {
+  noDescription = true;
+  const res = await calendarSet({ accountId: "1", create: { n: { name: "Team", description: "Everyone" } } }, plainCtx());
+  expect(res.notCreated).toBeNull();
+  expect(res.created!.n).toMatchObject({ description: null });
+  expect([...collections.values()].map((c) => c.name)).toEqual(["Work", "Team"]);
 });
 
 it("keeps the calendar server's answer out of a refused PROPPATCH's error", async () => {

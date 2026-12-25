@@ -159,6 +159,27 @@ it("coalesces bursts into one sync and publishes a StateChange to open streams o
   expect(store.cursor(email)).toBe("12");
   expect(push.counters.changesPublished).toBe(1);
 });
+it("announces mail that Email/changes saw before the push for it", async () => {
+  const { mail, push, advance } = await setup();
+  await push.sync(email);
+  const { Email: before } = await mail.states();
+  const notified = vi.spyOn(mail.subscriptions, "publish");
+  const added = (id: string, message: string) => ({
+    id,
+    messagesAdded: [{ message: { id: message, threadId: "t" + message, labelIds: ["INBOX"] } }],
+  });
+  advance([added("11", "a")]);
+  await push.sync(email);
+  expect(notified).toHaveBeenCalledTimes(1);
+
+  // The client reads from its older state: "a" was announced, "b" is new to the account.
+  advance([added("11", "a"), added("12", "b")]);
+  const changes = (await mail.methods()["Email/changes"]!({ accountId: mail.accountId, sinceState: before })) as { created: string[] };
+  expect(changes.created).toEqual(["m_a", "m_b"]);
+  expect(await mail.pushSync()).toMatchObject({ delivered: 1 });
+  mail.pushPublished();
+  expect(await mail.pushSync()).toMatchObject({ delivered: 0 });
+});
 it("announces a change again when it could not be published the first time, then not once more", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
   const { mail, push, get, fakeReply, advance } = await setup();

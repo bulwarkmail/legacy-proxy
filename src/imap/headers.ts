@@ -46,29 +46,42 @@ export function findHeaders(headers: ParsedHeader[], name: string): ParsedHeader
 // elided when it separates two encoded-words, per §6.2.
 export function decodeWords(s: string): string {
   const ENCODED = /=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g;
+  const RUN = /(?:=\?[^?]+\?[BbQq]\?[^?]*\?=)+/g;
   // First pass: collapse whitespace between back-to-back encoded words.
   s = s.replace(/(\?=)\s+(=\?)/g, "$1$2");
-  return s.replace(ENCODED, (_m, charset: string, enc: string, text: string) => {
-    try {
-      let bytes: Buffer;
-      if (enc.toUpperCase() === "B") {
-        bytes = Buffer.from(text, "base64");
+  return s.replace(RUN, (run) => {
+    // Neighbouring words of one charset are decoded as one: some senders cut
+    // a long text in the middle of a character.
+    const parts: { charset: string; raw: string; bytes: Buffer[] }[] = [];
+    for (const [raw, charset, enc, text] of run.matchAll(ENCODED)) {
+      const bytes = wordBytes(enc!, text!);
+      const last = parts[parts.length - 1];
+      if (last && last.charset.toLowerCase() === charset!.toLowerCase()) {
+        last.raw += raw;
+        last.bytes.push(bytes);
       } else {
-        // Q: underscores → space, =XX → byte
-        const replaced = text
-          .replace(/_/g, " ")
-          .replace(/=([0-9A-Fa-f]{2})/g, (_x, hex: string) =>
-            String.fromCharCode(parseInt(hex, 16)),
-          );
-        bytes = Buffer.from(
-          [...replaced].map((ch) => ch.charCodeAt(0)),
-        );
+        parts.push({ charset: charset!, raw, bytes: [bytes] });
       }
-      return new TextDecoder(charset, { fatal: false }).decode(bytes);
-    } catch {
-      return _m;
     }
+    return parts
+      .map((p) => {
+        try {
+          return new TextDecoder(p.charset, { fatal: false }).decode(Buffer.concat(p.bytes));
+        } catch {
+          return p.raw;
+        }
+      })
+      .join("");
   });
+}
+
+function wordBytes(enc: string, text: string): Buffer {
+  if (enc.toUpperCase() === "B") return Buffer.from(text, "base64");
+  // Q: underscores → space, =XX → byte
+  const replaced = text
+    .replace(/_/g, " ")
+    .replace(/=([0-9A-Fa-f]{2})/g, (_x, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from([...replaced].map((ch) => ch.charCodeAt(0)));
 }
 
 export function asRaw(headers: ParsedHeader[], name: string): string | null {
@@ -94,7 +107,9 @@ export function asText(headers: ParsedHeader[], name: string): string | null {
 }
 
 // Parse an RFC 5322 address list: `name <addr>`, `<addr>`, `addr`, group syntax
-// `Group: addr1, addr2;`. Used for asAddresses and asGroupedAddresses.
+// `Group: addr1, addr2;`. Used for asAddresses and asGroupedAddresses. Takes the
+// value as it is in the header: a name is decoded once it is known to be one
+// (RFC 2047 §6.2), so a comma or an address in it stays part of the name.
 export function parseAddressList(value: string): { groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] } {
   const groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] = [];
   let buf: { name: string | null; addresses: { name: string | null; email: string }[] } = {
@@ -109,10 +124,10 @@ export function parseAddressList(value: string): { groups: { name: string | null
     token = "";
     if (!t) return;
     // Match `Display Name <foo@bar>` or just `foo@bar`.
-    const angle = /^(.*)<([^>]+)>\s*$/.exec(t);
+    const angle = /^(.*)<([^<>]+)>\s*$/.exec(t);
     if (angle) {
-      const name = angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1");
-      buf.addresses.push({ name: name ? decodeWords(name) : null, email: angle[2]!.trim() });
+      const name = decodeWords(angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1")).trim();
+      buf.addresses.push({ name: name || null, email: angle[2]!.trim() });
       return;
     }
     if (/@/.test(t)) buf.addresses.push({ name: null, email: t });
@@ -144,7 +159,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
     }
     if (c === ":") {
       // group prefix: token so far is the group name
-      const name = token.trim();
+      const name = decodeWords(token).trim();
       if (buf.addresses.length || buf.name) groups.push(buf);
       buf = { name: name || null, addresses: [] };
       token = "";
@@ -177,8 +192,7 @@ export function asAddresses(headers: ParsedHeader[], name: string): { name: stri
   if (matches.length === 0) return null;
   const out: { name: string | null; email: string }[] = [];
   for (const h of matches) {
-    const decoded = decodeWords(h.rawValue);
-    const parsed = parseAddressList(decoded);
+    const parsed = parseAddressList(h.rawValue);
     for (const g of parsed.groups) out.push(...g.addresses);
   }
   return out;
@@ -192,8 +206,7 @@ export function asGroupedAddresses(
   if (matches.length === 0) return null;
   const groups: { name: string | null; addresses: { name: string | null; email: string }[] }[] = [];
   for (const h of matches) {
-    const decoded = decodeWords(h.rawValue);
-    const parsed = parseAddressList(decoded);
+    const parsed = parseAddressList(h.rawValue);
     for (const g of parsed.groups) groups.push(g);
   }
   return groups;
@@ -204,7 +217,7 @@ export function asMessageIds(headers: ParsedHeader[], name: string): string[] | 
   if (matches.length === 0) return null;
   const ids: string[] = [];
   for (const h of matches) {
-    const re = /<([^>]+)>/g;
+    const re = /<([^<>]+)>/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(h.rawValue)) !== null) ids.push(m[1]!);
   }
@@ -216,7 +229,7 @@ export function asURLs(headers: ParsedHeader[], name: string): string[] | null {
   if (matches.length === 0) return null;
   const urls: string[] = [];
   for (const h of matches) {
-    const re = /<([^>]+)>/g;
+    const re = /<([^<>]+)>/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(h.rawValue)) !== null) urls.push(m[1]!.trim());
   }

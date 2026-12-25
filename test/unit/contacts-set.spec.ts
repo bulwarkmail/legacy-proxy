@@ -29,6 +29,8 @@ interface Book {
   resources: Map<string, Resource>;
   /** Reported as current-user-privilege-set when set. */
   privileges?: string[];
+  /** Answers displayname, getctag and sync-token as a server that has none: empty, in a 404 propstat. */
+  bare?: boolean;
 }
 
 const HOME = "/books/u/";
@@ -83,6 +85,13 @@ class FakeDav {
   }
 
   private bookResponse(href: string, b: Book): string {
+    if (b.bare) {
+      return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
+        <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+      </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop>
+        <D:displayname/><CS:getctag/><D:sync-token/>
+      </D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>`;
+    }
     const ctag = Array.from(b.resources.values()).map((r) => r.etag).join("");
     return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
       <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
@@ -317,6 +326,51 @@ describe("CardDAV request caching", () => {
     expect(dav.calls.filter((c) => c.method === "PROPFIND" && c.path === HOME).length).toBeGreaterThan(listsBefore);
     expect(bookId).toBeTruthy();
   });
+
+  it("reads a card back as it was just saved, created or deleted", async () => {
+    dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+    const [alice] = (await contactCardGet({ accountId: "7", ids: null }, ctx)).list;
+    const rename = (full: string) => contactCardSet({ accountId: "7", update: { [alice!.id]: { "name/full": full } } }, ctx);
+
+    expect((await rename("Alice One")).notUpdated).toBeNull();
+    const back = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    expect(back.list.map((c) => c.name?.full)).toEqual(["Alice One"]);
+    expect((await rename("Alice Two")).notUpdated).toBeNull();
+
+    const made = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } }, destroy: [alice!.id] }, ctx);
+    expect((await contactCardQuery({ accountId: "7" }, ctx)).ids).toEqual([made.created!["c"]!.id]);
+  });
+
+  it("names a book by its folder and notices changes when the server offers neither name nor ctag", async () => {
+    const href = dav.addBook("synced", "", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.bare = true;
+    const first = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(first.list.map((b) => b.name)).toEqual(["synced"]);
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).toBe(first.state);
+    dav.books.get(href)!.resources.get(href + "alice.vcf")!.etag = dav.nextEtag();
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).not.toBe(first.state);
+  });
+
+  it("answers a change made elsewhere together with the state that has it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const href = dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+      const { state } = await addressBookGet({ accountId: "7", ids: null }, ctx);
+      vi.advanceTimersByTime(10_000);
+      await contactCardGet({ accountId: "7", ids: null }, ctx);
+      const card = dav.books.get(href)!.resources.get(href + "alice.vcf")!;
+      card.data = card.data.replace("Alice Example", "Alice Elsewhere");
+      card.etag = dav.nextEtag();
+      vi.advanceTimersByTime(6_000);
+      const got = await contactCardGet({ accountId: "7", ids: null }, ctx);
+      expect(got.state).not.toBe(state);
+      expect(got.list[0]!.name?.full).toBe("Alice Elsewhere");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
@@ -324,6 +378,48 @@ async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
   const q = await contactCardQuery({ accountId: "7" }, ctx);
   return { bookId: books.list[0]!.id, cardIds: q.ids };
 }
+
+// -- ContactCard/query ----------------------------------------------------------
+
+describe("ContactCard/query", () => {
+  const vcard = (uid: string, ...lines: string[]) =>
+    ["BEGIN:VCARD", "VERSION:4.0", `UID:${uid}`, ...lines, "END:VCARD", ""].join("\r\n");
+
+  it("finds cards by uid, text and address book, and pages by anchor", async () => {
+    dav.addBook("personal", "Personal", [
+      ["1.vcf", vcard("u1", "FN:Anna Berg", "EMAIL:anna@example.test")],
+      ["2.vcf", vcard("u2", "FN:Bernd Tal", "TEL:+49 30 88-44", "NOTE:Met Anna")],
+    ]);
+    const work = dav.addBook("work", "Work", [["3.vcf", vcard("u3", "FN:Carl Tal", "ORG:Berg GmbH")]]);
+    const workId = Buffer.from(work).toString("base64url");
+    const uids = async (filter: Record<string, unknown> | null) => {
+      const { ids: found, total } = await contactCardQuery({ accountId: "7", filter }, ctx);
+      expect(total).toBe(found.length);
+      return (await contactCardGet({ accountId: "7", ids: found }, ctx)).list.map((c) => c.uid);
+    };
+
+    expect(await uids(null)).toEqual(["u1", "u2", "u3"]);
+    expect(await uids({ uid: "u2" })).toEqual(["u2"]);
+    expect(await uids({ uid: "new" })).toEqual([]);
+    expect(await uids({ text: "BERG" })).toEqual(["u1", "u3"]);
+    expect(await uids({ name: "anna" })).toEqual(["u1"]);
+    expect(await uids({ phone: "308844" })).toEqual(["u2"]);
+    expect(await uids({ inAddressBook: workId })).toEqual(["u3"]);
+    expect(await uids({ operator: "AND", conditions: [{ text: "tal" }, { text: "anna" }] })).toEqual(["u2"]);
+    expect(await uids({ operator: "OR", conditions: [{ uid: "u1" }, { inAddressBook: workId }] })).toEqual(["u1", "u3"]);
+    expect(await uids({ operator: "NOT", conditions: [{ inAddressBook: workId, text: "berg" }] })).toEqual(["u1", "u2"]);
+
+    // The page after a card, as a client reads a long list.
+    const all = (await contactCardQuery({ accountId: "7" }, ctx)).ids;
+    expect(await contactCardQuery({ accountId: "7", anchor: all[0]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 1, total: 3, ids: [all[1]] });
+    expect(await contactCardQuery({ accountId: "7", anchor: all[2]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 3, ids: [] });
+    await expect(contactCardQuery({ accountId: "7", anchor: "gone" }, ctx)).rejects.toMatchObject({ type: "anchorNotFound" });
+
+    await expect(contactCardQuery({ accountId: "7", filter: { updatedAfter: "2026-01-01T00:00:00Z" } }, ctx)).rejects.toMatchObject({
+      type: "unsupportedFilter",
+    });
+  });
+});
 
 // -- ContactCard/set ------------------------------------------------------------
 
@@ -439,10 +535,26 @@ describe("ContactCard/set", () => {
     expect(put.body).toContain("EMAIL;TYPE=work:alice+new@example.test");
     expect(put.body).toContain("NOTE:line one\\nline two");
     // Properties we don't model survive the round trip.
-    expect(put.body).toContain("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRg==");
+    expect(put.body).toContain("PHOTO:data:image/jpeg;base64,/9j/4AAQSkZJRg==");
     expect(put.body).toContain("X-CUSTOM-THING:keep me");
     expect(put.body).toContain("UID:alice-uid");
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);
+  });
+
+  it("names the properties it can't store and leaves the card as it was", async () => {
+    dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+    const { cardIds } = await ids();
+    const res = await contactCardSet(
+      {
+        accountId: "7",
+        create: { c: { name: { full: "Bob" }, version: "1.0", language: null, localizations: { de: {} }, media: { p: { kind: "photo", blobId: "b1" } } } },
+        update: { [cardIds[0]!]: { "name/full": "Al", "vendor.example:x": 1 } },
+      },
+      ctx,
+    );
+    expect(res.notCreated?.["c"]).toMatchObject({ type: "invalidProperties", properties: ["localizations", "media"] });
+    expect(res.notUpdated?.[cardIds[0]!]).toMatchObject({ type: "invalidProperties", properties: ["vendor.example:x"] });
+    expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
   });
 
   it("removes a sub-property when patched with null", async () => {

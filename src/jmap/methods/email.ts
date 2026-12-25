@@ -168,7 +168,12 @@ async function cachedSearch(
     if ((e as { code?: unknown }).code === "InvalidSearchQuery") throw unsupportedFilter((e as Error).message);
     throw e;
   }
-  const uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
+  // imapflow answers false when the server refused the SEARCH, which says
+  // nothing about what the folder holds.
+  if (!Array.isArray(searchResult)) {
+    throw new JmapError("serverUnavailable", "the mail server refused the search; try again later");
+  }
+  const uids = searchResult as number[];
   onSearched?.(uids);
   searchCache.set(cacheKey, {
     uids,
@@ -464,7 +469,7 @@ export async function emailQuery(
 
   // A client anchors on the copy it was shown, which may not be the All Mail id.
   const anchor =
-    searchScope && args.anchor !== undefined && !orderedIds.includes(args.anchor)
+    searchScope && args.anchor != null && !orderedIds.includes(args.anchor)
       ? orderedIds.find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
       : args.anchor;
   const start = resolveQueryStart(orderedIds, { ...args, anchor });
@@ -952,17 +957,24 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
+  let answered = 0;
+  let refused: JmapError | null = null;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     const cached = fromCache(t.idx, t.row);
-    if (cached) return cached;
+    if (cached) {
+      answered++;
+      return cached;
+    }
     try {
       // Unit-test contexts are built without a pool; fall back to the
       // request's own connection, which reproduces the old serial walk.
-      if (!ctx.pool) return await scanFolder(t.idx, t.row, ctx.client);
-      return await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
-        scanFolder(t.idx, t.row, client),
-      );
+      const found = ctx.pool
+        ? await ctx.pool.withConnection(ctx.account, "bulk", (client) => scanFolder(t.idx, t.row, client))
+        : await scanFolder(t.idx, t.row, ctx.client);
+      answered++;
+      return found;
     } catch (e) {
+      if (e instanceof JmapError && e.type === "serverUnavailable") refused = e;
       // A folder can disappear between LIST and SELECT (concurrent mutation),
       // and the DB may carry rows for folders the server no longer reports.
       // Skip rather than fail the whole query - pinned-mailbox queries still
@@ -974,6 +986,8 @@ async function emailQueryAccountWideFull(
       return [] as SortableHit[];
     }
   });
+  // With no folder searched there is no result, not an empty one.
+  if (refused && answered === 0) throw refused;
   const hits: SortableHit[] = perFolder.flat();
 
   const effectiveSort: SortSpec[] = sort.length
