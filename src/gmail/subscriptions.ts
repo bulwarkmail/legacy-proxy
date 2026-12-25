@@ -39,11 +39,10 @@ const obj = (x: unknown): Record<string, unknown> =>
     ? (x as Record<string, unknown>)
     : fail("invalidProperties", "Expected an object");
 
-/** RFC 8620 §7.2 view. `keys` and the verification code are never echoed back. */
+/** RFC 8620 §7.2 view. `url`, `keys` and the verification code are never echoed back. */
 const project = (sub: PushSub) => ({
   id: sub.id,
   deviceClientId: sub.device,
-  url: sub.url,
   types: sub.types,
   expires: new Date(sub.expires).toISOString(),
   verified: sub.verified,
@@ -341,6 +340,8 @@ export class GmailSubscriptions {
     return {
       "PushSubscription/get": async (a) => {
         guard();
+        if (Array.isArray(a.properties) && a.properties.some((p) => p === "url" || p === "keys"))
+          fail("forbidden", "url and keys can't be read back");
         const all = this.store.subscriptions(this.email).map(project);
         const ids = a.ids as string[] | null | undefined;
         if (ids != null && (!Array.isArray(ids) || ids.length > 100))

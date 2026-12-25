@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import type { AccountRow, PushSubscriptionRow, Store } from "../../state/store.js";
 import type { PushDispatcher } from "../../push/dispatcher.js";
 import { encodeCounterState } from "../../state/states.js";
+import { JmapError } from "../errors.js";
 import { log } from "../../util/log.js";
 import { PushTargetError, resolvePushTarget } from "../../util/pushTarget.js";
 
@@ -22,16 +23,14 @@ export interface PushCtx {
   dispatcher: PushDispatcher;
 }
 
-// We expose `id`, `deviceClientId`, `url`, `types`, `expires`, `verified`,
-// and a placeholder `keys: null`. Per spec the server MUST NOT return
-// `verificationCode` or the actual `keys` (those would defeat the
-// confidentiality of the verification dance). `verified` is reflected as
+// We expose `id`, `deviceClientId`, `types`, `expires`, `verified`, and a
+// placeholder `keys: null`. Per RFC 8620 §7.2 the server MUST NOT return
+// `url`, `verificationCode` or the actual `keys`. `verified` is reflected as
 // the boolean stored in the row.
 function projectForGet(row: PushSubscriptionRow): Record<string, unknown> {
   return {
     id: row.id,
     deviceClientId: row.deviceClientId ?? null,
-    url: row.url,
     types: row.types ?? null,
     expires: row.expires ? new Date(row.expires).toISOString() : null,
     verified: row.verified,
@@ -51,13 +50,16 @@ function pushState(store: Store, accountId: number): string {
 }
 
 export async function pushSubscriptionGet(
-  args: { ids?: string[] | null },
+  args: { ids?: string[] | null; properties?: string[] | null },
   ctx: PushCtx,
 ): Promise<{
   state: string;
   list: Record<string, unknown>[];
   notFound: string[];
 }> {
+  if (Array.isArray(args.properties) && args.properties.some((p) => p === "url" || p === "keys")) {
+    throw new JmapError("forbidden", "url and keys can't be read back");
+  }
   const all = ctx.store.listPushSubscriptions(ctx.account.id);
   if (args.ids === null || args.ids === undefined) {
     return {
