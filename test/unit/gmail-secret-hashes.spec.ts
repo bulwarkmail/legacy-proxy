@@ -89,6 +89,24 @@ describe("someone who can write the database file, without the vault key", () =>
     expect(store.refreshTokens(tokens.refreshToken, "webmail", t0 + 1000)).toBeNull();
   });
 
+  it("keeps every push subscription with the account and address it was made for", async () => {
+    const { dir, store } = await bridge();
+    const subscribe = (id: string) =>
+      store.subscribe({ id, email: ANNA, device: null, url: "https://relay.example.test/" + id, types: null, expires: Date.now() + DAY, code: "c", createdAt: 1, emailPush: null });
+    for (const id of ["kept", "moved", "readdressed", "unconfirmed"]) subscribe(id);
+    for (const id of ["kept", "moved", "readdressed"]) expect(store.verifySubscription(id, "c")).toBe(true);
+    // A changed emailPush setting is the store's own write.
+    store.updateSubscription("kept", { emailPush: { a: { filter: null, properties: ["id"] } } as never });
+    const db = raw(dir);
+    db.prepare("UPDATE gmail_push_sub SET email=? WHERE id='moved'").run(BEN);
+    db.prepare("UPDATE gmail_push_sub SET url='https://other.example.test/' WHERE id='readdressed'").run();
+    db.prepare("UPDATE gmail_push_sub SET verified=1 WHERE id='unconfirmed'").run();
+    db.prepare("INSERT INTO gmail_push_sub(id,email,url,expires,verified,created_at) VALUES ('added',?,'https://other.example.test/',?,1,1)").run(BEN, Date.now() + DAY);
+
+    expect(store.subscriptions(BEN)).toEqual([]);
+    expect(store.subscriptions(ANNA).map((s) => [s.id, s.verified])).toEqual([["kept", true]]);
+  });
+
   it("finds no plain SHA-256 of a secret in the file", async () => {
     const { dir, store } = await bridge();
     const password = store.issuePassword(ANNA);
@@ -152,4 +170,20 @@ describe("bridge passwords and sign-ins stored by earlier versions", () => {
     second.revokeToken(next!.refreshToken, "webmail");
     expect(second.authenticateToken(access)).toBeNull();
   });
+});
+
+it("push subscriptions stored by earlier versions keep working after the upgrade", async () => {
+  const { dir, key, store } = await bridge();
+  store.subscribe({ id: "s", email: ANNA, device: null, url: "https://relay.example.test/s", types: null, expires: Date.now() + DAY, code: "c", createdAt: 1, emailPush: null });
+  store.verifySubscription("s", "c");
+  store.close();
+  const old = new Database(path.join(dir, "gmail.sqlite3"));
+  old.exec("ALTER TABLE gmail_push_sub DROP COLUMN mac");
+  old.close();
+
+  for (let start = 0; start < 2; start++) {
+    const upgraded = new GmailStore(dir, key);
+    expect(upgraded.subscriptions(ANNA)).toMatchObject([{ id: "s", verified: true }]);
+    upgraded.close();
+  }
 });
