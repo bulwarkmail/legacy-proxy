@@ -1,7 +1,7 @@
 version: 2
 updates:
-  # Workflows reference actions by tag (or commit SHA with tag comment);
-  # Dependabot keeps them current.
+  # Workflows reference actions by commit SHA with the version as a comment;
+  # Dependabot keeps both current.
   - package-ecosystem: github-actions
     directory: /
     schedule:
