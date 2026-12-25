@@ -641,14 +641,24 @@ function joinPath(parent: string, leaf: string, delim: string): string {
   return parent.endsWith(delim) ? parent + leaf : parent + delim + leaf;
 }
 
+/** A folder's name as a client gives it: one level of the hierarchy, so never holding its separator. */
+function checkedLeaf(value: unknown, delim: string): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name) {
+    throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
+  }
+  if (name.includes(delim)) {
+    throw new JmapError("invalidProperties", `a folder name can't contain "${delim}" on this mail server`, {
+      properties: ["name"],
+    });
+  }
+  return name;
+}
+
 async function applyMailboxCreate(
   payload: Record<string, unknown>,
   ctx: { account: AccountRow; client: ImapFlow; store: Store },
 ): Promise<MailboxJson> {
-  const name = (payload.name as string | undefined)?.trim();
-  if (!name) {
-    throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
-  }
   const parentId = payload.parentId as string | null | undefined;
   let delim = "/";
   let parentPath = "";
@@ -667,7 +677,7 @@ async function applyMailboxCreate(
       .get(ctx.account.id) as { delim: string } | undefined;
     if (any?.delim) delim = any.delim;
   }
-  const fullPath = joinPath(parentPath, name, delim);
+  const fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
 
   // RFC 8621 §2.5: reject duplicate (parent, name). The proxy's cache was
   // refreshed at the top of mailboxSet, so a hit here means the name really
@@ -733,25 +743,13 @@ async function applyMailboxUpdate(
   const row = lookupMailboxRow(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!row) throw notFound();
 
-  // Subscription change (cheap, do it first so a later RENAME can fail without
-  // rolling this back — the alternative would be to track and revert).
-  if ("isSubscribed" in patch) {
-    const want = patch.isSubscribed === true;
-    try {
-      if (want) await ctx.client.mailboxSubscribe(row.name);
-      else await ctx.client.mailboxUnsubscribe(row.name);
-    } catch (e) {
-      throw new JmapError("serverFail", `subscribe/unsubscribe failed: ${(e as Error).message}`);
-    }
-  }
-
-  // Name or parentId change → IMAP RENAME.
-  const renameName = "name" in patch ? (patch.name as string | undefined)?.trim() : undefined;
+  // Where a name or parentId change takes the folder.
+  const delim = row.delim || "/";
+  const renameName = patch.name == null ? undefined : checkedLeaf(patch.name, delim);
   const renameParent = "parentId" in patch ? (patch.parentId as string | null | undefined) : undefined;
+  let nextPath = row.name;
   if (renameName !== undefined || renameParent !== undefined) {
-    const delim = row.delim || "/";
-    const currentLeaf = leafName(row.name, delim);
-    const nextLeaf = renameName ?? currentLeaf;
+    const nextLeaf = renameName ?? leafName(row.name, delim);
     let nextParentPath = "";
     if (renameParent !== undefined) {
       if (renameParent) {
@@ -767,27 +765,44 @@ async function applyMailboxUpdate(
       const cut = row.name.lastIndexOf(delim);
       nextParentPath = cut >= 0 ? row.name.slice(0, cut) : "";
     }
-    const nextPath = joinPath(nextParentPath, nextLeaf, delim);
-    if (nextPath !== row.name) {
-      try {
-        await ctx.client.mailboxRename(row.name, nextPath);
-      } catch (e) {
-        throw new JmapError("serverFail", `IMAP RENAME "${row.name}" -> "${nextPath}" failed: ${(e as Error).message}`);
-      }
-      // Update the cached path/parent in place. listMailboxes' upsert keeps
-      // (name, parent_id) on conflict, so without this the next Mailbox/get
-      // for our id would still see the old path.
-      let nextParentId: number | null = null;
-      if (renameParent) {
-        const parentParts = decodeMailboxIdSafe(renameParent);
-        nextParentId = parentParts.mailboxIdx;
-      } else if (renameParent === undefined) {
-        nextParentId = row.parent_id;
-      }
-      ctx.store.updateMailboxPath(ctx.account.id, row.id, nextPath, nextParentId);
-      invalidateListCache(ctx.account.id);
-      await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
+    nextPath = joinPath(nextParentPath, nextLeaf, delim);
+  }
+  // As myRights.mayRename says.
+  if (nextPath !== row.name && row.role !== null) {
+    throw new JmapError("forbidden", `the ${row.role} folder can't be renamed or moved`);
+  }
+
+  // Subscription change (cheap, do it first so a later RENAME can fail without
+  // rolling this back — the alternative would be to track and revert).
+  if ("isSubscribed" in patch) {
+    const want = patch.isSubscribed === true;
+    try {
+      if (want) await ctx.client.mailboxSubscribe(row.name);
+      else await ctx.client.mailboxUnsubscribe(row.name);
+    } catch (e) {
+      throw new JmapError("serverFail", `subscribe/unsubscribe failed: ${(e as Error).message}`);
     }
+  }
+
+  if (nextPath !== row.name) {
+    try {
+      await ctx.client.mailboxRename(row.name, nextPath);
+    } catch (e) {
+      throw new JmapError("serverFail", `IMAP RENAME "${row.name}" -> "${nextPath}" failed: ${(e as Error).message}`);
+    }
+    // Update the cached path/parent in place. listMailboxes' upsert keeps
+    // (name, parent_id) on conflict, so without this the next Mailbox/get
+    // for our id would still see the old path.
+    let nextParentId: number | null = null;
+    if (renameParent) {
+      const parentParts = decodeMailboxIdSafe(renameParent);
+      nextParentId = parentParts.mailboxIdx;
+    } else if (renameParent === undefined) {
+      nextParentId = row.parent_id;
+    }
+    ctx.store.updateMailboxPath(ctx.account.id, row.id, nextPath, nextParentId);
+    invalidateListCache(ctx.account.id);
+    await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
   }
 
   if ("sortOrder" in patch) {
@@ -817,6 +832,8 @@ async function applyMailboxDestroy(
   }
   const row = lookupMailboxRow(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!row) throw notFound();
+  // As myRights.mayDelete says.
+  if (row.role !== null) throw new JmapError("forbidden", `the ${row.role} folder can't be deleted`);
   // §2.5: refuse if the mailbox has child mailboxes — `onDestroyRemoveEmails`
   // covers messages, not the descendant tree.
   const child = ctx.store

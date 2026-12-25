@@ -179,9 +179,35 @@ describe("a script that includes another", () => {
     expect(scriptIncludes('include :personal "vacation-2";', "vacation")).toBe(false);
     expect(scriptIncludes(FILTERS, "vacation")).toBe(false);
   });
+
+  it("ends a multi-line string where the mail server does", () => {
+    const line = 'include :personal "vacation";';
+    expect(scriptIncludes(`vacation TEXT:\r\n${line}\r\n.\r\n;`, "vacation")).toBe(false);
+    expect(scriptIncludes(`vacation text: # away\r\n\u2028.\u2028\r\n${line}\r\n.\r\n;`, "vacation")).toBe(false);
+    expect(scriptIncludes(`vacation text:\r\n..\r\n.\r\n;\r\n${line}`, "vacation")).toBe(true);
+  });
+
+  it("reads a script of the largest size", () => {
+    const size = 1024 * 1024;
+    const started = Date.now();
+    for (const body of [`vacation TEXT:\n${"/* ".repeat(size / 3)}`, "/* ".repeat(size / 3), `"${'\\"'.repeat(size / 2)}`]) {
+      expect(scriptIncludes(body, "vacation")).toBe(false);
+    }
+    const spaced = `${build("filters")}${"\n".repeat(size / 8)}keep;\n`.replace('require ["include"];', "");
+    expect(includeResponder(spaced, "vacation")).toContain(RESPONDER_LINE);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
 });
 
 describe("on a server with include", () => {
+  it("switches the active script and the responder when both are asked for at once", async () => {
+    await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
+    await set({ create: { c1: { name: "more", blobId: upload(FILTERS) } } });
+    await vacation({ isEnabled: true, textBody: "Away." });
+    await Promise.all([set({ onSuccessActivateScript: await idOf("more") }), vacation({ isEnabled: false })]);
+    expect(fake.scripts.get(MASTER_NAME)).toBe(master('include :personal "more";'));
+  });
+
   it("writes no master before the responder is switched on: SETACTIVE moves the slot", async () => {
     const res = await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
     expect(res.created?.c1).toMatchObject({ name: "filters", isActive: true });

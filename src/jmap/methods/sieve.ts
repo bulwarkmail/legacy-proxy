@@ -44,6 +44,7 @@ import {
   switchResponderOn,
   type Responder,
 } from "../../sieve/vacation.js";
+import { inTurn } from "../../sieve/turns.js";
 import { changesOrCannotCalculate, resolveQueryStart, type ChangesResponse } from "./_shared.js";
 import { log } from "../../util/log.js";
 
@@ -111,25 +112,6 @@ export function scriptNameFromBlobId(store: Store, accountId: number, blobId: st
 
 function sieveState(store: Store, accountId: number): string {
   return encodeCounterState(store.getState(accountId, "sieve"));
-}
-
-// The methods below take turns per account. A listing taken between another
-// call's RENAMESCRIPT and the id following the script to its new name would
-// give that name a second id, and the id of a SieveScript never changes
-// (RFC 9661 §2.1).
-const turns = new Map<number, Promise<void>>();
-
-function inTurn<T>(accountId: number, run: () => Promise<T>): Promise<T> {
-  const result = (turns.get(accountId) ?? Promise.resolve()).then(run);
-  const done = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  turns.set(accountId, done);
-  void done.then(() => {
-    if (turns.get(accountId) === done) turns.delete(accountId);
-  });
-  return result;
 }
 
 function session<T>(ctx: SieveCtx, fn: (c: SieveClient) => Promise<T>): Promise<T> {

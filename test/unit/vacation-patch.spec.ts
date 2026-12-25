@@ -159,6 +159,12 @@ describe("VacationResponse/set as a patch", () => {
     expect(verbs().indexOf("GETSCRIPT")).toBeLessThan(verbs().indexOf("PUTSCRIPT"));
   });
 
+  it("keeps both of two changes that arrive together", async () => {
+    await set(AWAY);
+    await Promise.all([set({ subject: "Out of office" }), set({ textBody: "Back soon." })]);
+    expect(await stored()).toEqual({ id: "singleton", ...AWAY, subject: "Out of office", textBody: "Back soon." });
+  });
+
   it("starts from a blank response when the server has none", async () => {
     await set({ subject: "Away" });
     expect(await stored()).toEqual({ id: "singleton", isEnabled: false, fromDate: null, toDate: null, subject: "Away", textBody: null, htmlBody: null });

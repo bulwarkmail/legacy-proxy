@@ -145,6 +145,21 @@ describe("vacation Sieve script", () => {
     expect(s).toContain("\"Back next week.\"");
   });
 
+  it("answers with the text of the HTML body when there is no text body", () => {
+    const htmlBody =
+      "<style>p { color: red }</style><p>Ich bin bis\n Montag im B&uuml;ro &amp; danach weg.</p>" +
+      'Bei<div><div><b>Fragen</b>:<br>"Uma" &#8211; &lt;uma@example.org&gt;</div></div><ul><li>Tel. 1</li></ul>';
+    const s = generateScript({ isEnabled: true, subject: null, textBody: null, htmlBody });
+    expect(s).toContain(
+      'vacation :days 1 "Ich bin bis Montag im Büro & danach weg.\n\nBei\nFragen:\n\\"Uma\\" \u2013 <uma@example.org>\n- Tel. 1";',
+    );
+    expect(parseSieve(s).requires).toEqual(["vacation"]);
+    // VacationResponse/get still answers that there is no text body.
+    expect(s).toMatch(/^# bulwark\.text=$/m);
+    expect(generateScript({ isEnabled: true, textBody: "T", htmlBody })).toContain('vacation :days 1 "T";');
+    expect(generateScript({ isEnabled: true, htmlBody: "<img src=x>" })).toContain('"I am away.";');
+  });
+
   it("preserves subject/text/html through markers when disabled", () => {
     // The disabled script still carries the user's last-edited fields so
     // re-enabling later doesn't blank them.

@@ -834,6 +834,8 @@ export class Store {
   // can observe.
   private static readonly CHANGE_LOG_LIMIT = 1024;
   private changeLog = new Map<string, ChangeLogEntry[]>();
+  /** Per log, the highest state an entry was evicted from. */
+  private changeLogEvicted = new Map<string, number>();
 
   recordChanges(
     accountId: number,
@@ -852,7 +854,10 @@ export class Store {
     for (const id of created) buf.push({ state: newState, action: "created", id });
     for (const id of updated) buf.push({ state: newState, action: "updated", id });
     for (const id of destroyed) buf.push({ state: newState, action: "destroyed", id });
-    while (buf.length > Store.CHANGE_LOG_LIMIT) buf.shift();
+    if (buf.length > Store.CHANGE_LOG_LIMIT) {
+      const evicted = buf.splice(0, buf.length - Store.CHANGE_LOG_LIMIT);
+      this.changeLogEvicted.set(key, evicted[evicted.length - 1]!.state);
+    }
     this.changeLog.set(key, buf);
     return newState;
   }
@@ -870,6 +875,8 @@ export class Store {
     // If the oldest entry's state > sinceState + 1 then we're missing the
     // intermediate ones (got evicted). Conservative: bail.
     if (buf[0]!.state > sinceState + 1) return null;
+    // A state can have lost only some of its entries.
+    if (sinceState < (this.changeLogEvicted.get(key) ?? 0)) return null;
     return buf.filter((e) => e.state > sinceState && e.state <= currentState);
   }
 
@@ -879,6 +886,7 @@ export class Store {
   // that hides the change.
   bumpState(accountId: number, kind: string): number {
     this.changeLog.delete(`${accountId}|${kind}`);
+    this.changeLogEvicted.delete(`${accountId}|${kind}`);
     return this.nextState(accountId, kind);
   }
 
@@ -1013,10 +1021,23 @@ export class Store {
   // Update the cached path/parent for a mailbox after an IMAP RENAME. The
   // listMailboxes upsert deliberately does not touch (name, parent_id) on
   // conflict — it can't tell a rename from a name reuse — so callers that
-  // know they renamed must announce it here.
+  // know they renamed must announce it here. RENAME takes the folders below
+  // along (RFC 3501 §6.3.5), so their paths move too. A row still held under
+  // one of the new paths is of a folder that is gone.
   updateMailboxPath(accountId: number, mailboxId: number, newName: string, newParentId: number | null): void {
-    this.prep(`UPDATE mailbox SET name = ?, parent_id = ? WHERE id = ? AND account_id = ?`)
-      .run(newName, newParentId, mailboxId, accountId);
+    this.db.transaction(() => {
+      const old = this.prep(`SELECT name, delim FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(mailboxId, accountId) as { name: string; delim: string } | undefined;
+      if (!old) return;
+      this.prep(`UPDATE OR REPLACE mailbox SET name = ?, parent_id = ? WHERE id = ? AND account_id = ?`)
+        .run(newName, newParentId, mailboxId, accountId);
+      if (!old.delim) return;
+      const below = old.name + old.delim;
+      this.prep(
+        `UPDATE OR REPLACE mailbox SET name = ? || substr(name, length(?) + 1)
+         WHERE account_id = ? AND id <> ? AND substr(name, 1, length(?)) = ?`,
+      ).run(newName + old.delim, below, accountId, mailboxId, below, below);
+    })();
   }
 
   putMailboxSortOrder(accountId: number, mailboxId: number, sortOrder: number): void {
@@ -1159,13 +1180,17 @@ export class Store {
     return res.changes > 0;
   }
 
-  // Subscriptions older than ~90 days that never authenticated their
-  // verification code are abandoned client attempts; drop them so the table
-  // doesn't grow unboundedly. Active verified subs are untouched.
-  pruneStalePushSubscriptions(maxUnverifiedAgeMs: number): void {
-    const cutoff = Date.now() - maxUnverifiedAgeMs;
-    this.prep(`DELETE FROM push_subscription WHERE verified = 0 AND created_at < ?`)
-      .run(cutoff);
+  /**
+   * Deletes the account's push subscriptions that are over: expired
+   * (RFC 8620 §7.2), or never verified within `maxUnverifiedAgeMs`. Answers
+   * how many there were.
+   */
+  pruneStalePushSubscriptions(accountId: number, maxUnverifiedAgeMs: number): number {
+    const now = Date.now();
+    return this.prep(
+      `DELETE FROM push_subscription
+       WHERE account_id = ? AND (expires <= ? OR (verified = 0 AND created_at < ?))`,
+    ).run(accountId, now, now - maxUnverifiedAgeMs).changes;
   }
 
   // --- email_cache -----------------------------------------------------
@@ -1195,7 +1220,8 @@ export class Store {
 
   // Upsert semantics: a minimal row (thread scan) must never null out a full
   // row (Email/get) and vice versa, so every nullable column keeps whichever
-  // side has data — incoming value wins when non-null.
+  // side has data — incoming value wins when non-null. A row stored under
+  // another uidvalidity is of another message and keeps nothing.
   upsertEmailCacheRows(rows: EmailCacheUpsert[]): void {
     if (rows.length === 0) return;
     const stmt = this.prep(
@@ -1215,9 +1241,13 @@ export class Store {
          headers_full  = MAX(excluded.headers_full, headers_full),
          preview       = COALESCE(excluded.preview, preview)`,
     );
+    const dropOther = this.prep(
+      `DELETE FROM email_cache WHERE account_id = ? AND mailbox_id = ? AND uid = ? AND uidvalidity <> ?`,
+    );
     const now = Date.now();
     const txn = this.db.transaction((items: EmailCacheUpsert[]) => {
       for (const r of items) {
+        dropOther.run(r.accountId, r.mailboxId, r.uid, r.uidvalidity);
         stmt.run(
           r.accountId, r.mailboxId, r.uidvalidity, r.uid,
           r.threadId ?? null, r.internaldate ?? 0, r.size ?? null,

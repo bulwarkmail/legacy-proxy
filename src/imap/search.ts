@@ -1,6 +1,7 @@
 // Compile a JMAP Email/query FilterCondition (or FilterOperator tree) to an
 // imapflow SearchObject. Unsupported subtrees throw `unsupportedFilter`.
 
+import { invalidArguments } from "../jmap/errors.js";
 import { keywordToFlag } from "../mapping/flags.js";
 
 export type Filter =
@@ -101,8 +102,14 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
   const gmail = opts.dialect === "gmail";
   if (c.before) out.before = new Date(c.before);
   if (c.after) out.since = new Date(c.after);
-  if (c.minSize != null) out.larger = c.minSize - 1;
-  if (c.maxSize != null) out.smaller = c.maxSize + 1;
+  if (c.minSize != null) {
+    // LARGER 0 and below hold for every message, and imapflow leaves out a 0.
+    const minSize = checkedSize(c.minSize, "minSize");
+    if (minSize > 1) out.larger = minSize - 1;
+    else out.all = true;
+  }
+  // SMALLER 1 is as empty as SMALLER 0, which imapflow leaves out.
+  if (c.maxSize != null) out.smaller = Math.max(1, checkedSize(c.maxSize, "maxSize"));
   // System keywords ($seen/$flagged/$answered/$draft) map to dedicated IMAP
   // SEARCH criteria. Some servers (notably Dovecot) reject `KEYWORD \Seen`
   // because the special-use flags aren't keywords in their model. Custom
@@ -142,6 +149,14 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
     // server support.
   }
   return out;
+}
+
+/** A size as RFC 8621 §4.4.1 has it, an UnsignedInt, kept within the 32 bits of an IMAP number. */
+function checkedSize(value: unknown, property: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    throw invalidArguments(`${property} must be an UnsignedInt`);
+  }
+  return Math.min(value as number, 0xfffffffe);
 }
 
 function appendGmRaw(out: ImapSearch, term: string): void {
