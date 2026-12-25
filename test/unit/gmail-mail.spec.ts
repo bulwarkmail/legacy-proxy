@@ -293,6 +293,16 @@ it("matches every word of a free-text search and excludes mailboxes", () => {
   expect(() => gmailFilter({ text: "  " }, boxes)).toThrow();
   expect(() => gmailFilter({ inMailboxOtherThan: "l_TRASH" }, boxes)).toThrow();
 });
+it("searches address, subject and body fields for each word and quoted phrase", () => {
+  expect(gmailFilter({ subject: '"quarterly report"' }, labels)).toBe('subject:"quarterly report"');
+  expect(gmailFilter({ from: 'jane "Doe Ltd"' }, labels)).toBe('from:"jane" from:"Doe Ltd"');
+  expect(gmailFilter({ body: 'invoice "net 30"' }, labels)).toBe('"invoice" "net 30"');
+  // A quote without its pair separates words; a backslash is a character like any other.
+  expect(gmailFilter({ to: 'a"b\\c' }, labels)).toBe('to:"a" to:"b\\c"');
+  expect(() => gmailFilter({ subject: '""' }, labels)).toThrow();
+  const quoted = [...labels, { id: "Label_1", name: 'The "A" list', type: "user" }];
+  expect(gmailFilter({ inMailbox: "l_Label_1" }, quoted)).toBe('label:"The  A  list"');
+});
 it("rotates bridge passwords and leaves non-bridge passwords to the legacy backend", async () => {
   const { store, mail } = setup();
   await store.save(

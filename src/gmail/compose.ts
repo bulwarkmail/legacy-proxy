@@ -520,7 +520,8 @@ export class GmailCompose {
     let threadId: string | undefined;
     const parent = (input?.inReplyTo as string[] | undefined)?.at(-1);
     if (parent) {
-      const q = 'in:anywhere rfc822msgid:"' + parent.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+      // Gmail search has no escape inside a phrase; the Message-ID is compared below.
+      const q = 'in:anywhere rfc822msgid:"' + parent.replace(/"/g, " ") + '"';
       const found = await this.c.api.get<{ messages?: { id: string; threadId: string }[] }>("messages", 5, {
         q,
         maxResults: "2",

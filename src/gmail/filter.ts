@@ -42,20 +42,21 @@ const keyword = (value: unknown, labels: GmailLabel[]) => {
   // Gmail has no arbitrary JMAP keywords: absent keywords match no messages.
   return NOTHING;
 };
+/** Gmail search has no escape inside a phrase: a quote ends it, so one in the value becomes a space. */
 function phrase(value: unknown): string {
   if (typeof value !== "string" || !value || /[\r\n\x00]/.test(value))
     throw invalidArguments("Expected a search string");
-  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  return '"' + value.replace(/"/g, " ") + '"';
 }
-/** Free text matches every word (Gmail ANDs terms); a "quoted phrase" in the input stays a phrase. */
-function words(value: unknown): string {
+/** Text matches every word (Gmail ANDs terms), each in the field `prefix` names; a "quoted phrase" in the input stays a phrase. */
+function words(value: unknown, prefix = ""): string {
   if (typeof value !== "string" || /[\r\n\x00]/.test(value))
     throw invalidArguments("Expected a search string");
   const terms = (value.match(/"[^"]*"|[^\s"]+/g) ?? [])
     .map((t) => t.replace(/^"|"$/g, "").trim())
     .filter(Boolean);
   if (!terms.length) throw invalidArguments("Expected a search string");
-  return terms.map(phrase).join(" ");
+  return terms.map((term) => prefix + phrase(term)).join(" ");
 }
 /** Gmail search is token based. Unknown JMAP conditions are explicitly rejected. */
 export function gmailFilter(
@@ -114,8 +115,9 @@ export function gmailFilter(
     } else if (key === "hasKeyword") clauses.push(keyword(value, labels));
     else if (key === "notKeyword") clauses.push(`-(${keyword(value, labels)})`);
     else if (["from", "to", "cc", "bcc", "subject"].includes(key))
-      clauses.push(`${key}:${phrase(value)}`);
-    else if (key === "text") clauses.push(words(value));
+      clauses.push(words(value, `${key}:`));
+    // Gmail has no search for the body alone: like a text search, it also looks at the headers.
+    else if (key === "text" || key === "body") clauses.push(words(value));
     else if (key === "hasAttachment" && typeof value === "boolean")
       clauses.push(value ? "has:attachment" : "-has:attachment");
     else if (key === "after" || key === "before") {
