@@ -1579,7 +1579,7 @@ async function storeFlags(
   action: "set" | "add" | "remove",
   uids: number[],
   keywords: string[],
-  moving = false,
+  moving: boolean,
 ): Promise<void> {
   let flags = keywords.map(keywordToFlag);
   const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
@@ -2452,6 +2452,17 @@ async function applyEmailCopy(
   }
   const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, targetIds[0]!);
 
+  const keywords = payload.keywords ?? {};
+  const flags: string[] = [];
+  for (const kw of Object.keys(keywords)) {
+    if (keywords[kw] !== true) continue;
+    try {
+      flags.push(keywordToFlag(kw));
+    } catch (e) {
+      throw new JmapError("invalidProperties", (e as Error).message, { properties: ["keywords"] });
+    }
+  }
+
   const copied = await withMailbox<{ uid: number; uidvalidity: number } | { messageId: string | null }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
     const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
@@ -2466,18 +2477,12 @@ async function applyEmailCopy(
   });
   const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await newestUid(ctx, target, copied.messageId);
 
-  // Apply keyword changes on the new copy if requested.
-  const keywords = payload.keywords ?? {};
-  const wanted = Object.keys(keywords).filter((kw) => keywords[kw] === true);
-  if (wanted.length > 0) {
+  // Apply keyword changes on the new copy if requested. As with a create or an
+  // import, a flag the folder doesn't keep is left out: the copy is made, and
+  // a client told that it failed would make another.
+  if (flags.length > 0) {
     await withMailbox(ctx.client, target.name, async () => {
-      try {
-        await storeFlags(ctx.client, "set", [newUid], wanted);
-      } catch (e) {
-        // The copy isn't what was asked for; a retry would add another one.
-        await ctx.client.messageDelete([newUid], { uid: true });
-        throw e;
-      }
+      await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
     });
   }
 

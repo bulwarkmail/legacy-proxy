@@ -33,3 +33,30 @@ it.each([true, false])("reports what became of the original (delete refused: %s)
   const changes = await emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx);
   expect(changes).toMatchObject({ created: [f.emailId("Archive", 1)], destroyed: refused ? [] : [id] });
 });
+
+it("keeps the copy when its folder can't keep a label", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  f.folders.Archive!.permanentFlags = new Set(["\\Seen"]);
+  const id = f.add("INBOX");
+  const res = await emailCopy(
+    {
+      accountId: f.accountId,
+      fromAccountId: f.accountId,
+      create: { c: { id, mailboxIds: f.in("Archive"), keywords: { "$label:red": true } } },
+    },
+    f.ctx,
+  );
+  expect(res.created?.c).toMatchObject({ id: f.emailId("Archive", 1) });
+  expect(f.calls).toEqual(["COPY Archive"]);
+});
+
+it("refuses a keyword IMAP can't hold before it copies", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX");
+  const res = await emailCopy(
+    { accountId: f.accountId, fromAccountId: f.accountId, create: { c: { id, mailboxIds: f.in("Archive"), keywords: { "a b": true } } } },
+    f.ctx,
+  );
+  expect(res.notCreated?.c).toMatchObject({ type: "invalidProperties" });
+  expect(f.calls).toEqual([]);
+});
