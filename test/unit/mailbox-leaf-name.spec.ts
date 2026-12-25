@@ -27,6 +27,7 @@ afterEach(() => {
 
 function fakeServer(delimiter: string, paths: string[]) {
   const renames: [string, string][] = [];
+  const deletes: string[] = [];
   const folders = [...paths];
   const client = {
     list: async () =>
@@ -49,8 +50,13 @@ function fakeServer(delimiter: string, paths: string[]) {
       });
       return { path: from, newPath: to };
     },
+    mailboxDelete: async (p: string) => {
+      deletes.push(p);
+      folders.splice(folders.indexOf(p), 1);
+      return { path: p };
+    },
   };
-  return { client: client as unknown as ImapFlow, renames };
+  return { client: client as unknown as ImapFlow, renames, deletes };
 }
 
 const account = () => store.upsertAccount({ slug: "a", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
@@ -108,4 +114,25 @@ it("refuses a name that holds the server's separator, and leaves the folders as 
   expect(result.notCreated?.c1).toMatchObject(refused);
   expect(result.notUpdated?.[bills]).toMatchObject(refused);
   expect(renames).toEqual([]);
+});
+
+it("leaves a folder with a role where it is, as its rights say", async () => {
+  const acc = account();
+  const { client, renames, deletes } = fakeServer("/", ["INBOX", "Sent", "Projects"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const id = (name: string) => boxes.find((m) => m.name === name)!.id;
+  const ctx = { account: acc, client, store };
+  const accountId = String(acc.id);
+  const moved = await mailboxSet(
+    { accountId, update: { [id("Sent")]: { name: "Outgoing" }, [id("INBOX")]: { parentId: id("Projects") } } },
+    ctx,
+  );
+  expect(moved.notUpdated).toMatchObject({ [id("Sent")]: { type: "forbidden" }, [id("INBOX")]: { type: "forbidden" } });
+  const same = await mailboxSet({ accountId, update: { [id("Sent")]: { name: "Sent", parentId: null, sortOrder: 2 } } }, ctx);
+  expect(same.notUpdated).toBeNull();
+  const gone = await mailboxSet({ accountId, destroy: [id("Sent"), id("Projects")], onDestroyRemoveEmails: true }, ctx);
+  expect(gone.notDestroyed).toMatchObject({ [id("Sent")]: { type: "forbidden" } });
+  expect(gone.destroyed).toEqual([id("Projects")]);
+  expect(renames).toEqual([]);
+  expect(deletes).toEqual(["Projects"]);
 });
