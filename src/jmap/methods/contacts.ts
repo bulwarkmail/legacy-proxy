@@ -22,6 +22,7 @@ import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
+import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError, type SetError } from "./dav.js";
 
 export { applyPatch };
@@ -230,6 +231,8 @@ export async function contactCardQuery(
     accountId: string;
     filter?: CardFilter | null;
     position?: number;
+    anchor?: string;
+    anchorOffset?: number;
     limit?: number;
   },
   ctx: ContactCtx,
@@ -264,7 +267,7 @@ export async function contactCardQuery(
   }
   const ids = jobs.flatMap((job) => job.hrefs.map((h) => cardId(job.book.href, h)));
 
-  const position = Math.max(0, args.position ?? 0);
+  const position = resolveQueryStart(ids, args);
   const limit = args.limit && args.limit > 0 ? args.limit : ids.length;
   const slice = ids.slice(position, position + limit);
   return {

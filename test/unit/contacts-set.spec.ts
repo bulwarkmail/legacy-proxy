@@ -364,7 +364,7 @@ describe("ContactCard/query", () => {
   const vcard = (uid: string, ...lines: string[]) =>
     ["BEGIN:VCARD", "VERSION:4.0", `UID:${uid}`, ...lines, "END:VCARD", ""].join("\r\n");
 
-  it("finds cards by uid, text and address book, in any combination", async () => {
+  it("finds cards by uid, text and address book, and pages by anchor", async () => {
     dav.addBook("personal", "Personal", [
       ["1.vcf", vcard("u1", "FN:Anna Berg", "EMAIL:anna@example.test")],
       ["2.vcf", vcard("u2", "FN:Bernd Tal", "TEL:+49 30 88-44", "NOTE:Met Anna")],
@@ -387,6 +387,12 @@ describe("ContactCard/query", () => {
     expect(await uids({ operator: "AND", conditions: [{ text: "tal" }, { text: "anna" }] })).toEqual(["u2"]);
     expect(await uids({ operator: "OR", conditions: [{ uid: "u1" }, { inAddressBook: workId }] })).toEqual(["u1", "u3"]);
     expect(await uids({ operator: "NOT", conditions: [{ inAddressBook: workId, text: "berg" }] })).toEqual(["u1", "u2"]);
+
+    // The page after a card, as a client reads a long list.
+    const all = (await contactCardQuery({ accountId: "7" }, ctx)).ids;
+    expect(await contactCardQuery({ accountId: "7", anchor: all[0]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 1, total: 3, ids: [all[1]] });
+    expect(await contactCardQuery({ accountId: "7", anchor: all[2]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 3, ids: [] });
+    await expect(contactCardQuery({ accountId: "7", anchor: "gone" }, ctx)).rejects.toMatchObject({ type: "anchorNotFound" });
 
     await expect(contactCardQuery({ accountId: "7", filter: { updatedAfter: "2026-01-01T00:00:00Z" } }, ctx)).rejects.toMatchObject({
       type: "unsupportedFilter",

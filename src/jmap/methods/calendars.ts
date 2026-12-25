@@ -8,6 +8,7 @@ import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
 import { davOptions } from "../../carddav/client.js";
 import { eventToIcal, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
@@ -531,7 +532,7 @@ function matchesText(ev: JsEvent, key: TextKey, needle: string): boolean {
 }
 
 export async function calendarEventQuery(
-  args: { accountId: string; filter?: EventFilter; position?: number; limit?: number; timeZone?: string },
+  args: { accountId: string; filter?: EventFilter; position?: number; anchor?: string; anchorOffset?: number; limit?: number; timeZone?: string },
   ctx: CalendarCtx,
 ) {
   checkAccount(args.accountId, ctx);
@@ -539,7 +540,7 @@ export async function calendarEventQuery(
   // We don't implement `sort`: ids come back in server order, and Bulwark
   // sorts the expanded occurrences itself anyway.
   const { ids, state: s } = await queryAll(ctx, args.filter, args.timeZone);
-  const position = Math.max(0, args.position ?? 0);
+  const position = resolveQueryStart(ids, args);
   const limit = args.limit && args.limit > 0 ? args.limit : ids.length;
   return {
     accountId: args.accountId,

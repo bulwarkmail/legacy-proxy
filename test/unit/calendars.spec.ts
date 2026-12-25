@@ -196,6 +196,12 @@ it("leaves out an event that can't be converted and keeps the others", async () 
   expect((await calendarEventQuery({ accountId: "1", filter: { text: "lunch" } }, ctx)).ids).toHaveLength(1);
 });
 
+it("pages events by anchor", async () => {
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2"), etag: `"9"` });
+  const { ids } = await calendarEventQuery({ accountId: "1" }, plainCtx());
+  expect(await calendarEventQuery({ accountId: "1", anchor: ids[0]!, anchorOffset: 1, limit: 5 }, plainCtx())).toMatchObject({ position: 1, total: 2, ids: [ids[1]] });
+});
+
 it("filters by uid and refuses filters it can't evaluate", async () => {
   const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
   const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };
