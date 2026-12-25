@@ -39,3 +39,23 @@ it("still moves a message to Junk where the folder can't keep $junk", async () =
   expect(res.updated).toEqual({ [id]: null });
   expect([...f.folders.Junk!.messages[0]!.flags]).toEqual(["\\Seen"]);
 });
+
+it("moves a message with the flags spelled as the folder spells them, and clears the others", async () => {
+  const f = fakeFolders(["INBOX", "Junk"]);
+  f.folders.INBOX!.permanentFlags = new Set(["\\Seen", "$junk"]);
+  const spelled = f.add("INBOX");
+  const cleared = f.add("INBOX");
+  await emailSet({ accountId: f.accountId, update: { [cleared]: { "keywords/$seen": true } } }, f.ctx);
+  const res = await emailSet(
+    {
+      accountId: f.accountId,
+      update: {
+        [spelled]: { mailboxIds: f.in("Junk"), "keywords/$junk": true },
+        [cleared]: { mailboxIds: f.in("Junk"), keywords: { "$label:red": true } },
+      },
+    },
+    f.ctx,
+  );
+  expect(res.notUpdated).toBeNull();
+  expect(f.folders.Junk!.messages.map((m) => [...m.flags])).toEqual([["$junk"], []]);
+});

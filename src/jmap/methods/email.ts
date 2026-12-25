@@ -1571,7 +1571,8 @@ async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number
  * imapflow answers false when the server refused the STORE, and leaves out
  * flags the folder doesn't keep (PERMANENTFLAGS) without a word. With a move
  * those are left out here too: "mark as spam" files the message in Junk also
- * where the folder can't keep $junk.
+ * where the folder can't keep $junk. imapflow compares flags with their case,
+ * so each goes out as the folder spells it.
  */
 async function storeFlags(
   client: ImapFlow,
@@ -1583,7 +1584,8 @@ async function storeFlags(
   let flags = keywords.map(keywordToFlag);
   const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
   if ((action !== "remove" || moving) && folder?.permanentFlags && !folder.permanentFlags.has("\\*")) {
-    const kept = new Set([...folder.permanentFlags].map((f) => f.toLowerCase()));
+    const kept = new Map([...folder.permanentFlags].map((f) => [f.toLowerCase(), f]));
+    flags = flags.map((f) => kept.get(f.toLowerCase()) ?? f);
     const refused = flags.filter((f) => !kept.has(f.toLowerCase()));
     if (refused.length > 0) {
       if (!moving) {
@@ -1592,7 +1594,8 @@ async function storeFlags(
         });
       }
       flags = flags.filter((f) => !refused.includes(f));
-      if (flags.length === 0) return;
+      // Setting none still clears the flags the message has.
+      if (flags.length === 0 && action !== "set") return;
     }
   }
   const stored =
