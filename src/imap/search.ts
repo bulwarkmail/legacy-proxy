@@ -108,7 +108,8 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
     if (minSize > 1) out.larger = minSize - 1;
     else out.all = true;
   }
-  if (c.maxSize != null) out.smaller = checkedSize(c.maxSize, "maxSize") + 1;
+  // SMALLER 1 is as empty as SMALLER 0, which imapflow leaves out.
+  if (c.maxSize != null) out.smaller = Math.max(1, checkedSize(c.maxSize, "maxSize"));
   // System keywords ($seen/$flagged/$answered/$draft) map to dedicated IMAP
   // SEARCH criteria. Some servers (notably Dovecot) reject `KEYWORD \Seen`
   // because the special-use flags aren't keywords in their model. Custom

@@ -145,6 +145,11 @@ describe("message sizes", () => {
     expect(compileFilter({ minSize: 0 })).toEqual({ all: true });
   });
 
+  it("searches below maxSize, which no message is at 0", () => {
+    expect(compileFilter({ maxSize: 5000 })).toEqual({ smaller: 5000 });
+    expect(compileFilter({ maxSize: 0 })).toEqual({ smaller: 1 });
+  });
+
   it.each(["5", -1, 1.5])("refuses %j as a size", (size) => {
     for (const property of ["minSize", "maxSize"]) {
       expect(() => compileFilter({ [property]: size } as never)).toThrow(expect.objectContaining({ type: "invalidArguments" }));
