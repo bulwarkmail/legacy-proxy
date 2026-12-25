@@ -220,6 +220,20 @@ describe("serializeVCard", () => {
     for (const line of [...lines, "TEL;TYPE=cell;PREF=1:+49 30 2"]) expect(back).toContain(line);
   });
 
+  it("keeps semicolons and quotes inside a name, company or address field", () => {
+    const [c] = parseVCards(
+      serializeVCard({
+        uid: "s",
+        name: { full: "S", components: [{ kind: "surname", value: 'O"Neil; Jr' }, { kind: "given", value: "Sam" }] },
+        organizations: { o: { name: "Smith; Sons", units: [{ name: "R&D" }] } },
+        addresses: { a: { components: [{ kind: "name", value: "Hof 1; Tor 2" }, { kind: "locality", value: "Berlin" }] } },
+      }),
+    );
+    expect(c!.name?.components).toEqual([{ kind: "surname", value: 'O"Neil; Jr' }, { kind: "given", value: "Sam" }]);
+    expect(c!.organizations).toEqual({ o1: { name: "Smith; Sons", units: [{ name: "R&D" }] } });
+    expect(c!.addresses!["a1"]).toMatchObject({ street: "Hof 1; Tor 2", locality: "Berlin" });
+  });
+
   it("derives FN from components, org, or email when no full name is given", () => {
     expect(serializeVCard({ uid: "1", name: { components: [{ kind: "given", value: "Ada" }, { kind: "surname", value: "Lovelace" }] } }))
       .toContain("FN:Ada Lovelace");

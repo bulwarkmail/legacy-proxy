@@ -170,6 +170,24 @@ function splitUnquoted(s: string, sep: string): string[] {
   return out;
 }
 
+/**
+ * The fields of a structured value, or the items of a list, still escaped: a
+ * separator after a backslash is text, and a double quote is any character.
+ */
+function splitValue(s: string, sep: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\") i++;
+    else if (s[i] === sep) {
+      out.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(s.slice(start));
+  return out;
+}
+
 function stripQuotes(s: string): string {
   return s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s;
 }
@@ -223,7 +241,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
       }
       case "N": {
         // surname;given;additional;prefix;suffix
-        const parts = splitUnquoted(p.value, ";").map(unescapeValue);
+        const parts = splitValue(p.value, ";").map(unescapeValue);
         const components: Array<{ kind: "given" | "surname" | "additional" | "prefix" | "suffix"; value: string }> = [];
         const map: Array<{ kind: "given" | "surname" | "additional" | "prefix" | "suffix"; idx: number }> = [
           { kind: "surname", idx: 0 },
@@ -281,7 +299,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
       }
       case "ORG": {
         const id = `o${++orgIdxByCount.i}`;
-        const parts = splitUnquoted(p.value, ";").map(unescapeValue).filter(Boolean);
+        const parts = splitValue(p.value, ";").map(unescapeValue).filter(Boolean);
         if (parts.length === 0) break;
         const [name, ...units] = parts;
         c.organizations = c.organizations ?? {};
@@ -305,7 +323,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
       }
       case "ADR": {
         // pobox;ext;street;locality;region;postcode;country
-        const parts = splitUnquoted(p.value, ";").map(unescapeValue);
+        const parts = splitValue(p.value, ";").map(unescapeValue);
         const id = `a${++adrIdxByCount.i}`;
         const types = (p.params["TYPE"] ?? []).map((x) => x.toLowerCase());
         const ctx: Record<string, boolean> = {};
