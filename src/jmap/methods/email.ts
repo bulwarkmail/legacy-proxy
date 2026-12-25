@@ -20,6 +20,7 @@ import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
 import { currentEmailId, rememberMove } from "../movedEmails.js";
+import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
   changesFromLog,
@@ -2335,7 +2336,7 @@ export interface EmailCopyResponse {
 export async function emailCopy(
   args: EmailCopyArgs,
   ctx: MailCtx,
-): Promise<EmailCopyResponse> {
+): Promise<EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (args.fromAccountId !== args.accountId) {
     throw new JmapError(
@@ -2365,12 +2366,19 @@ export async function emailCopy(
     }
   }
 
+  // The ids as the client gave them, and as the messages have them now.
+  const destroyed: string[] = [];
+  const destroyedNow: string[] = [];
+  const notDestroyed: Record<string, SetError> = {};
   if (args.onSuccessDestroyOriginal === true) {
-    for (const id of successfulOriginals) {
+    for (const id of new Set(successfulOriginals)) {
       try {
+        const { currentId } = locateEmail(id, ctx);
         await applyEmailDestroy(id, ctx);
-      } catch {
-        // best effort - the copy already succeeded
+        destroyed.push(id);
+        destroyedNow.push(currentId);
+      } catch (e) {
+        notDestroyed[id] = toSetError(e);
       }
     }
   }
@@ -2379,24 +2387,42 @@ export async function emailCopy(
     invalidateSearchCacheForAccount(ctx.account.id);
     ctx.store.recordChanges(ctx.account.id, "email", {
       created: Object.values(created).map((c) => c.id),
-      destroyed: args.onSuccessDestroyOriginal ? successfulOriginals : [],
+      destroyed: destroyedNow,
     });
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
-      ...(args.onSuccessDestroyOriginal ? successfulOriginals : []),
+      ...destroyedNow,
     ]);
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
 
-  return {
+  const newState = accountEmailState(ctx.store, ctx.account.id);
+  const response: EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     fromAccountId: args.fromAccountId,
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState,
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
+  if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
+    // RFC 8620 §5.4: the implicit Email/set gets a response of its own. The
+    // dispatch loop fills in the call id.
+    const implicitSet: EmailSetResponse = {
+      accountId: args.fromAccountId,
+      oldState,
+      newState,
+      created: null,
+      notCreated: null,
+      updated: null,
+      notUpdated: null,
+      destroyed: destroyed.length ? destroyed : null,
+      notDestroyed: Object.keys(notDestroyed).length ? notDestroyed : null,
+    };
+    response[SIDE_RESPONSES] = [["Email/set", implicitSet, ""] as unknown as MethodCall];
+  }
+  return response;
 }
 
 async function applyEmailCopy(
