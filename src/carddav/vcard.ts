@@ -2,10 +2,11 @@
 // Contacts (RFC 9610), and the reverse serialiser used by ContactCard/set.
 // We don't aim for full fidelity - we cover the properties webmail actually
 // displays: FN, N, EMAIL, TEL, ORG, TITLE, ADR, NOTE, URL, BDAY,
-// ANNIVERSARY, DEATHDATE, NICKNAME, KIND, MEMBER, UID, REV. Anything else is
-// passed through untouched on update.
+// ANNIVERSARY, DEATHDATE, NICKNAME, KIND, MEMBER, UID, REV, and those in
+// EXTRAS below. Anything else is passed through untouched on update.
 
 import { Buffer } from "node:buffer";
+import { isDeepStrictEqual } from "node:util";
 
 export interface JsContact {
   uid: string;
@@ -54,8 +55,33 @@ export interface JsContact {
   anniversaries?: Record<string, { kind: "birth" | "death" | "wedding" | "other"; date: string | AnniversaryDate }>;
   /** Group membership (KIND:group): map of member UID/URI → true. */
   members?: Record<string, boolean>;
+  keywords?: Record<string, boolean>;
+  media?: Record<string, ContactResource>;
+  calendars?: Record<string, ContactResource>;
+  schedulingAddresses?: Record<string, ContactResource>;
+  directories?: Record<string, ContactResource>;
+  cryptoKeys?: Record<string, ContactResource>;
+  onlineServices?: Record<string, EntryDetails & { uri?: string; service?: string; user?: string }>;
+  preferredLanguages?: Record<string, EntryDetails & { language: string }>;
+  personalInfo?: Record<string, { kind: string; value: string; level?: string }>;
+  relatedTo?: Record<string, { relation?: Record<string, boolean> }>;
+  speakToAs?: { grammaticalGender?: string; pronouns?: Record<string, EntryDetails & { pronouns: string }> };
   updated?: string;
   prodId?: string;
+}
+
+/** What an entry says besides its value. */
+interface EntryDetails {
+  contexts?: Record<string, boolean>;
+  pref?: number;
+  label?: string;
+}
+
+/** A photo, key, calendar or other resource named by a URI (data: for one inside the card). */
+export interface ContactResource extends EntryDetails {
+  kind?: string;
+  uri: string;
+  mediaType?: string;
 }
 
 /** RFC 9553 §1.5.5 date shapes a client may send for anniversaries. */
@@ -214,6 +240,242 @@ const PHONE_FEATURES: Record<string, string> = {
   pager: "pager", video: "video", textphone: "textphone", "main-number": "main-number",
 };
 
+// -- Properties kept line by line ---------------------------------------------
+//
+// An entry of these properties the client leaves as it was keeps the vCard line
+// it came from, with every parameter and group on it; only a new or changed
+// entry is written anew.
+
+interface OutLine {
+  name: string;
+  params?: Record<string, string[] | undefined>;
+  value: string;
+}
+
+interface Extra {
+  names: string[];
+  /** What the id of an entry starts with when the vCard doesn't name it. */
+  id: string;
+  /** The entries of one line, with a null key where the id is counted; none when the line can't be shown. */
+  read(p: ParsedLine): Array<[string | null, unknown]>;
+  /** The lines for these entries, null when one of them has no vCard form. */
+  write(entries: Array<[string, unknown]>): OutLine[] | null;
+}
+
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+
+function param(p: ParsedLine, name: string): string | undefined {
+  return p.params[name]?.[0] ? unescapeParam(p.params[name]![0]!) : undefined;
+}
+
+function detailsOf(p: ParsedLine): EntryDetails {
+  const types = (p.params["TYPE"] ?? []).map((t) => t.toLowerCase());
+  const contexts = { ...(types.includes("home") ? { private: true } : {}), ...(types.includes("work") ? { work: true } : {}) };
+  const label = param(p, "X-ABLABEL");
+  return { ...(Object.keys(contexts).length ? { contexts } : {}), ...prefOf(p), ...(label ? { label } : {}) };
+}
+
+function detailParams(e: EntryDetails): Record<string, string[] | undefined> {
+  return { TYPE: contextTypes(e.contexts), PREF: prefParam(e.pref), "X-ABLABEL": e.label ? [e.label] : undefined };
+}
+
+/** A URI goes in as it is, anything else as escaped text. */
+function uriOrText(v: string): string {
+  return HAS_SCHEME.test(v) ? v.replace(/[\r\n]+/g, "") : escapeValue(v);
+}
+
+/** Writes each entry on its own; null when one can't be. */
+function eachEntry<T>(write: (e: T, key: string) => OutLine | null): Extra["write"] {
+  return (entries) => {
+    const lines = entries.map(([key, e]) => (e && typeof e === "object" ? write(e as T, key) : null));
+    return lines.every((l) => l !== null) ? lines : null;
+  };
+}
+
+/**
+ * Resources named by a URI. `kinds` gives the JSContact kind of each vCard
+ * property, null when it has none. `strict` leaves out a value that is no URI.
+ */
+function resources(id: string, kinds: Record<string, string | null>, strict = false): Extra {
+  return {
+    names: Object.keys(kinds),
+    id,
+    read(p) {
+      const file = inlineFile(p);
+      const uri = file?.uri ?? unescapeValue(p.value).trim();
+      if (!uri || (strict && !HAS_SCHEME.test(uri))) return [];
+      const mediaType = file?.mediaType ?? param(p, "MEDIATYPE") ?? /^data:([^;,]+)/i.exec(uri)?.[1];
+      const kind = kinds[p.name];
+      return [[null, { ...(kind ? { kind } : {}), uri, ...(mediaType ? { mediaType } : {}), ...detailsOf(p) }]];
+    },
+    write: eachEntry<ContactResource>((e) => {
+      const name = Object.keys(kinds).find((n) => kinds[n] === null || kinds[n] === e.kind);
+      if (!name || typeof e.uri !== "string" || !e.uri || (strict && !HAS_SCHEME.test(e.uri))) return null;
+      const inline = /^data:/i.test(e.uri);
+      // A data: URI without a media type takes the entry's.
+      const uri = e.mediaType && /^[\w.+-]+\/[\w.+-]+$/.test(e.mediaType) ? e.uri.replace(/^data:;?(?=base64,)/i, `data:${e.mediaType};`) : e.uri;
+      return { name, params: { ...detailParams(e), MEDIATYPE: e.mediaType && !inline ? [e.mediaType] : undefined }, value: uriOrText(uri) };
+    }),
+  };
+}
+
+// RFC 6715: how EXPERTISE names the levels HOBBY and INTEREST share with JSContact.
+const EXPERTISE_LEVELS: Record<string, string> = { high: "expert", medium: "average", low: "beginner" };
+const PERSONAL_KINDS = ["hobby", "interest", "expertise"];
+
+const EXTRAS: Record<string, Extra> = {
+  keywords: {
+    names: ["CATEGORIES"],
+    id: "",
+    read: (p) => splitValue(p.value, ",").map((k) => unescapeValue(k).trim()).filter(Boolean).map((k) => [k, true]),
+    write(entries) {
+      const names = entries.map(([k]) => k.trim()).filter(Boolean);
+      return names.length ? [{ name: "CATEGORIES", value: names.map(escapeValue).join(",") }] : [];
+    },
+  },
+  media: resources("m", { PHOTO: "photo", LOGO: "logo", SOUND: "sound" }, true),
+  cryptoKeys: resources("k", { KEY: null }, true),
+  calendars: resources("c", { CALURI: "calendar", FBURL: "freeBusy" }),
+  schedulingAddresses: resources("s", { CALADRURI: null }),
+  directories: resources("d", { SOURCE: "entry", "ORG-DIRECTORY": "directory" }),
+  onlineServices: {
+    names: ["IMPP", "SOCIALPROFILE", "X-SOCIALPROFILE"],
+    id: "os",
+    read(p) {
+      const uri = unescapeValue(p.value).trim();
+      if (!uri) return [];
+      const type = p.name === "X-SOCIALPROFILE" ? (p.params["TYPE"] ?? []).find((t) => !/^(?:home|work|pref)$/i.test(t)) : undefined;
+      const service = param(p, "SERVICE-TYPE") ?? param(p, "X-SERVICE-TYPE") ?? type;
+      const user = param(p, "USERNAME") ?? param(p, "X-USER");
+      return [[null, { uri, ...(service ? { service } : {}), ...(user ? { user } : {}), ...detailsOf(p) }]];
+    },
+    write: eachEntry<NonNullable<JsContact["onlineServices"]>[string]>((e) => {
+      const value = e.uri || e.user;
+      if (typeof value !== "string") return null;
+      const web = /^https?:/i.test(value);
+      const params = { ...detailParams(e), [web ? "SERVICE-TYPE" : "X-SERVICE-TYPE"]: e.service ? [e.service] : undefined, USERNAME: e.user ? [e.user] : undefined };
+      return { name: web ? "SOCIALPROFILE" : "IMPP", params, value: uriOrText(value) };
+    }),
+  },
+  preferredLanguages: {
+    names: ["LANG"],
+    id: "l",
+    read: (p) => (p.value.trim() ? [[null, { language: unescapeValue(p.value).trim(), ...detailsOf(p) }]] : []),
+    write: eachEntry<EntryDetails & { language?: string }>((e) =>
+      e.language ? { name: "LANG", params: detailParams(e), value: escapeValue(e.language) } : null,
+    ),
+  },
+  personalInfo: {
+    names: PERSONAL_KINDS.map((k) => k.toUpperCase()),
+    id: "i",
+    read(p) {
+      const said = param(p, "LEVEL")?.toLowerCase();
+      const level = Object.keys(EXPERTISE_LEVELS).find((l) => l === said || EXPERTISE_LEVELS[l] === said);
+      const value = unescapeValue(p.value).trim();
+      return value ? [[null, { kind: p.name.toLowerCase(), value, ...(level ? { level } : {}) }]] : [];
+    },
+    write: eachEntry<{ kind?: string; value?: string; level?: string }>((e) => {
+      if (!e.kind || !PERSONAL_KINDS.includes(e.kind) || !e.value) return null;
+      const level = e.level && Object.hasOwn(EXPERTISE_LEVELS, e.level) ? (e.kind === "expertise" ? EXPERTISE_LEVELS[e.level]! : e.level) : undefined;
+      return { name: e.kind.toUpperCase(), params: { LEVEL: level ? [level] : undefined }, value: escapeValue(e.value) };
+    }),
+  },
+  relatedTo: {
+    names: ["RELATED"],
+    id: "",
+    read(p) {
+      const who = unescapeValue(p.value).trim();
+      const types = (p.params["TYPE"] ?? []).map((t) => t.toLowerCase());
+      return who ? [[who, types.length ? { relation: Object.fromEntries(types.map((t) => [t, true])) } : {}]] : [];
+    },
+    write: eachEntry<{ relation?: Record<string, boolean> }>((e, who) => {
+      const types = Object.entries(e.relation ?? {}).filter(([, on]) => on).map(([t]) => t);
+      return { name: "RELATED", params: { VALUE: HAS_SCHEME.test(who) ? undefined : ["text"], TYPE: types }, value: uriOrText(who) };
+    }),
+  },
+  // Its entries are "grammaticalGender" and "pronouns/<id>".
+  speakToAs: {
+    names: ["GRAMGENDER", "PRONOUNS"],
+    id: "pronouns/p",
+    read(p) {
+      const value = unescapeValue(p.value).trim();
+      if (!value) return [];
+      return p.name === "GRAMGENDER" ? [["grammaticalGender", value.toLowerCase()]] : [[null, { pronouns: value, ...detailsOf(p) }]];
+    },
+    write(entries) {
+      const lines = entries.map(([key, e]): OutLine | null => {
+        if (key === "grammaticalGender") return typeof e === "string" ? { name: "GRAMGENDER", value: escapeValue(e) } : null;
+        const { pronouns, ...rest } = e as EntryDetails & { pronouns?: string };
+        return pronouns ? { name: "PRONOUNS", params: detailParams(rest), value: escapeValue(pronouns) } : null;
+      });
+      return lines.every((l) => l !== null) ? lines : null;
+    },
+  },
+};
+const EXTRA_BY_NAME = new Map(Object.entries(EXTRAS).flatMap(([prop, x]) => x.names.map((n) => [n, prop] as const)));
+
+interface ExtraLine {
+  prop: string;
+  entries: Array<[string, unknown]>;
+}
+
+/** Reads the lines of one card in order, so that an entry gets the same id each time. */
+function extraReader(): (p: ParsedLine) => ExtraLine | null {
+  const count: Record<string, number> = {};
+  return (p) => {
+    const prop = EXTRA_BY_NAME.get(p.name);
+    if (!prop) return null;
+    const { id, read } = EXTRAS[prop]!;
+    const entries = read(p).map(([key, v]): [string, unknown] => [key ?? `${id}${(count[prop] = (count[prop] ?? 0) + 1)}`, v]);
+    return { prop, entries };
+  };
+}
+
+function addEntry(c: Record<string, unknown>, prop: string, key: string, value: unknown): void {
+  let target = (c[prop] ??= {}) as Record<string, unknown>;
+  if (key.startsWith("pronouns/") && prop === "speakToAs") {
+    target = (target["pronouns"] ??= {}) as Record<string, unknown>;
+    key = key.slice("pronouns/".length);
+  }
+  // Two lines may relate to the same person in different ways.
+  if (prop === "relatedTo" && Object.hasOwn(target, key)) {
+    const relation = { ...(target[key] as { relation?: object }).relation, ...(value as { relation?: object }).relation };
+    target[key] = Object.keys(relation).length ? { relation } : {};
+  } else {
+    target[key] = value;
+  }
+}
+
+/** The entries of a property of EXTRAS, null when the value isn't one. */
+function entriesOf(prop: string, value: unknown): Array<[string, unknown]> | null {
+  if (value == null) return [];
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  let entries = Object.entries(value);
+  if (prop === "speakToAs") {
+    const { grammaticalGender, pronouns } = value as NonNullable<JsContact["speakToAs"]>;
+    entries = [["grammaticalGender", grammaticalGender], ...Object.entries(pronouns ?? {}).map(([k, v]): [string, unknown] => [`pronouns/${k}`, v])];
+  }
+  return entries.filter(([, v]) => v != null && v !== false && v !== "");
+}
+
+const STORED_PROPS = new Set([
+  "uid", "kind", "name", "nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries", "members",
+  // About the card itself: written anew each time, or without a use here.
+  "updated", "prodId", "created", "version",
+]);
+
+/** The properties of a card that serializeVCard has no way to write. */
+export function unstoredProps(card: Record<string, unknown>): string[] {
+  return Object.entries(card)
+    .filter(([prop, value]) => {
+      if (value == null || STORED_PROPS.has(prop)) return false;
+      if (!Object.hasOwn(EXTRAS, prop)) return typeof value !== "object" || Object.keys(value).length > 0;
+      const entries = entriesOf(prop, value);
+      return !entries || EXTRAS[prop]!.write(entries) === null;
+    })
+    .map(([prop]) => prop);
+}
+
 function toJsContact(props: ParsedLine[]): JsContact {
   const c: JsContact = { uid: "" };
   const emailIdxByCount: { i: number } = { i: 0 };
@@ -225,6 +487,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
   const linkIdxByCount: { i: number } = { i: 0 };
   const nickIdxByCount: { i: number } = { i: 0 };
   const weddingIdxByCount: { i: number } = { i: 0 };
+  const readExtra = extraReader();
 
   for (const p of props) {
     switch (p.name) {
@@ -410,6 +673,10 @@ function toJsContact(props: ParsedLine[]): JsContact {
         c.members[uri] = true;
         break;
       }
+      default: {
+        const line = readExtra(p);
+        for (const [key, value] of line?.entries ?? []) addEntry(c as unknown as Record<string, unknown>, line!.prop, key, value);
+      }
     }
   }
   if (!c.uid) {
@@ -427,9 +694,10 @@ function toJsContact(props: ParsedLine[]): JsContact {
 
 /**
  * vCard property names the JSContact projection above models. Everything
- * else in an existing card (PHOTO, X-*, IMPP, GEO, …) is opaque to us and is
- * carried over verbatim on update so we never destroy data we don't
- * understand.
+ * else in an existing card (X-*, GEO, …) is opaque to us and is carried over
+ * verbatim on update so we never destroy data we don't understand. The lines
+ * of EXTRAS are carried over too, as long as the client leaves their entries
+ * as they are.
  */
 const MANAGED_PROPS = new Set([
   "BEGIN",
@@ -570,8 +838,30 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
 
   push("REV", {}, opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z"));
 
+  const card = c as unknown as Record<string, unknown>;
+  const left = new Map(Object.keys(EXTRAS).map((prop) => [prop, entriesOf(prop, card[prop]) ?? []]));
   if (opts.preserveFrom) {
-    for (const raw of unmanagedLines(opts.preserveFrom)) lines.push(toDataUri(raw));
+    const readExtra = extraReader();
+    const old = unmanagedLines(opts.preserveFrom).map((raw) => ({ raw, line: readExtra(parseLine(raw, true)!) }));
+    // The categories are one list, whatever lines it is on.
+    const oldKeywords = new Set(old.filter((o) => o.line?.prop === "keywords").flatMap((o) => o.line!.entries.map(([k]) => k)));
+    const keywords = left.get("keywords")!;
+    const sameKeywords = keywords.length === oldKeywords.size && keywords.every(([k]) => oldKeywords.has(k));
+    for (const { raw, line } of old) {
+      if (line?.entries.length) {
+        if (line.prop === "keywords" && !sameKeywords) continue;
+        const entries = left.get(line.prop)!;
+        // Only keywords and relatedTo have keys that mean something.
+        const named = EXTRAS[line.prop]!.id === "";
+        const kept = line.entries.map(([key, value]) => entries.find(([k, v]) => (!named || k === key) && isDeepStrictEqual(v, value)));
+        if (kept.some((e) => !e)) continue;
+        left.set(line.prop, entries.filter((e) => !kept.includes(e)));
+      }
+      lines.push(toDataUri(raw));
+    }
+  }
+  for (const [prop, entries] of left) {
+    for (const l of (entries.length && EXTRAS[prop]!.write(entries)) || []) push(l.name, l.params ?? {}, l.value);
   }
 
   lines.push("END:VCARD");

@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
 import { CardDavClient, davOptions, CardDavConflict, canWriteContent, type AddressBookInfo } from "../../carddav/client.js";
-import { parseVCards, serializeVCard, type JsContact } from "../../carddav/vcard.js";
+import { parseVCards, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
@@ -322,6 +322,12 @@ function readOnlyBook(book: AddressBookInfo): SetError | null {
   return setError("forbidden", `the address book "${book.displayName}" is read-only`);
 }
 
+/** Refuses what a vCard has no place for, so that nothing is reported saved and then missing. */
+function unstored(card: Record<string, unknown>): SetError | null {
+  const props = unstoredProps(card);
+  return props.length ? setError("invalidProperties", `the address book can't store: ${props.join(", ")}`, props) : null;
+}
+
 /** Fields the server owns or that this backend cannot change post-creation. */
 const CARD_IMMUTABLE = new Set(["id", "addressBookIds", "uid"]);
 
@@ -408,6 +414,11 @@ export async function contactCardSet(
       }
       delete input["addressBookIds"];
       delete input["id"];
+      const createUnstored = unstored(input);
+      if (createUnstored) {
+        (out.notCreated ??= {})[tempId] = createUnstored;
+        continue;
+      }
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
       const card: JsContact = { ...(input as Partial<JsContact>), uid };
       const vcard = serializeVCard(card);
@@ -470,6 +481,11 @@ export async function contactCardSet(
       }
       const draft = current as unknown as Record<string, unknown>;
       applyPatch(draft, cleaned);
+      const updateUnstored = unstored(draft);
+      if (updateUnstored) {
+        (out.notUpdated ??= {})[id] = updateUnstored;
+        continue;
+      }
       const vcard = serializeVCard(draft as unknown as JsContact, { preserveFrom: existing.data });
       await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag });
       (out.updated ??= {})[id] = null;

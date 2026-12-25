@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseVCards, serializeVCard, fold, escapeValue, unmanagedLines } from "../../src/carddav/vcard.js";
+import { parseVCards, serializeVCard, fold, escapeValue, unmanagedLines, unstoredProps } from "../../src/carddav/vcard.js";
 
 describe("parseVCards", () => {
   it("parses a vCard 4.0 with name, email, phone, org, address", () => {
@@ -248,6 +248,57 @@ describe("serializeVCard", () => {
     const text = serializeVCard(parseVCards(stored)[0]!, { preserveFrom: stored });
     expect(text).toContain("item1.PHOTO;X-CROP=1:data:image/png;base64,iVBORw0K\r\n");
     expect(text).toContain("LOGO;VALUE=uri:https://example.test/logo.png\r\n");
+  });
+
+  it("stores photos, tags, languages, relations, links and personal details", () => {
+    const extras = {
+      keywords: { Family: true, "a, b": true },
+      media: {
+        m1: { kind: "photo", uri: "data:image/png;base64,iVBORw0K", mediaType: "image/png", pref: 1 },
+        m2: { kind: "logo", uri: "https://example.test/a,b.png", mediaType: "image/png" },
+      },
+      cryptoKeys: { k1: { uri: "https://example.test/key.asc", mediaType: "application/pgp-keys" } },
+      calendars: { c1: { kind: "calendar", uri: "https://example.test/cal" }, c2: { kind: "freeBusy", uri: "https://example.test/fb" } },
+      schedulingAddresses: { s1: { uri: "mailto:x@example.test" } },
+      directories: { d1: { kind: "entry", uri: "https://example.test/x.vcf" } },
+      onlineServices: {
+        os1: { uri: "https://social.test/@x", service: "Mastodon", contexts: { private: true } },
+        os2: { uri: "xmpp:x@example.test", service: "Jabber", label: "Work; chat" },
+      },
+      preferredLanguages: { l1: { language: "de", contexts: { work: true }, pref: 2 } },
+      personalInfo: { i1: { kind: "hobby", value: "Chess, Go", level: "high" }, i2: { kind: "expertise", value: "Go", level: "low" } },
+      relatedTo: { "urn:uuid:a": { relation: { spouse: true } }, "Doe, Jane": { relation: { friend: true, colleague: true } } },
+      speakToAs: { grammaticalGender: "feminine", pronouns: { p1: { pronouns: "she/her" } } },
+    };
+    const card = { uid: "x", name: { full: "X" }, ...extras };
+    expect(unstoredProps(card)).toEqual([]);
+    expect(parseVCards(serializeVCard(card))[0]).toMatchObject(extras);
+  });
+
+  it("keeps the line of an entry that didn't change and drops the one of an entry that did", () => {
+    const stored = [
+      "BEGIN:VCARD",
+      "VERSION:4.0",
+      "UID:u",
+      "FN:U",
+      "CATEGORIES:one,two",
+      "item1.IMPP;X-SERVICE-TYPE=Jabber;X-OWN=1:xmpp:a@example.test",
+      "IMPP;X-OWN=2:xmpp:b@example.test",
+      "CATEGORIES:",
+      "END:VCARD",
+    ].join("\r\n");
+    const [c] = parseVCards(stored);
+    // The client may use ids of its own.
+    c!.onlineServices = { a: c!.onlineServices!["os1"]!, b: { uri: "xmpp:c@example.test" } };
+    const same = serializeVCard(c!, { preserveFrom: stored }).split("\r\n");
+    expect(same).toContain("item1.IMPP;X-SERVICE-TYPE=Jabber;X-OWN=1:xmpp:a@example.test");
+    expect(same).toContain("IMPP:xmpp:c@example.test");
+    expect(same.filter((l) => l.includes("IMPP"))).toHaveLength(2);
+    expect(same.filter((l) => l.startsWith("CATEGORIES"))).toEqual(["CATEGORIES:one,two", "CATEGORIES:"]);
+
+    c!.keywords = { two: true, three: true };
+    const changed = serializeVCard(c!, { preserveFrom: stored }).split("\r\n");
+    expect(changed.filter((l) => l.startsWith("CATEGORIES"))).toEqual(["CATEGORIES:", "CATEGORIES:two,three"]);
   });
 
   it("derives FN from components, org, or email when no full name is given", () => {

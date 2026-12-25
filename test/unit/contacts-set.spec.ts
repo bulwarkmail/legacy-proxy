@@ -478,6 +478,22 @@ describe("ContactCard/set", () => {
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);
   });
 
+  it("names the properties it can't store and leaves the card as it was", async () => {
+    dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+    const { cardIds } = await ids();
+    const res = await contactCardSet(
+      {
+        accountId: "7",
+        create: { c: { name: { full: "Bob" }, version: "1.0", language: null, localizations: { de: {} }, media: { p: { kind: "photo", blobId: "b1" } } } },
+        update: { [cardIds[0]!]: { "name/full": "Al", "vendor.example:x": 1 } },
+      },
+      ctx,
+    );
+    expect(res.notCreated?.["c"]).toMatchObject({ type: "invalidProperties", properties: ["localizations", "media"] });
+    expect(res.notUpdated?.[cardIds[0]!]).toMatchObject({ type: "invalidProperties", properties: ["vendor.example:x"] });
+    expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
   it("removes a sub-property when patched with null", async () => {
     dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
     const { cardIds } = await ids();
