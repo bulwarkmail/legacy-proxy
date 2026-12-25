@@ -30,7 +30,7 @@
     "@fastify/websocket": "^11.3.8",
     "better-sqlite3": "^11.5.0",
     "fastify": "^5.1.0",
-    "google-auth-library": "^11.0.2",
+    "google-auth-library": "^11.4.1",
     "imapflow": "^2.15.1",
     "libqp": "^3.0.2",
     "mailparser": "^3.15.5",
