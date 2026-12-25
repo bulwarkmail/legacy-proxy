@@ -20,9 +20,9 @@
     "test:compliance": "node scripts/run-compliance.mjs",
     "test:all": "npm run test && npm run test:integration && npm run test:compliance",
     "admin:reset-password": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/admin/reset-password.js",
-    "gmail:password": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/password.js",
-    "gmail:check": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/check.js",
-    "gmail:disconnect": "node --env-file=.env --env-file-if-exists=.env.local dist/gmail/disconnect.js"
+    "gmail:password": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/gmail/password.js",
+    "gmail:check": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/gmail/check.js",
+    "gmail:disconnect": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/gmail/disconnect.js"
   },
   "dependencies": {
     "@fastify/compress": "^9.4.2",
