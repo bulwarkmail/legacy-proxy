@@ -174,10 +174,19 @@ export async function listMailboxes(
        last_seen=excluded.last_seen, noselect=excluded.noselect
      RETURNING id`,
   );
+  // A server that couldn't count a folder this time says nothing about its mail: the last counts stay.
+  const known = new Map(
+    (store.prep(`SELECT name, total, unread FROM mailbox WHERE account_id = ?`).all(account.id) as {
+      name: string;
+      total: number;
+      unread: number;
+    }[]).map((r) => [r.name, r]),
+  );
   const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
 
   const txn = store.db.transaction((items: typeof list) => {
     for (const it of items) {
+      const last = noselect.has(it.path) ? undefined : known.get(it.path);
       const row = upsert.get(
         account.id,
         it.path,
@@ -186,8 +195,8 @@ export async function listMailboxes(
         it.specialUse ?? null,
         0,
         0,
-        it.status?.messages ?? 0,
-        it.status?.unseen ?? 0,
+        it.status?.messages ?? last?.total ?? 0,
+        it.status?.unseen ?? last?.unread ?? 0,
         it.subscribed ? 1 : 0,
         Date.now(),
         noselect.has(it.path) ? 1 : 0,
@@ -633,11 +642,12 @@ interface MailboxRowLite {
   delim: string;
   role: string | null;
   subscribed: number;
+  noselect: number;
 }
 
 function lookupMailboxRow(store: Store, accountId: number, mailboxIdx: number): MailboxRowLite | null {
   const row = store
-    .prep(`SELECT id, name, parent_id, delim, role, subscribed FROM mailbox WHERE id = ? AND account_id = ?`)
+    .prep(`SELECT id, name, parent_id, delim, role, subscribed, noselect FROM mailbox WHERE id = ? AND account_id = ?`)
     .get(mailboxIdx, accountId) as MailboxRowLite | undefined;
   return row ?? null;
 }
@@ -861,14 +871,20 @@ async function applyMailboxDestroy(
   if (child) {
     throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
   }
-  if (!removeEmails) {
-    // Best-effort emptiness check from the cached counter.
-    const cnt = ctx.store
-      .prep(`SELECT total FROM mailbox WHERE id = ?`)
-      .get(row.id) as { total: number } | undefined;
-    if (cnt && cnt.total > 0) {
-      throw new JmapError("mailboxHasEmail", "mailbox is not empty");
+  // Counted now, not taken from the list, which may not know. A folder that
+  // only holds others has no mail and can't be asked.
+  if (!removeEmails && row.noselect !== 1) {
+    let messages: number | undefined;
+    try {
+      const st = await ctx.client.status(row.name, { messages: true });
+      if (st) messages = st.messages;
+    } catch {
+      // Unknown, as when STATUS answers no.
     }
+    if (messages === undefined) {
+      throw new JmapError("serverFail", "the mail server didn't say whether the folder is empty, so it was not deleted; try again");
+    }
+    if (messages > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
   }
   try {
     await ctx.client.mailboxDelete(row.name);
