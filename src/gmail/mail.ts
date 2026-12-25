@@ -155,6 +155,12 @@ const rowProperty = (p: string): boolean =>
  * the same page from Google again.
  */
 const MESSAGE_TTL = 30 * 24 * 60 * 60_000;
+/**
+ * How long the result of a search is kept. Gmail's search index runs behind
+ * its history, so a search made right after a change can miss it although the
+ * account state already counts it.
+ */
+const SEARCH_TTL = 60_000;
 
 /**
  * What `Thread/get` keeps of a thread: its message ids and dates. Caching the
@@ -1453,10 +1459,10 @@ export class GmailMail {
           messages?: { id: string; threadId: string }[];
           nextPageToken?: string;
         }>(
-          // Keyed by account state: a listing that survives here is one
-          // no history record has touched, so it cannot go stale.
+          // Keyed by account state: a listing by label that survives here is
+          // one no history record has touched, so it cannot go stale.
           `page:${state}:${hash(listing)}:${pageSize}:${hash(cursor)}`,
-          MESSAGE_TTL,
+          listing.q ? SEARCH_TTL : MESSAGE_TTL,
           () =>
             this.api.get("messages", 5, {
               includeSpamTrash: "true",
@@ -1565,7 +1571,7 @@ export class GmailMail {
     const bins = searchesBins(args.filter);
     const references = await this.cached<{ id: string; threadId: string }[]>(
       `query:${state}:${hash(gmailQuery)}${bins ? "" : ":nobins"}`,
-      MESSAGE_TTL,
+      gmailQuery ? SEARCH_TTL : MESSAGE_TTL,
       async () => {
         const result = new Map<string, { id: string; threadId: string }>();
         let pageToken = "";

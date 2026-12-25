@@ -143,6 +143,22 @@ it("paginates exact IDs, de-duplicates pages, reverses and collapses threads, re
     type: "anchorNotFound",
   });
 });
+it("asks Gmail again for a search after a minute, and not for a folder listing", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { mail, get } = setup();
+  const listings = async (filter: unknown) => {
+    const before = get.mock.calls.length;
+    await mail.methods()["Email/query"]!({ accountId: mail.accountId, filter, limit: 2 });
+    return get.mock.calls.slice(before).filter((c) => c[0] === "messages").length;
+  };
+  const read = { operator: "AND", conditions: [{ inMailbox: "l_INBOX" }, { hasKeyword: "$seen" }] };
+  for (const filter of [{ subject: "test" }, read, { inMailbox: "l_INBOX" }])
+    expect(await listings(filter)).toBeGreaterThan(0);
+  for (const filter of [{ subject: "test" }, read]) expect(await listings(filter)).toBe(0);
+  vi.setSystemTime(Date.now() + 61_000);
+  for (const filter of [{ subject: "test" }, read]) expect(await listings(filter)).toBeGreaterThan(0);
+  expect(await listings({ inMailbox: "l_INBOX" })).toBe(0);
+});
 it("maps labels, charset, immutable part blobs, truncation and attachments", async () => {
   const get = vi.fn(async (p: any) => Buffer.from(p.body.data, "base64url"));
   const result = await mapMessage(
