@@ -30,9 +30,11 @@ export function sessionState(
   provider?: ProviderConfig,
   sieve: SieveServerCapabilities | null = null,
 ): string {
-  if (!provider?.sieve || !sieve) return `s${account.id}`;
+  // Contacts and calendars come and go when the server's settings change.
+  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}`;
+  if (!provider?.sieve || !sieve) return `s${account.id}${services}`;
   const digest = crypto.createHash("sha256").update(JSON.stringify(sieve)).digest("base64url").slice(0, 8);
-  return `s${account.id}.${digest}`;
+  return `s${account.id}${services}.${digest}`;
 }
 
 /**
@@ -40,12 +42,14 @@ export function sessionState(
  * that is not known. It fills the RFC 9661 capability, which is advertised
  * only with it: sieveExtensions lists what the server's Sieve engine
  * supports (§1.2.1), and nothing stands in for an answer it has not given.
+ * `publicUrl` is the address the caller reaches the proxy at.
  */
 export function buildSession(
   cfg: AppConfig,
   account: AccountRow,
   provider?: ProviderConfig,
   sieve: SieveServerCapabilities | null = null,
+  publicUrl: string = cfg.publicUrl,
 ) {
   const accountId = String(account.id);
   const scripts = provider?.sieve ? sieve : null;
@@ -99,10 +103,10 @@ export function buildSession(
     },
     primaryAccounts,
     username: account.username,
-    apiUrl: `${cfg.publicUrl}/jmap`,
-    downloadUrl: `${cfg.publicUrl}/jmap/download/{accountId}/{blobId}/{type}/{name}`,
-    uploadUrl: `${cfg.publicUrl}/jmap/upload/{accountId}`,
-    eventSourceUrl: `${cfg.publicUrl}/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}`,
+    apiUrl: `${publicUrl}/jmap`,
+    downloadUrl: `${publicUrl}/jmap/download/{accountId}/{blobId}/{type}/{name}`,
+    uploadUrl: `${publicUrl}/jmap/upload/{accountId}`,
+    eventSourceUrl: `${publicUrl}/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}`,
     state: sessionState(account, provider, sieve),
   };
 }

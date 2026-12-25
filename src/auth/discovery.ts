@@ -313,6 +313,11 @@ export function redirectAllowed(_from: URL, to: URL): boolean {
   return to.protocol === "https:" && !to.username && !to.password && plainHostName(to.hostname) !== null;
 }
 
+/** Where a domain publishes its Mozilla autoconfig file, in the order to try. */
+export function autoconfigUrls(domain: string): string[] {
+  return [`https://autoconfig.${domain}/mail/config-v1.1.xml`, `https://${domain}/.well-known/autoconfig/mail/config-v1.1.xml`];
+}
+
 export class ProviderDiscovery {
   private readonly deps: DiscoveryDeps;
   private readonly opts: DiscoveryOptions;
@@ -339,7 +344,7 @@ export class ProviderDiscovery {
             dnsTimeoutMs: this.opts.dnsTimeoutMs,
             maxBytes: this.opts.maxBytes,
           })),
-      now: deps.now ?? Date.now,
+      now: deps.now ?? (() => Date.now()),
     };
   }
 
@@ -427,10 +432,7 @@ export class ProviderDiscovery {
   /** The offers of one source, lazily, so a later one is only fetched when an earlier one had nothing usable. */
   private *offers(source: DiscoverySource, domain: string): Generator<Promise<Offer>> {
     if (source === "autoconfig") {
-      for (const url of [
-        `https://autoconfig.${domain}/mail/config-v1.1.xml`,
-        `https://${domain}/.well-known/autoconfig/mail/config-v1.1.xml`,
-      ]) {
+      for (const url of autoconfigUrls(domain)) {
         yield this.deps.fetchText(url).then((xml) => {
           const offer = parseAutoconfig(xml, domain);
           // An empty answer or a page that is no autoconfig file: say so, or

@@ -23,8 +23,8 @@ RUN apk upgrade --no-cache \
  && if getent group klogd >/dev/null; then delgroup klogd; fi \
  && addgroup -S -g 101 proxy \
  && adduser -S -D -H -u 100 -G proxy proxy \
- && mkdir -p /data \
- && chown -R proxy:proxy /data
+ && mkdir -p /data /run/legacy-proxy \
+ && chown -R proxy:proxy /data /run/legacy-proxy
 COPY package.json package-lock.json* ./
 # npm/corepack/yarn are dropped once the deps are installed: the runtime
 # only needs node, and they carry their own vulnerable bundled deps.
@@ -36,6 +36,7 @@ RUN apk add --no-cache --virtual .build python3 make g++ sqlite-dev \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
            /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-v* /root/.npm
 COPY --from=build /app/dist ./dist
+COPY web ./web
 USER proxy
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

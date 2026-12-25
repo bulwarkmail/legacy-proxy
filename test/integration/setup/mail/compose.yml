@@ -1,0 +1,43 @@
+# A small mail server for the setup tests: Dovecot (IMAP, ManageSieve),
+# Postfix (submission) and Radicale (contacts, calendars) at one address,
+# mail.example.test, with a certificate of a test authority. Throwaway
+# accounts: anna@example.test and ben@example.test, password "harbor-lantern-42".
+#
+# NETWORK is the Compose network of the proxy under test.
+name: setup-it-mail
+
+services:
+  host:
+    # Holds the address the others share, and the web server for Radicale.
+    image: caddy:2-alpine
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+    networks:
+      default:
+        aliases: [mail.example.test, wrong-name.example.test]
+
+  dovecot:
+    image: dovecot/dovecot:2.3.21
+    network_mode: service:host
+    volumes:
+      - ./dovecot.conf:/etc/dovecot/dovecot.conf:ro
+      - ./certs:/certs:ro
+
+  postfix:
+    build: ./postfix
+    network_mode: service:host
+    volumes:
+      - ./certs:/certs:ro
+
+  radicale:
+    image: tomsquest/docker-radicale:latest
+    network_mode: service:host
+    volumes:
+      - ./radicale.conf:/config/config:ro
+      - ./users:/config/users:ro
+
+networks:
+  default:
+    name: ${NETWORK:-bulwark_default}
+    external: true

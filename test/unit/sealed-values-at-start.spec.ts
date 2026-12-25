@@ -129,7 +129,7 @@ describe("the first start of this version", () => {
     cleanup.push(() => gmail.close());
 
     // The user stays signed in: credentials and grant open.
-    expect((await openAccountCredentials(key, proxy.getAccount(SLUG)!)).password).toBe("fake-imap-password");
+    expect(openAccountCredentials(key, proxy.getAccount(SLUG)!).password).toBe("fake-imap-password");
     expect((await gmail.load(ANNA))?.credentials.refreshToken).toBe("fake-refresh-" + ANNA);
     // And they are in the current form now, bound to their row.
     const raw = new Database(path.join(dir, "gmail.sqlite3"), { readonly: true });
@@ -182,7 +182,7 @@ describe("after the first start", () => {
     await expect(gmail.load(BEN)).rejects.toThrow(/VAULT_KEY|moved/);
     expect(opensTheOldWay(key, vaultOf(dir, BEN))).toBe(true); // left as it was, not sealed for the row
     expect(gmail.cached(BEN, "meta:v2:y")).toBeNull();
-    await expect(openAccountCredentials(key, proxy.getAccount(SLUG)!)).rejects.toThrow(/VAULT_KEY|moved/);
+    expect(() => openAccountCredentials(key, proxy.getAccount(SLUG)!)).toThrow(/VAULT_KEY|moved/);
     expect((await gmail.load(ANNA))?.credentials.refreshToken).toBe("fake-refresh-" + ANNA);
   });
 });

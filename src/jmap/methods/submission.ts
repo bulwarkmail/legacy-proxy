@@ -5,8 +5,7 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
 import { decodeEmailId } from "../../mapping/ids.js";
 import { withMailbox } from "../../imap/client.js";
-import { resolveProvider } from "../../auth/providers.js";
-import { openAccountCredentials } from "../../auth/credentials.js";
+import { storedLogin } from "../../auth/storedLogin.js";
 import { submit } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
@@ -347,11 +346,12 @@ export async function emailSubmissionSet(
 ): Promise<EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
-  const provider = resolveProvider(ctx.cfg, ctx.account.kind);
+  const login = storedLogin(ctx.cfg, ctx.account);
+  const { provider } = login;
   if (!provider.smtp) {
     throw new JmapError("forbidden", "no SMTP submission configured for this account");
   }
-  const creds = await openAccountCredentials(ctx.cfg.vaultKey, ctx.account);
+  const { creds } = login;
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
   const gmail = ctx.account.kind === "gmail";

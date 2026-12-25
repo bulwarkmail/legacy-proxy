@@ -16,6 +16,12 @@ export const corsOptions: FastifyCorsOptions = {
   maxAge: CORS_MAX_AGE,
 };
 
+/** The CORS settings for one request: none on the proxy's own page and the admin API (admin/routes.ts). */
+export const corsFor = (url: string): FastifyCorsOptions => (isAdminPath(url) ? { origin: false } : corsOptions);
+
+/** True for the page under /proxy/ and the admin API, which never answer another site. */
+export const isAdminPath = (url: string): boolean => /^\/(?:proxy|api\/admin)(?:[/?#]|$)/i.test(url);
+
 /**
  * True for a request a browser made: one with an Origin header (a page's
  * fetch or XHR) or a Sec-Fetch-* header (every request of a current browser,

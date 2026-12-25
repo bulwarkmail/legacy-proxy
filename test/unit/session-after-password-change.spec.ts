@@ -93,6 +93,11 @@ describe("what a password change and a sign-out leave working", () => {
   it("keeps a token issued before generations existed until the password changes", async () => {
     imap.users["jay@test.local"] = "old-password";
     await tokenOf("jay@test.local", "old-password");
+    // As those versions left the account.
+    const { Store } = await import("../../src/state/store.js");
+    const db = new Store(process.env.DATA_DIR!);
+    db.db.prepare("UPDATE account SET cred_gen = 0 WHERE username = 'jay@test.local'").run();
+    db.close();
     const { signSession } = await import("../../src/auth/session.js");
     const now = Math.floor(Date.now() / 1000);
     const legacy = signSession(Buffer.from(process.env.SESSION_HMAC_KEY!, "base64"), {

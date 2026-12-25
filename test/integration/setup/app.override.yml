@@ -1,0 +1,13 @@
+# compose.bulwark.yml with this checkout's proxy image and the test authority.
+services:
+  legacy-proxy:
+    pull_policy: never
+    environment:
+      NODE_EXTRA_CA_CERTS: /ca.crt
+    volumes:
+      - ./test/integration/setup/mail/certs/ca.crt:/ca.crt:ro
+  caddy:
+    # With DOMAIN set: a certificate of Caddy's own authority, no Let's Encrypt.
+    volumes:
+      - ./test/integration/setup/caddy.sh:/caddy.sh:ro
+    entrypoint: ["sh", "/caddy.sh"]

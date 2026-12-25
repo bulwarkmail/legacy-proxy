@@ -99,9 +99,10 @@ const row = (username: string) =>
   withStore(async (s) => {
     const r = s.getAccount(`generic:${username}`)!;
     return {
-      gen: r.cred_gen,
+      // How often it moved: both start at the time the row was made.
+      gen: r.cred_gen - r.created_at,
       open: !!r.cred_check_tag,
-      inRow: (await openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), r)).password,
+      inRow: openAccountCredentials(Buffer.from(process.env.VAULT_KEY!, "base64"), r).password,
       subscriptions: s.listPushSubscriptions(r.id).map((p) => p.id),
     };
   });

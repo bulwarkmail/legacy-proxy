@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { planSealedValues, sealPlace, verifyVaultKey, type SealPlace } from "../auth/credentials.js";
+import { ownerOnly } from "../util/keys.js";
 import { log } from "../util/log.js";
 import type { Database as DB, Statement } from "better-sqlite3";
 
@@ -51,6 +52,11 @@ export interface AccountRow {
   cred_check_attempts?: number;
   /** When its last attempt started (epoch ms), 0 before the first. */
   cred_check_last?: number;
+  /**
+   * 1 when the IMAP server changed since the account's mail was cached: the
+   * next sign-in finds out whether it is still the same mailbox.
+   */
+  mail_moved?: number;
 }
 
 /** Refusals of the stored credentials in a row before they are marked refused. */
@@ -304,6 +310,21 @@ CREATE TABLE IF NOT EXISTS discovered_provider (
   config   TEXT    NOT NULL,
   saved_at INTEGER NOT NULL
 );
+
+-- Since when the accounts of a provider have no server: it was taken out of
+-- the providers file, or the file isn't there. Their logins are deleted after
+-- a while (deleteOrphans).
+CREATE TABLE IF NOT EXISTS orphaned_kind (
+  kind  TEXT    PRIMARY KEY,
+  since INTEGER NOT NULL
+);
+
+-- What the proxy has to remember about itself, such as a step that is done
+-- once for a database.
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
 
 // Columns added to tables that existing databases already have.
@@ -319,35 +340,11 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "account", column: "cred_check_since", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "account", column: "cred_check_last", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account", column: "mail_moved", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_settings", column: "bcc", definition: "TEXT" },
   { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
 ];
-
-/**
- * Makes database files readable and writable by their owner only (mode 0600).
- * Where the volume refuses (a mount without POSIX modes), one warning names the
- * files and the start goes on: the mode is a second line of defence behind the
- * data directory's own permissions.
- */
-export function ownerOnly(files: string[]): void {
-  const failed: string[] = [];
-  let reason = "";
-  for (const f of files) {
-    try {
-      fs.chmodSync(f, 0o600);
-    } catch (e) {
-      failed.push(f);
-      reason ||= (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-    }
-  }
-  if (failed.length) {
-    log.warn(
-      { files: failed, reason },
-      "could not make the database readable by its owner only (mode 0600); starting anyway. Restrict access to DATA_DIR another way.",
-    );
-  }
-}
 
 /** Logged once by a start that rewrote values an earlier version stored, with their counts. */
 export const SEALED_AGAIN_MESSAGE =
@@ -378,7 +375,8 @@ function sealedValues(db: DB): {
   return {
     check,
     values: rows.flatMap((r) => [
-      { id: r.id, column: "vault", value: r.vault, place: sealPlace.account(r.slug) },
+      // Empty: the login was erased (forgetLogin).
+      ...(r.vault.length ? [{ id: r.id, column: "vault", value: r.vault, place: sealPlace.account(r.slug) }] : []),
       ...(r.cred_check_vault
         ? [{ id: r.id, column: "cred_check_vault", value: r.cred_check_vault, place: sealPlace.account(r.slug) }]
         : []),
@@ -519,15 +517,17 @@ export class Store {
     const now = Date.now();
     const before = this.getAccount(p.slug);
     const stmt = this.prep(
-      `INSERT INTO account(slug, kind, host, username, vault, created_at)
-       VALUES(?,?,?,?,?,?)
+      // A new row starts at a generation none before it under this name had, so
+      // a session of a deleted one stays ended.
+      `INSERT INTO account(slug, kind, host, username, vault, created_at, cred_gen)
+       VALUES(?,?,?,?,?,?,?)
        ON CONFLICT(slug) DO UPDATE SET kind=excluded.kind, host=excluded.host,
          username=excluded.username, vault=excluded.vault,
          cred_gen = cred_gen + ?, cred_refused = 0, cred_refusals = 0, cred_first_refusal = 0,
          cred_rotated_by = CASE WHEN ? THEN ? ELSE cred_rotated_by END`,
     );
     const rotate = p.rotate ? 1 : 0;
-    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now, rotate, rotate, p.rotatedBy ?? null);
+    stmt.run(p.slug, p.kind, p.host, p.username, p.vault, now, now, rotate, rotate, p.rotatedBy ?? null);
     // Replaced credentials have nothing left to check.
     if (rotate) this.prep(`UPDATE account SET ${NO_CHECK} WHERE slug = ?`).run(p.slug);
     const row = this.prep(`SELECT * FROM account WHERE slug = ?`).get(p.slug) as AccountRow;
@@ -654,6 +654,165 @@ export class Store {
 
   getAccountById(id: number): AccountRow | undefined {
     return this.prep(`SELECT * FROM account WHERE id = ?`).get(id) as AccountRow | undefined;
+  }
+
+  /** The accounts that sign in through the provider `kind`. */
+  accountsOfKind(kind: string): AccountRow[] {
+    return this.prep(`SELECT * FROM account WHERE kind = ?`).all(kind) as AccountRow[];
+  }
+
+  /** How many accounts each provider has, and for how many of them it holds a login. */
+  accountCounts(): { kind: string; accounts: number; logins: number }[] {
+    return this.prep(`SELECT kind, count(*) AS accounts, sum(length(vault) > 0) AS logins FROM account GROUP BY kind`).all() as {
+      kind: string;
+      accounts: number;
+      logins: number;
+    }[];
+  }
+
+  /** Put the stored login of an account, and the one a check of it holds, in another sealed form. */
+  replaceVaults(accountId: number, vault: Buffer, checkVault: Buffer | null): void {
+    this.prep(`UPDATE account SET vault = ?, cred_check_vault = ? WHERE id = ?`).run(vault, checkVault, accountId);
+  }
+
+  meta(key: string): string | undefined {
+    return (this.prep(`SELECT value FROM meta WHERE key = ?`).get(key) as { value: string } | undefined)?.value;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.prep(`INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)`).run(key, value);
+  }
+
+  /**
+   * Erases the stored login of an account whose mail server is another one
+   * now. Its sessions end, as after a refused password, and nothing signs in
+   * for it. The account stays with all its owner made: identities, signatures,
+   * Sieve script ids, the order of folders and push subscriptions. What of it
+   * goes on is known at the next sign-in (settleAccount). `mailMoved`: the IMAP
+   * server is among what changed.
+   */
+  forgetLogin(accountId: number, mailMoved: boolean): void {
+    this.db.transaction(() => {
+      if (mailMoved) this.prep(`UPDATE account SET mail_moved = 1 WHERE id = ?`).run(accountId);
+      // The generation moves, which ends the sessions. The push subscriptions
+      // are not ended with it (endOldSubscriptions): it may be the same mailbox.
+      this.prep(
+        `UPDATE account SET vault = x'', cred_refused = 1, cred_refusals = 0, cred_first_refusal = 0,
+           cred_gen = cred_gen + 1, cred_rotated_by = NULL, ${NO_CHECK}
+         WHERE id = ? AND length(vault) > 0`,
+      ).run(accountId);
+    })();
+    this.credentialListener?.(accountId);
+  }
+
+  /**
+   * The one account that signs in with exactly this name and has lost its
+   * server, or undefined when there is none or more than one.
+   */
+  accountWithoutServer(username: string, isConfigured: (kind: string) => boolean): AccountRow | undefined {
+    const rows = this.prep(`SELECT * FROM account WHERE username = ?`).all(username) as AccountRow[];
+    const left = rows.filter((r) => !isConfigured(r.kind));
+    return left.length === 1 ? left[0] : undefined;
+  }
+
+  /** Give an account to another server. Its stored login was sealed for the old one and is erased. */
+  moveAccount(accountId: number, to: { slug: string; kind: string }): void {
+    this.forgetLogin(accountId, true);
+    // Its sessions were for the old name; the generation is new for the new one, as in upsertAccount.
+    this.prep(`UPDATE account SET slug = ?, kind = ?, cred_gen = ? WHERE id = ?`).run(to.slug, to.kind, Date.now(), accountId);
+  }
+
+  /** The folders with the most cached mails, for telling whether a mailbox is still the same. */
+  largestCachedFolders(accountId: number, limit: number): { id: number; name: string; uidvalidity: number }[] {
+    return this.prep(
+      `SELECT m.id, m.name, c.uidvalidity FROM email_cache c JOIN mailbox m ON m.id = c.mailbox_id
+       WHERE c.account_id = ? AND c.internaldate > 0
+       GROUP BY m.id, c.uidvalidity ORDER BY count(*) DESC LIMIT ?`,
+    ).all(accountId, limit) as { id: number; name: string; uidvalidity: number }[];
+  }
+
+  latestCachedMails(accountId: number, mailboxId: number, uidvalidity: number, limit: number): { uid: number; internaldate: number; size: number | null }[] {
+    return this.prep(
+      `SELECT uid, internaldate, size FROM email_cache
+       WHERE account_id = ? AND mailbox_id = ? AND uidvalidity = ? AND internaldate > 0 ORDER BY uid DESC LIMIT ?`,
+    ).all(accountId, mailboxId, uidvalidity, limit) as { uid: number; internaldate: number; size: number | null }[];
+  }
+
+  /**
+   * The account's server settings are settled again after forgetLogin. With
+   * `newMailbox` everything read from the mailbox before is dropped, and the
+   * folders get new ids, so no id handed out for one of the old mails can name
+   * one of the new. The order the owner gave them stays, by name. Uploads and
+   * push subscriptions go too: the devices that made them read the old mailbox.
+   * Cached parts of mails go whenever the IMAP server moved.
+   */
+  settleAccount(accountId: number, newMailbox: boolean): void {
+    this.db.transaction(() => {
+      this.prep(`DELETE FROM blob_cache WHERE account_id IN (SELECT id FROM account WHERE id = ? AND mail_moved = 1)`).run(accountId);
+      this.prep(`UPDATE account SET mail_moved = 0 WHERE id = ?`).run(accountId);
+      if (!newMailbox) return;
+      const order = this.prep(
+        `SELECT m.name, s.sort_order FROM mailbox_sort_order s JOIN mailbox m ON m.id = s.mailbox_id WHERE s.account_id = ? ORDER BY m.id`,
+      ).all(accountId) as { name: string; sort_order: number }[];
+      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
+        this.prep(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
+      }
+      for (const { name, sort_order } of order) {
+        // The rest is filled in when the folders are listed.
+        const { lastInsertRowid } = this.prep(`INSERT INTO mailbox(account_id, name) VALUES(?,?)`).run(accountId, name);
+        this.putMailboxSortOrder(accountId, Number(lastInsertRowid), sort_order);
+      }
+    })();
+    for (const kind of newMailbox ? ["email", "mailbox", "sieve", "vacation"] : ["sieve", "vacation"]) this.bumpState(accountId, kind);
+  }
+
+  /**
+   * Notes the providers whose accounts have no server now, and with `mayDelete`
+   * deletes the accounts of those that had none for `keepMs`. After more than
+   * `gapMs` without a sweep that time starts again: a proxy that was off for
+   * long gives its owner all of it to put things right. Returns every such
+   * provider.
+   */
+  sweepOrphans(
+    isConfigured: (kind: string) => boolean,
+    o: { keepMs: number; gapMs: number; mayDelete: boolean; now?: number },
+  ): { kind: string; accounts: number; deleted: boolean }[] {
+    const now = o.now ?? Date.now();
+    return this.db.transaction(() => {
+      const last = Number(this.meta("last_orphan_sweep") ?? now);
+      this.setMeta("last_orphan_sweep", String(now));
+      if (now - last > o.gapMs || now < last) this.prep(`UPDATE orphaned_kind SET since = ?`).run(now);
+      const orphans = this.accountCounts().filter(({ kind }) => !isConfigured(kind));
+      for (const { kind } of this.prep(`SELECT kind FROM orphaned_kind`).all() as { kind: string }[]) {
+        if (!orphans.some((x) => x.kind === kind)) this.prep(`DELETE FROM orphaned_kind WHERE kind = ?`).run(kind);
+      }
+      return orphans.map(({ kind, accounts }) => {
+        this.prep(`INSERT OR IGNORE INTO orphaned_kind(kind, since) VALUES(?,?)`).run(kind, now);
+        const { since } = this.prep(`SELECT since FROM orphaned_kind WHERE kind = ?`).get(kind) as { since: number };
+        const deleted = o.mayDelete && now - since >= o.keepMs;
+        if (deleted) {
+          for (const account of this.accountsOfKind(kind)) this.deleteAccount(account.id);
+          this.prep(`DELETE FROM orphaned_kind WHERE kind = ?`).run(kind);
+        }
+        return { kind, accounts, deleted };
+      });
+    })();
+  }
+
+  /**
+   * Delete an account with everything kept for it, also what its owner made:
+   * identities, signatures, folder order, push subscriptions. Only for a
+   * server an admin removed, and for accounts without one after the grace
+   * time (sweepOrphans).
+   */
+  deleteAccount(accountId: number): void {
+    this.db.transaction(() => {
+      // The tables with an account_id that don't reference the account row.
+      for (const table of ["email_cache", "mailbox_scan", "mailbox_sort_order", "state_log", "blob_cache", "upload"]) {
+        this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
+      }
+      this.db.prepare(`DELETE FROM account WHERE id = ?`).run(accountId);
+    })();
   }
 
   /** Whether any provider's account signs in with this address (in any letter case). */

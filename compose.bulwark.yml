@@ -1,0 +1,94 @@
+# Bulwark for an IMAP mail server: the webmail, the proxy and a web server that
+# puts both behind one address. Saved as compose.yml in a folder of its own:
+#
+#   echo "DOMAIN=mail.example.com" > .env
+#   docker compose up -d
+#
+# DOMAIN is a name that points to this server; the certificate comes from
+# Let's Encrypt. Without it everything runs over plain HTTP on this machine
+# only, for trying it out: http://bulwark.localhost. BIND=0.0.0.0 opens it to
+# your network, where others can then read the passwords on their way.
+#
+# Then open /proxy/ to set up the mail server and /setup for the webmail. The
+# codes for both are in `docker compose logs`.
+name: bulwark
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      # Everywhere with DOMAIN or on the address in BIND, else on this machine
+      # only: an empty address means the one set for the network below.
+      - "${BIND:-${DOMAIN:+0.0.0.0}}:80:80"
+      - "${BIND:-${DOMAIN:+0.0.0.0}}:443:443"
+      - "${BIND:-${DOMAIN:+0.0.0.0}}:443:443/udp"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+    networks:
+      default:
+        aliases:
+          # Bulwark checks each sign-in at the public address, from inside this network.
+          - ${DOMAIN:-bulwark.localhost}
+    depends_on:
+      - webmail
+      - legacy-proxy
+
+  webmail:
+    image: ghcr.io/bulwarkmail/webmail:1
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      JMAP_INTERNAL_SERVER_URL: http://legacy-proxy:8080
+      # For the setup of Bulwark releases after 1.25.1. Up to 1.25.1 they do
+      # nothing: set up the mail server at /proxy/.
+      LEGACY_PROXY_URL: http://legacy-proxy:8080
+      LEGACY_PROXY_TOKEN_FILE: /run/legacy-proxy/token
+    volumes:
+      - bulwark-data:/app/data
+      - proxy-token:/run/legacy-proxy:ro
+    depends_on:
+      # First, because it makes the token.
+      legacy-proxy:
+        condition: service_healthy
+
+  legacy-proxy:
+    image: ghcr.io/bulwarkmail/legacy-proxy:1
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: ${DOMAIN:+https://}${DOMAIN:-}
+      ADMIN_API_TOKEN_FILE: /run/legacy-proxy/token
+      # Optional, from .env: keeps the key of the stored logins out of the volume.
+      VAULT_KEY:
+      # No port is published, so only the two services above get here.
+      TRUST_PROXY: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+    volumes:
+      - proxy-data:/data
+      - proxy-token:/run/legacy-proxy
+
+configs:
+  caddyfile:
+    content: |
+      ${DOMAIN:-:80} {
+      	encode
+      	@proxy path /.well-known/jmap /jmap /jmap/* /proxy /proxy/*
+      	reverse_proxy @proxy legacy-proxy:8080
+      	reverse_proxy webmail:3000
+      }
+
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.host_binding_ipv4: 127.0.0.1
+
+volumes:
+  caddy-data:
+  bulwark-data:
+  proxy-data:
+  proxy-token:

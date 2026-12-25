@@ -139,8 +139,8 @@ describe("a sealed value copied into another row", () => {
     store.db.prepare("UPDATE account SET vault=? WHERE slug=?").run(anna.vault, "generic:ben@corp.test");
 
     const ben = store.getAccount("generic:ben@corp.test")!;
-    await expect(openAccountCredentials(key, ben)).rejects.toThrow(/VAULT_KEY|moved/);
-    expect((await openAccountCredentials(key, store.getAccount("generic:anna@corp.test")!)).password).toBe("annas-fake-password");
+    expect(() => openAccountCredentials(key, ben)).toThrow(/VAULT_KEY|moved/);
+    expect(openAccountCredentials(key, store.getAccount("generic:anna@corp.test")!).password).toBe("annas-fake-password");
   });
 
   it("keeps the parts of a place apart whatever characters an address or key holds", () => {

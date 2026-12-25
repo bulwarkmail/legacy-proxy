@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { validateProviders } from "../auth/providers.js";
+import { validateProviders, type TransportEntry } from "../auth/providers.js";
 import { parseLoginGrantSecret } from "../auth/loginGrant.js";
+import { loadKeys, writeProblem } from "./keys.js";
 
 export interface DavConfig {
   host: string;
@@ -11,6 +12,8 @@ export interface DavConfig {
   allowPlaintext?: boolean;
   /** Log in with the part of the mail login before the `@`, as on IMAP. */
   localPartLogin?: boolean;
+  /** See TransportEntry in auth/providers.ts. */
+  checked?: boolean;
   basePath?: string;
   principalPath?: string;
   /**
@@ -36,9 +39,9 @@ export interface ProviderConfig {
   // the host is loopback or `allowPlaintext` is true (see auth/providers.ts).
   // `localPartLogin`: log in with the part of the user name before the `@`
   // (set by discovery or in providers.json, see auth/providers.ts loginName).
-  imap: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
-  smtp: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean };
-  sieve: { host: string; port: number; secure?: boolean; starttls?: boolean; allowPlaintext?: boolean; localPartLogin?: boolean } | null;
+  imap: TransportEntry;
+  smtp: TransportEntry;
+  sieve: TransportEntry | null;
   carddav: DavConfig | null;
   /** Optional; omitted or null means no calendars. */
   caldav?: DavConfig | null;
@@ -66,6 +69,11 @@ export interface AppConfig {
   port: number;
   publicUrl: string;
   /**
+   * False when PUBLIC_URL is not set: clients then get the address they asked
+   * at (util/publicUrl.ts), and `publicUrl` is only the fallback.
+   */
+  publicUrlSet?: boolean;
+  /**
    * The reverse proxies (IP addresses and CIDR ranges) that may name the
    * client address in X-Forwarded-For; empty trusts no one. The login limits
    * count per client address, so behind a reverse proxy this must be set or
@@ -82,6 +90,12 @@ export interface AppConfig {
   loginGrantSecret?: Buffer;
   defaultProvider: string;
   providers: Record<string, ProviderConfig>;
+  /**
+   * The file `providers` was read from, or null when there is none: the
+   * mail servers are then the ones saved on the proxy's own page
+   * (admin/servers.ts), which replaces `providers` and `defaultProvider`.
+   */
+  providersFile?: string | null;
   /** `DISCOVERY` and `DISCOVERY_ALLOWED_HOSTS`; missing means discovery is off. */
   discovery?: DiscoveryConfig;
   /**
@@ -113,20 +127,6 @@ function pollSeconds(v: string | undefined): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n < 0) throw new Error("CALDAV_POLL_SECONDS must be a number of seconds, 0 to turn it off");
   return n === 0 ? 0 : Math.max(30, n);
-}
-
-function reqEnv(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`Missing required env: ${name}`);
-  return v;
-}
-
-function b64Key(name: string, fallback: string | null): Buffer {
-  const v = process.env[name] ?? fallback;
-  if (!v) throw new Error(`Missing key env: ${name}`);
-  const buf = Buffer.from(v, "base64");
-  if (buf.length !== 32) throw new Error(`${name} must be base64 of 32 bytes`);
-  return buf;
 }
 
 const TRUST_PROXY_HINT =
@@ -327,27 +327,62 @@ export function parseDiscoveryAllowedHosts(value: string | undefined): string[] 
   });
 }
 
+/** The mail servers in the providers file, or null when there is no such file. */
+function readProvidersFile(file: string): Record<string, ProviderConfig> | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "EISDIR") {
+      throw new Error(
+        `${file} is a folder. Docker makes one when the file to mount doesn't exist: create the file, or remove the mount and set up the mail server on the proxy's page.`,
+      );
+    }
+    throw new Error(`${file} can't be read (${code ?? (e as Error).message})`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`${file} is not valid JSON: ${(e as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${file} must hold one JSON object with a mail server per key`);
+  }
+  return parsed as Record<string, ProviderConfig>;
+}
+
 export function loadConfig(): AppConfig {
   const dataDir = process.env.DATA_DIR ?? path.join(process.cwd(), "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  const providersFile = process.env.PROVIDERS_FILE ?? path.join(process.cwd(), "providers.json");
-  let providers: Record<string, ProviderConfig> = {};
-  if (fs.existsSync(providersFile)) {
-    providers = JSON.parse(fs.readFileSync(providersFile, "utf8"));
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+  } catch (e) {
+    throw writeProblem(dataDir, e);
   }
+
+  // Where the file is mounted in the Docker image comes second, so nothing but the mount is needed.
+  const candidates = process.env.PROVIDERS_FILE
+    ? [process.env.PROVIDERS_FILE]
+    : [path.join(process.cwd(), "providers.json"), "/etc/legacy-proxy/providers.json"];
+  const providersFile = candidates.find((file) => fs.existsSync(file)) ?? candidates[0]!;
+  const fromFile = readProvidersFile(providersFile);
+  const providers = fromFile ?? {};
   validateProviders(providers);
+  const publicUrl = (process.env.PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
 
   return {
     port: Number(process.env.PORT ?? 8080),
-    publicUrl: process.env.PUBLIC_URL ?? `http://localhost:${process.env.PORT ?? 8080}`,
+    publicUrl: publicUrl || `http://localhost:${process.env.PORT ?? 8080}`,
+    publicUrlSet: publicUrl !== "",
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     dataDir,
-    vaultKey: b64Key("VAULT_KEY", null),
-    sessionHmacKey: b64Key("SESSION_HMAC_KEY", null),
+    ...loadKeys(dataDir),
     loginGrantSecret: parseLoginGrantSecret(process.env.LOGIN_GRANT_SECRET),
     defaultProvider: process.env.DEFAULT_PROVIDER ?? "generic",
     providers,
+    providersFile: fromFile ? providersFile : null,
     discovery: {
       sources: parseDiscovery(process.env.DISCOVERY),
       allowedHosts: parseDiscoveryAllowedHosts(process.env.DISCOVERY_ALLOWED_HOSTS),

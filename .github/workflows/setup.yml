@@ -1,0 +1,47 @@
+name: Setup test
+
+# The Compose file with Bulwark and the proxy, set up against a real Dovecot,
+# Postfix and Radicale (test/integration/setup/run.sh). Only when the setup,
+# the image or the Compose file change.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/admin/**"
+      - "src/util/keys.ts"
+      - "src/util/config.ts"
+      - "Dockerfile"
+      - "compose.bulwark.yml"
+      - "test/integration/setup/**"
+      - ".github/workflows/setup.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/admin/**"
+      - "src/util/keys.ts"
+      - "src/util/config.ts"
+      - "Dockerfile"
+      - "compose.bulwark.yml"
+      - "test/integration/setup/**"
+      - ".github/workflows/setup.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        domain: ["", "mail.bulwark.test"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up and use
+        run: bash test/integration/setup/run.sh
+        env:
+          DOMAIN: ${{ matrix.domain }}

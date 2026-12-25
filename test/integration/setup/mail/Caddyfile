@@ -1,0 +1,8 @@
+{
+	auto_https off
+	admin off
+}
+mail.example.test:443 {
+	tls /certs/mail.crt /certs/mail.key
+	reverse_proxy 127.0.0.1:5232
+}

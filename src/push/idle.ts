@@ -15,9 +15,7 @@
 // means a request-path connection drop never costs us push uptime.
 
 import { ImapFlow } from "imapflow";
-import type { Credentials } from "../auth/credentials.js";
-import { openAccountCredentials } from "../auth/credentials.js";
-import { resolveProvider } from "../auth/providers.js";
+import { LoginForOtherServer, storedLogin } from "../auth/storedLogin.js";
 import { isCredentialRefusal, openImap } from "../imap/client.js";
 import { nextStoredAttemptAt, type Store, type AccountRow } from "../state/store.js";
 import type { AppConfig } from "../util/config.js";
@@ -157,8 +155,8 @@ export class PushIdleManager {
   // login (which clears the mark) brings it back. Anything else is retried
   // with backoff.
   private afterFailure(account: AccountRow, worker: Worker, err: unknown): void {
-    if (err instanceof StoredCredentialsRefused) {
-      log.warn({ accountId: account.id }, "idle: stored credentials refused; stopped until the next successful login");
+    if (err instanceof StoredCredentialsRefused || err instanceof LoginForOtherServer) {
+      log.warn({ accountId: account.id, err: err.message }, "idle: stopped until the next successful login");
       void this.stop(account.id, worker);
       return;
     }
@@ -189,16 +187,20 @@ export class PushIdleManager {
     if (!current || current.cred_refused) throw new StoredCredentialsRefused();
     // After a refusal the next try waits its turn; scheduleReconnect waits for it.
     if (Date.now() < nextStoredAttemptAt(current)) throw new Error("stored credentials refused; trying again later");
-    const provider = resolveProvider(this.cfg, current.kind);
-    const creds: Credentials = await openAccountCredentials(this.cfg.vaultKey, current);
+    const login = storedLogin(this.cfg, current);
     let client: ImapFlow;
     try {
-      client = await openImap({ provider, creds });
+      client = await openImap(login);
     } catch (err) {
       if (isCredentialRefusal(err) && this.store.noteCredentialRefusal(current.id, current.cred_gen)) {
         throw new StoredCredentialsRefused();
       }
       throw err;
+    }
+    // Stopped while it was connecting: the login or the server was replaced.
+    if (worker.closing) {
+      client.logout().catch(() => {});
+      return;
     }
     if (current.cred_refusals > 0) this.store.noteCredentialSuccess(current.id);
 
@@ -249,11 +251,15 @@ export class PushIdleManager {
     // we hold it for the lifetime of the connection so IDLE never gets
     // interrupted by a mid-flight FETCH on this socket.
     const inbox = await client.mailboxOpen("INBOX");
+    if (worker.closing) {
+      client.logout().catch(() => {});
+      return;
+    }
     this.noteInbox(account.id, inbox);
 
     worker.client = client;
     worker.backoffMs = RECONNECT_MIN_MS;
-    log.info({ accountId: account.id, host: provider.imap.host }, "idle: connected");
+    log.info({ accountId: account.id, host: login.provider.imap.host }, "idle: connected");
 
     // Start the IDLE rotation. imapflow runs IDLE automatically when the
     // connection is otherwise quiet, but we explicitly cycle it before the

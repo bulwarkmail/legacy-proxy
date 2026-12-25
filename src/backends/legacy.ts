@@ -66,7 +66,7 @@ import {
 import { threadGet, threadChanges } from "../jmap/methods/threads.js";
 import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.js";
 import { resolveProvider } from "../auth/providers.js";
-import { openAccountCredentials } from "../auth/credentials.js";
+import { storedLogin } from "../auth/storedLogin.js";
 import type { MethodTable } from "../jmap/router.js";
 
 export interface LegacyContext {
@@ -81,14 +81,13 @@ type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<un
 
 // What the CalDAV-backed handlers need: the account, its provider and the
 // mail credentials (davOptions picks a separate DAV login from them).
-async function calendarCtx(c: LegacyContext, provider = resolveProvider(c.cfg, c.account.kind)): Promise<CalendarCtx> {
-  return { account: c.account, provider, creds: await openAccountCredentials(c.cfg.vaultKey, c.account) };
+async function calendarCtx(c: LegacyContext): Promise<CalendarCtx> {
+  return { account: c.account, ...storedLogin(c.cfg, c.account) };
 }
 
 // What the ManageSieve-backed handlers need.
 async function sieveCtx(c: LegacyContext): Promise<SieveCtx> {
-  const provider = resolveProvider(c.cfg, c.account.kind);
-  const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+  const { provider, creds } = storedLogin(c.cfg, c.account);
   return { account: c.account, provider, creds, store: c.store };
 }
 
@@ -98,7 +97,7 @@ async function schedulingAddresses(c: LegacyContext): Promise<string[]> {
   const provider = resolveProvider(c.cfg, c.account.kind);
   if (!calendarsAvailable(provider)) return [];
   try {
-    return await calendarUserAddresses(await calendarCtx(c, provider));
+    return await calendarUserAddresses(await calendarCtx(c));
   } catch (e) {
     log.warn({ err: (e as Error).message }, "ParticipantIdentity: could not read scheduling addresses");
     return [];
@@ -144,17 +143,14 @@ function makeMethodTable(): Record<string, Handler> {
           notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
         };
       }
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
-      return addressBookGet(a as never, { account: c.account, provider, creds });
+      return addressBookGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
     },
     "AddressBook/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return addressBookSet(a as never, { account: c.account, provider, creds });
     },
     "AddressBook/changes": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return addressBookChanges(a as never, { account: c.account, provider, creds });
     },
     "ContactCard/get": async (a, c) => {
@@ -167,8 +163,7 @@ function makeMethodTable(): Record<string, Handler> {
           notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
         };
       }
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
-      return contactCardGet(a as never, { account: c.account, provider, creds });
+      return contactCardGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
     },
     "ContactCard/query": async (a, c) => {
       const provider = resolveProvider(c.cfg, c.account.kind);
@@ -182,22 +177,18 @@ function makeMethodTable(): Record<string, Handler> {
           ids: [],
         };
       }
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
-      return contactCardQuery(a as never, { account: c.account, provider, creds });
+      return contactCardQuery(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
     },
     "ContactCard/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return contactCardSet(a as never, { account: c.account, provider, creds });
     },
     "ContactCard/changes": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return contactCardChanges(a as never, { account: c.account, provider, creds });
     },
     "ContactCard/queryChanges": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return contactCardQueryChanges(a as never, { account: c.account, provider, creds });
     },
     "Calendar/get": async (a, c) => {
@@ -210,7 +201,7 @@ function makeMethodTable(): Record<string, Handler> {
           notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
         };
       }
-      return calendarGet(a as never, await calendarCtx(c, provider));
+      return calendarGet(a as never, await calendarCtx(c));
     },
     "CalendarEvent/query": async (a, c) => calendarEventQuery(a as never, await calendarCtx(c)),
     "CalendarEvent/get": async (a, c) => calendarEventGet(a as never, await calendarCtx(c)),
@@ -307,13 +298,11 @@ function makeMethodTable(): Record<string, Handler> {
     "Identity/changes": async (a, c) =>
       identityChanges(a as never, { account: c.account, store: c.store }),
     "VacationResponse/get": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return vacationGet(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "VacationResponse/set": async (a, c) => {
-      const provider = resolveProvider(c.cfg, c.account.kind);
-      const creds = await openAccountCredentials(c.cfg.vaultKey, c.account);
+      const { provider, creds } = storedLogin(c.cfg, c.account);
       return vacationSet(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "VacationResponse/changes": async (a, c) =>

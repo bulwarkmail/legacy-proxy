@@ -39,18 +39,16 @@ vi.mock("../../src/imap/client.js", () => ({
   isCredentialRefusal: (e: unknown) => (e as { authenticationFailed?: boolean } | null)?.authenticationFailed === true,
 }));
 
-vi.mock("../../src/auth/credentials.js", () => ({
-  openAccountCredentials: vi.fn(async () => ({ mech: "PLAIN", username: "u", password: "p" })),
-  sealCredentials: vi.fn(),
-}));
-
-vi.mock("../../src/auth/providers.js", () => ({
-  resolveProvider: vi.fn(() => ({ imap: { host: "imap.test", port: 993 } })),
+vi.mock("../../src/auth/storedLogin.js", () => ({
+  storedLogin: vi.fn(() => ({
+    provider: { imap: { host: "imap.test", port: 993 } },
+    creds: { mech: "PLAIN", username: "u", password: "p" },
+  })),
 }));
 
 const { ImapPool } = await import("../../src/imap/pool.js");
 const { openImap } = await import("../../src/imap/client.js");
-const { openAccountCredentials } = await import("../../src/auth/credentials.js");
+const { storedLogin } = await import("../../src/auth/storedLogin.js");
 import type { AccountRow, Store } from "../../src/state/store.js";
 import type { AppConfig } from "../../src/util/config.js";
 
@@ -279,6 +277,20 @@ describe("ImapPool", () => {
     expect(store.noteCredentialRefusal).toHaveBeenCalledWith(1, 4);
   });
 
+  // The dial runs with the login and the server from before the change.
+  it("does not keep a connection that was being opened when the account's connections were retired", async () => {
+    let connect!: () => void;
+    const client = new FakeClient();
+    vi.mocked(openImap).mockImplementationOnce(() => new Promise((resolve) => (connect = () => resolve(client as never))));
+    const pool = makePool();
+    const asked = pool.acquire(account, "interactive");
+    await vi.waitFor(() => expect(connect).toBeDefined());
+    pool.retire(account.id);
+    connect();
+    await expect(asked).rejects.toThrow(/changed meanwhile/);
+    expect(client.usable).toBe(false);
+  });
+
   it("does not count a connection that failed for another reason", async () => {
     vi.mocked(openImap).mockRejectedValueOnce(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
     const pool = makePool();
@@ -290,7 +302,7 @@ describe("ImapPool", () => {
     rows[1] = { ...account, vault: Buffer.from("current") } as AccountRow;
     const pool = makePool();
     await pool.acquire({ ...account, vault: Buffer.from("stale") } as AccountRow, "interactive");
-    expect(vi.mocked(openAccountCredentials).mock.lastCall?.[1].vault).toEqual(Buffer.from("current"));
+    expect(vi.mocked(storedLogin).mock.lastCall?.[1].vault).toEqual(Buffer.from("current"));
   });
 
   it("frees a parked caller when a held connection closes", async () => {

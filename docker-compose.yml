@@ -1,3 +1,5 @@
+# Builds the proxy from this folder. For the published image see
+# compose.prod.yml, for the proxy together with Bulwark compose.bulwark.yml.
 services:
   legacy-proxy:
     build: .
@@ -5,20 +7,18 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"
+    env_file:
+      - path: .env
+        required: false
     environment:
       PORT: 8080
       DATA_DIR: /data
-      LOG_LEVEL: info
-      PUBLIC_URL: http://localhost:8080
-      VAULT_KEY: ${VAULT_KEY}
-      SESSION_HMAC_KEY: ${SESSION_HMAC_KEY}
-      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-generic}
-      PROVIDERS_FILE: /etc/legacy-proxy/providers.json
+      # From the shell or .env when they are set there; else the proxy makes the keys.
+      VAULT_KEY:
+      SESSION_HMAC_KEY:
+      DEFAULT_PROVIDER:
+      PUBLIC_URL:
     volumes:
       - ./data:/data
-      - ./providers.json:/etc/legacy-proxy/providers.json:ro
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+      # A providers.json in this folder is used when there is one.
+      - .:/etc/legacy-proxy:ro
