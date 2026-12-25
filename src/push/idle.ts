@@ -77,11 +77,11 @@ export class PushIdleManager {
       if (row && !row.cred_refused) desired.add(accountId);
     }
 
-    // Drop workers for accounts that no longer need one.
+    // Drop workers for accounts that no longer need one. Their logouts are
+    // waited for at the end: `desired` holds only until something else runs.
+    const stops: Promise<void>[] = [];
     for (const [accountId, worker] of this.workers) {
-      if (!desired.has(accountId)) {
-        await this.stop(accountId, worker);
-      }
+      if (!desired.has(accountId)) stops.push(this.stop(accountId, worker));
     }
 
     // Spin up workers for newly active accounts.
@@ -89,6 +89,7 @@ export class PushIdleManager {
       if (this.workers.has(accountId)) continue;
       this.start(accountId);
     }
+    await Promise.all(stops);
   }
 
   // Hook the dispatcher fires whenever a PushSubscription/set mutation lands.
@@ -122,7 +123,8 @@ export class PushIdleManager {
   // and an account whose worker had stopped gets one again.
   onCredentialsChanged = (accountId: number): void => {
     const worker = this.workers.get(accountId);
-    void (worker ? this.stop(accountId, worker) : Promise.resolve()).then(() => this.sync());
+    if (worker) void this.stop(accountId, worker);
+    void this.sync();
   };
 
   async closeAll(): Promise<void> {
@@ -167,6 +169,9 @@ export class PushIdleManager {
     worker.closing = true;
     if (worker.reconnectTimer) clearTimeout(worker.reconnectTimer);
     if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
+    // Gone before the logout, which can take long on a dead connection: a sync
+    // meanwhile starts a new worker. If one has replaced it already, that stays.
+    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
     if (worker.client) {
       try {
         await worker.client.logout();
@@ -175,8 +180,6 @@ export class PushIdleManager {
       }
       worker.client = null;
     }
-    // A replacement may have started meanwhile; leave it in place.
-    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
   }
 
   private async connect(account: AccountRow, worker: Worker): Promise<void> {

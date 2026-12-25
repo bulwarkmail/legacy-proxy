@@ -175,4 +175,28 @@ describe("the IDLE worker of an account without a push subscription", () => {
     expect(clients[0].logout).not.toHaveBeenCalled();
     await idle.closeAll();
   });
+
+  it("connects anew for a stream that opens while the old connection is logging out", async () => {
+    const { hub, idle, clients } = setup();
+    const a = fakeReply();
+    hub.add(account, a, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    // A dead connection: the logout gets no answer for a while.
+    let answered!: () => void;
+    clients[0].logout.mockImplementation(() => new Promise<void>((resolve) => (answered = resolve)));
+    a.raw.end();
+    await vi.advanceTimersByTimeAsync(GRACE_MS + 1_000);
+    expect(clients[0].logout).toHaveBeenCalledTimes(1);
+
+    const b = fakeReply();
+    hub.add(account, b, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(openImap).toHaveBeenCalledTimes(2);
+    answered();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(clients[1].logout).not.toHaveBeenCalled();
+
+    b.raw.end();
+    await idle.closeAll();
+  });
 });
