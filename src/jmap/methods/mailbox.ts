@@ -6,6 +6,7 @@ import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
 import { changesFromLog } from "./_shared.js";
+import { accountTurns } from "../../sieve/turns.js";
 import { log } from "../../util/log.js";
 import {
   changesOrCannotCalculate,
@@ -101,6 +102,30 @@ function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store):
   });
 }
 
+// Folders being created, renamed or deleted, by account. A LIST that ran beside
+// such a write may hold the tree from before it, or already the one after it
+// while the renamed row still has its old path. Either way its rows would
+// replace a folder the write keeps, id and order included, so it writes none.
+const folderWrites = new Map<number, { running: number; ended: number }>();
+
+function writesOf(accountId: number): { running: number; ended: number } {
+  let w = folderWrites.get(accountId);
+  if (!w) folderWrites.set(accountId, (w = { running: 0, ended: 0 }));
+  return w;
+}
+
+/** Runs `write`: the IMAP command and what follows from it for the rows, but not the LIST after it. */
+async function folderWrite<T>(accountId: number, write: () => Promise<T>): Promise<T> {
+  const w = writesOf(accountId);
+  w.running++;
+  try {
+    return await write();
+  } finally {
+    w.running--;
+    w.ended++;
+  }
+}
+
 /** A folder the server lists but won't SELECT (RFC 3501 \Noselect, RFC 5258 \NonExistent). */
 function isNoselect(flags: Iterable<string> | undefined): boolean {
   for (const f of flags ?? []) {
@@ -145,9 +170,12 @@ export async function listMailboxes(
   // entry looking older than it is, never newer.
   const mailboxState = store.getState(account.id, "mailbox");
   const emailState = store.getState(account.id, "email");
+  const writes = writesOf(account.id);
+  const endedBefore = writes.ended;
   const list = await client.list({
     statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
   });
+  if (writes.running > 0 || writes.ended !== endedBefore) return projectMailboxes(account, store);
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
     const st = it.status;
@@ -233,6 +261,18 @@ export async function listMailboxes(
   if (list.some((it) => it.path.toUpperCase() === "INBOX")) delTxn(stale);
   else log.warn({ accountId: account.id, folders: list.length }, "the mail server listed no INBOX; keeping the folders known before");
 
+  const projected = projectMailboxes(account, store);
+  listCache.set(account.id, {
+    list: projected,
+    state: mailboxState,
+    emailState,
+    refreshedAt: Date.now(),
+  });
+  return projected;
+}
+
+/** The account's folders as the database has them. */
+function projectMailboxes(account: AccountRow, store: Store): MailboxJson[] {
   const rows = store
     .prep(`SELECT * FROM mailbox WHERE account_id = ?`)
     .all(account.id) as Array<{
@@ -248,7 +288,7 @@ export async function listMailboxes(
   }>;
 
   const sortOrders = store.getMailboxSortOrders(account.id);
-  const projected = rows.map((r) => ({
+  return rows.map((r) => ({
     id: encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.id }),
     name: leafName(r.name, r.delim),
     parentId: r.parent_id ? encodeMailboxId({ accountIdx: account.id, mailboxIdx: r.parent_id }) : null,
@@ -273,13 +313,6 @@ export async function listMailboxes(
     },
     isSubscribed: r.subscribed === 1,
   }));
-  listCache.set(account.id, {
-    list: projected,
-    state: mailboxState,
-    emailState,
-    refreshedAt: Date.now(),
-  });
-  return projected;
 }
 
 /** Forget what is known of an account's folders, after its mail server changed. */
@@ -561,11 +594,21 @@ export interface MailboxSetResponse {
   notDestroyed: Record<string, SetError> | null;
 }
 
+// One call after the other per account, so none lists the folders while another changes them.
+const inTurn = accountTurns();
+
 export async function mailboxSet(
   args: MailboxSetArgs,
   ctx: { account: AccountRow; client: ImapFlow; store: Store },
 ): Promise<MailboxSetResponse> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return inTurn(ctx.account.id, () => setInTurn(args, ctx));
+}
+
+async function setInTurn(
+  args: MailboxSetArgs,
+  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+): Promise<MailboxSetResponse> {
   const oldState = mailboxState(ctx.store, ctx.account.id);
   if (args.ifInState != null && args.ifInState !== oldState) {
     throw new JmapError("stateMismatch", "ifInState does not match current Mailbox state");
@@ -711,7 +754,7 @@ async function applyMailboxCreate(
 
   let made;
   try {
-    made = await ctx.client.mailboxCreate(fullPath);
+    made = await folderWrite(ctx.account.id, () => ctx.client.mailboxCreate(fullPath));
   } catch (e) {
     throw new JmapError("serverFail", `IMAP CREATE "${fullPath}" failed: ${(e as Error).message}`);
   }
@@ -810,13 +853,6 @@ async function applyMailboxUpdate(
   }
 
   if (nextPath !== row.name) {
-    try {
-      const renamed = await ctx.client.mailboxRename(row.name, nextPath);
-      // With the server's prefix, as in applyMailboxCreate.
-      nextPath = renamed?.newPath ?? nextPath;
-    } catch (e) {
-      throw new JmapError("serverFail", `IMAP RENAME "${row.name}" -> "${nextPath}" failed: ${(e as Error).message}`);
-    }
     // Update the cached path/parent in place. listMailboxes' upsert keeps
     // (name, parent_id) on conflict, so without this the next Mailbox/get
     // for our id would still see the old path.
@@ -827,7 +863,16 @@ async function applyMailboxUpdate(
     } else if (renameParent === undefined) {
       nextParentId = row.parent_id;
     }
-    ctx.store.updateMailboxPath(ctx.account.id, row.id, nextPath, nextParentId);
+    await folderWrite(ctx.account.id, async () => {
+      try {
+        const renamed = await ctx.client.mailboxRename(row.name, nextPath);
+        // With the server's prefix, as in applyMailboxCreate.
+        nextPath = renamed?.newPath ?? nextPath;
+      } catch (e) {
+        throw new JmapError("serverFail", `IMAP RENAME "${row.name}" -> "${nextPath}" failed: ${(e as Error).message}`);
+      }
+      ctx.store.updateMailboxPath(ctx.account.id, row.id, nextPath, nextParentId);
+    });
     invalidateListCache(ctx.account.id);
     await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
   }
@@ -886,13 +931,15 @@ async function applyMailboxDestroy(
     }
     if (messages > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
   }
-  try {
-    await ctx.client.mailboxDelete(row.name);
-  } catch (e) {
-    throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
-  }
-  // Its parent can be deleted by the same call.
-  ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
+  await folderWrite(ctx.account.id, async () => {
+    try {
+      await ctx.client.mailboxDelete(row.name);
+    } catch (e) {
+      throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
+    }
+    // Its parent can be deleted by the same call.
+    ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
+  });
 }
 
 function decodeMailboxIdSafe(id: string): ReturnType<typeof decodeMailboxId> {
