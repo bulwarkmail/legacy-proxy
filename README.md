@@ -22,6 +22,19 @@ Open `/proxy/` at that address, enter the setup code from the log and type an em
 
 For a Bulwark you already have, use [compose.prod.yml](compose.prod.yml), which starts the proxy alone. The [documentation](https://bulwarkmail.org/docs/imap-proxy) covers both, with reverse proxies and mail servers configured by file.
 
+### Behind a reverse proxy
+
+`compose.bulwark.yml` has this set. With `compose.prod.yml` or a setup of your own, set `TRUST_PROXY` in `.env` to the address or network the reverse proxy connects from, and have the reverse proxy send `X-Forwarded-For`:
+
+```bash
+# Reverse proxy on the same machine or in another container, on Docker's usual networks
+TRUST_PROXY=172.16.0.0/12,192.168.0.0/16
+```
+
+Use these ranges only while the port is published on that machine alone, as in `compose.prod.yml`. Otherwise name the reverse proxy's own address.
+
+Wrong passwords are counted per client address, and after 50 within 15 minutes new logins from that address have to wait. Without `TRUST_PROXY` all clients behind the reverse proxy count as one address, so one of them can put everyone on hold. The log warns once when that may be happening and names the address.
+
 Every image carries a signed build provenance attestation: `gh attestation verify oci://ghcr.io/bulwarkmail/legacy-proxy:1 --owner bulwarkmail`.
 
 ## Limits

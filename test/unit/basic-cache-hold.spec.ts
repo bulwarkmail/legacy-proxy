@@ -14,6 +14,8 @@ import { bootProxy, startFakeImap, type FakeImap } from "./fake-imap.js";
 let imap: FakeImap;
 let app: FastifyInstance;
 let dir: string;
+/** What the proxy logged as warnings since its start. */
+const warnings: string[] = [];
 beforeAll(async () => {
   imap = await startFakeImap({
     "xia@test.local": "right-password",
@@ -23,6 +25,10 @@ beforeAll(async () => {
     "ben@test.local": "right-password",
   });
   ({ app, dir } = await bootProxy(imap));
+  const { log } = await import("../../src/util/log.js");
+  vi.spyOn(log, "warn").mockImplementation(((...args: unknown[]) => {
+    warnings.push(String(args[1]));
+  }) as typeof log.warn);
 }, 60_000);
 afterAll(async () => {
   await app.close();
@@ -115,5 +121,14 @@ describe("a held address that several users share", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the log without TRUST_PROXY", () => {
+  it("names the setting once, however many addresses are held", async () => {
+    await holdAddress("203.0.113.8");
+    await holdAddress("203.0.113.9");
+    for (let i = 0; i < 5; i++) expect((await session("abe@test.local", "right-password", "203.0.113.9")).statusCode).toBe(429);
+    expect(warnings.filter((w) => w.includes("TRUST_PROXY"))).toHaveLength(1);
   });
 });

@@ -31,6 +31,8 @@ export interface LoginLimitOptions {
   maxWaiting?: number;
   maxKeys?: number;
   now?: () => number;
+  /** Called when an address uses up its budget, once per hold and not for the logins it stops. */
+  onAddressHeld?: (address: string) => void;
 }
 
 /** How a login attempt ended; only "refused" (wrong credentials) counts as a failure. */
@@ -124,6 +126,7 @@ class FailureLog {
 export class LoginLimiter {
   private readonly opts: typeof DEFAULTS;
   private readonly now: () => number;
+  private readonly onAddressHeld: ((address: string) => void) | undefined;
   private readonly byUser: FailureLog;
   private readonly byAddress: FailureLog;
   // Passwords offered for a pair while its address was held. Apart from
@@ -143,9 +146,10 @@ export class LoginLimiter {
   private readonly ownSlots: Slots = { inFlight: 0, waiting: [] };
 
   constructor(options: LoginLimitOptions = {}) {
-    const { now, ...rest } = options;
+    const { now, onAddressHeld, ...rest } = options;
     this.opts = { ...DEFAULTS, ...stripUndefined(rest) };
     this.now = now ?? Date.now;
+    this.onAddressHeld = onAddressHeld;
     this.byUser = new FailureLog(this.opts.maxPerUser, this.opts.windowMs, this.opts.maxKeys);
     this.byAddress = new FailureLog(this.opts.maxPerAddress, this.opts.windowMs, this.opts.maxKeys);
     this.whileHeld = new FailureLog(this.opts.maxPerUser, this.opts.windowMs, this.opts.maxKeys);
@@ -189,8 +193,10 @@ export class LoginLimiter {
         this.release(slots);
         const now = this.now();
         if (outcome === "refused") {
+          const heldBefore = this.byAddress.count(addr, now) >= this.opts.maxPerAddress;
           this.byAddress.add(addr, now);
           this.byUser.add(user, now);
+          if (!heldBefore && this.byAddress.count(addr, now) >= this.opts.maxPerAddress) this.onAddressHeld?.(addr);
         } else if (outcome === "accepted") {
           this.byUser.clear(user);
           this.whileHeld.clear(user);

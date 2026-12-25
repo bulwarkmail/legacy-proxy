@@ -210,6 +210,7 @@ const app = Fastify({
 const isSharedAddress = (req: { headers: Record<string, unknown>; ip: string; socket: { remoteAddress?: string } }): boolean =>
   req.headers["x-forwarded-for"] !== undefined && req.ip === req.socket.remoteAddress;
 let sharedAddressLoggedAt = -Infinity;
+let sharedHoldLogged = false;
 app.addHook("onRequest", async (req) => {
   if (!isSharedAddress(req) || Date.now() - sharedAddressLoggedAt < 60 * 60_000) return;
   sharedAddressLoggedAt = Date.now();
@@ -227,7 +228,21 @@ await app.register(compress, { global: true, threshold: 1024 });
 
 // Failed logins by callers without a session are counted before anything
 // reaches the mail server (see auth/loginLimit.ts).
-const logins = new LoginLimiter();
+const logins = new LoginLimiter({ onAddressHeld: warnSharedHold });
+
+/**
+ * One user name is held long before a whole address is, so a held address
+ * usually has many logins behind it. Without TRUST_PROXY that can be the
+ * reverse proxy, and everyone who comes through it. Logged once per start.
+ */
+function warnSharedHold(address: string): void {
+  if (cfg.trustProxy.length > 0 || sharedHoldLogged) return;
+  sharedHoldLogged = true;
+  log.warn(
+    { address },
+    "many logins from this address failed, so new logins from it are on hold for up to 15 minutes, and TRUST_PROXY is not set. If this is your reverse proxy, everyone behind it is on hold: set TRUST_PROXY to its address and have it send X-Forwarded-For, so each client is counted on its own",
+  );
+}
 
 // With LOGIN_GRANT_SECRET set, an address without an account here signs in
 // only with a grant from the operator's webmail (auth/loginGrant.ts).
