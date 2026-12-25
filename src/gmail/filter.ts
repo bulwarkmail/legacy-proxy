@@ -2,6 +2,7 @@ import {
   JmapError,
   invalidArguments,
   unsupportedFilter,
+  unsupportedSort,
 } from "../jmap/errors.js";
 import { ALL_MAIL, LABEL_KEYWORD, labelKeyword, upstreamId } from "./message.js";
 import type { GmailLabel } from "./store.js";
@@ -42,20 +43,21 @@ const keyword = (value: unknown, labels: GmailLabel[]) => {
   // Gmail has no arbitrary JMAP keywords: absent keywords match no messages.
   return NOTHING;
 };
+/** Gmail search has no escape inside a phrase: a quote ends it, so one in the value becomes a space. */
 function phrase(value: unknown): string {
   if (typeof value !== "string" || !value || /[\r\n\x00]/.test(value))
     throw invalidArguments("Expected a search string");
-  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  return '"' + value.replace(/"/g, " ") + '"';
 }
-/** Free text matches every word (Gmail ANDs terms); a "quoted phrase" in the input stays a phrase. */
-function words(value: unknown): string {
+/** Text matches every word (Gmail ANDs terms), each in the field `prefix` names; a "quoted phrase" in the input stays a phrase. */
+function words(value: unknown, prefix = ""): string {
   if (typeof value !== "string" || /[\r\n\x00]/.test(value))
     throw invalidArguments("Expected a search string");
   const terms = (value.match(/"[^"]*"|[^\s"]+/g) ?? [])
     .map((t) => t.replace(/^"|"$/g, "").trim())
     .filter(Boolean);
   if (!terms.length) throw invalidArguments("Expected a search string");
-  return terms.map(phrase).join(" ");
+  return terms.map((term) => prefix + phrase(term)).join(" ");
 }
 /** Gmail search is token based. Unknown JMAP conditions are explicitly rejected. */
 export function gmailFilter(
@@ -114,8 +116,9 @@ export function gmailFilter(
     } else if (key === "hasKeyword") clauses.push(keyword(value, labels));
     else if (key === "notKeyword") clauses.push(`-(${keyword(value, labels)})`);
     else if (["from", "to", "cc", "bcc", "subject"].includes(key))
-      clauses.push(`${key}:${phrase(value)}`);
-    else if (key === "text") clauses.push(words(value));
+      clauses.push(words(value, `${key}:`));
+    // Gmail has no search for the body alone: like a text search, it also looks at the headers.
+    else if (key === "text" || key === "body") clauses.push(words(value));
     else if (key === "hasAttachment" && typeof value === "boolean")
       clauses.push(value ? "has:attachment" : "-has:attachment");
     else if (key === "after" || key === "before") {
@@ -191,7 +194,7 @@ export function mailboxFilter(
     } else if (key === "isSubscribed") {
       if (typeof value !== "boolean")
         throw invalidArguments("Invalid isSubscribed");
-      out = value ? out : [];
+      out = out.filter((r) => r.isSubscribed === value);
     } else {
       throw new JmapError(
         "unsupportedFilter",
@@ -200,4 +203,31 @@ export function mailboxFilter(
     }
   }
   return out;
+}
+
+/** Mailbox/query sort (RFC 8621 §2.3): `sortOrder` and `name`; without one, Gmail's own order stays. */
+export function mailboxSort(
+  records: Record<string, unknown>[],
+  sort: unknown,
+): Record<string, unknown>[] {
+  if (sort == null) return records;
+  if (!Array.isArray(sort) || sort.some((s) => !s || typeof s !== "object"))
+    throw invalidArguments("Invalid mailbox sort");
+  const by = sort as { property?: unknown; isAscending?: unknown; collation?: unknown }[];
+  for (const s of by) {
+    if ((s.property !== "sortOrder" && s.property !== "name") || s.collation != null)
+      throw unsupportedSort();
+    if (s.isAscending !== undefined && typeof s.isAscending !== "boolean")
+      throw invalidArguments("Invalid sort direction");
+  }
+  return [...records].sort((a, b) => {
+    for (const s of by) {
+      const order =
+        s.property === "name"
+          ? String(a.name).localeCompare(String(b.name))
+          : Number(a.sortOrder) - Number(b.sortOrder);
+      if (order) return s.isAscending === false ? -order : order;
+    }
+    return 0;
+  });
 }

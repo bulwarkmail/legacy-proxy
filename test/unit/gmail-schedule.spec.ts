@@ -277,6 +277,40 @@ it("accepts HOLDUNTIL and rejects invalid, excessive or disabled holds", async (
   expect(r.notCreated.s.type).toBe("invalidProperties");
   expect(r.notCreated.s.description).toContain("not enabled");
 });
+it("schedules a message whose recipient is in both To and Cc", async () => {
+  const { mail, identity } = await setup();
+  const r = (await mail.methods()["Email/set"]!({
+    accountId: mail.accountId,
+    create: {
+      d: {
+        from: [{ email }],
+        to: [{ email: "recipient@example.test" }],
+        cc: [{ email: "recipient@example.test" }],
+        subject: "Scheduled",
+        mailboxIds: { l_DRAFT: true },
+        keywords: { $draft: true },
+      },
+    },
+  })) as any;
+  const submit = async (rcptTo: string[]) =>
+    (await mail.methods()["EmailSubmission/set"]!({
+      accountId: mail.accountId,
+      create: {
+        s: {
+          emailId: r.created.d.id,
+          identityId: identity,
+          envelope: {
+            mailFrom: { email, parameters: { HOLDFOR: "60" } },
+            rcptTo: rcptTo.map((email) => ({ email })),
+          },
+        },
+      },
+    })) as any;
+  const other = await submit(["recipient@example.test", "someone@example.test"]);
+  expect(other.notCreated.s.type).toBe("invalidProperties");
+  const both = await submit(["recipient@example.test", "Recipient@example.test"]);
+  expect(both.created.s.undoStatus).toBe("pending");
+});
 it("lists, cancels and refuses to cancel twice", async () => {
   const { save, submit, cancel, getSub, mail, drafts, sends } = await setup();
   const draft = await save();

@@ -110,6 +110,11 @@ const CROWD_RETRY_MS = 150;
 /** A Google answer slower than this is worth a line of its own in the log. */
 const SLOW_UPSTREAM_MS = 3000;
 
+/** How long a call may take, its request body included. */
+const REQUEST_TIMEOUT_MS = 15_000;
+/** The same for a write that carries a whole message: up to 25 MB, a third more as base64. */
+const MESSAGE_UPLOAD_TIMEOUT_MS = 60_000;
+
 /** In-flight requests per account, high enough that the quota pacer above stays the limit rather than the socket count. */
 export const MAX_CONCURRENT = 12;
 
@@ -611,7 +616,10 @@ export class GmailApi {
                 }
               : {
                   url: url.href,
-                  timeout: 15_000,
+                  timeout:
+                    method === "POST" && (resource === "messages/import" || resource === "drafts")
+                      ? MESSAGE_UPLOAD_TIMEOUT_MS
+                      : REQUEST_TIMEOUT_MS,
                   retry: false,
                   ...(method
                     ? { method, ...(body === undefined ? {} : { data: body }) }
@@ -695,6 +703,22 @@ export class GmailApi {
             networkFailure ||
             rateLimited ||
             (status !== undefined && [500, 502, 503, 504].includes(status));
+          const retryAfter = response?.headers?.get?.("retry-after");
+          const requestedDelay = retryAfter
+            ? /^\d+$/.test(retryAfter)
+              ? Number(retryAfter) * 1000
+              : Date.parse(retryAfter) - Date.now()
+            : 0;
+          const delay = Math.max(
+            1000 * 2 ** attempt,
+            Number.isFinite(requestedDelay) ? requestedDelay : 0,
+          );
+          // A write is not repeated here, but one Google held off holds the
+          // account's next requests like a read does.
+          if (rateLimited || (temporary && !method))
+            this.blockedUntil = Math.max(this.blockedUntil, Date.now() + delay);
+          // A refusal means Google's minute holds less than the books here say.
+          if (rateLimited) this.book(this.perMinute / 10);
           if (method) {
             // A 4xx answer means Google refused the write; timeouts, resets and 5xx leave the outcome unknown.
             if (status === 404) throw new GmailNotSent("notFound");
@@ -734,19 +758,6 @@ export class GmailApi {
               );
             throw error;
           }
-          const retryAfter = response?.headers?.get?.("retry-after");
-          const requestedDelay = retryAfter
-            ? /^\d+$/.test(retryAfter)
-              ? Number(retryAfter) * 1000
-              : Date.parse(retryAfter) - Date.now()
-            : 0;
-          const delay = Math.max(
-            1000 * 2 ** attempt,
-            Number.isFinite(requestedDelay) ? requestedDelay : 0,
-          );
-          this.blockedUntil = Math.max(this.blockedUntil, Date.now() + delay);
-          // A refusal means Google's minute holds less than the books here say.
-          if (rateLimited) this.book(this.perMinute / 10);
           if (attempt >= 2 || delay > 10_000)
             throw new JmapError(
               "serverUnavailable",

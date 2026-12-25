@@ -25,7 +25,7 @@ import {
   type GmailMessage,
   type GmailPart,
 } from "./message.js";
-import { gmailFilter, mailboxFilter } from "./filter.js";
+import { gmailFilter, mailboxFilter, mailboxSort } from "./filter.js";
 import {
   JmapError,
   accountNotFound,
@@ -155,6 +155,12 @@ const rowProperty = (p: string): boolean =>
  * the same page from Google again.
  */
 const MESSAGE_TTL = 30 * 24 * 60 * 60_000;
+/**
+ * How long the result of a search is kept. Gmail's search index runs behind
+ * its history, so a search made right after a change can miss it although the
+ * account state already counts it.
+ */
+const SEARCH_TTL = 60_000;
 
 /**
  * What `Thread/get` keeps of a thread: its message ids and dates. Caching the
@@ -255,6 +261,8 @@ export class GmailMail {
    */
   private undelivered: string[] = [];
   private publishedState?: string;
+  /** The state the last push sync collected, published once {@link pushPublished} says so. */
+  private collectedState?: string;
   readonly subscriptions: GmailSubscriptions;
   constructor(
     private email: string,
@@ -285,7 +293,8 @@ export class GmailMail {
       enabled: () => this.canCompose(),
       state: () => this.state(),
       download: (id) => this.download(id),
-      labels: () => this.labels(),
+      labels: () => this.labelList(),
+      tags: () => this.tags(),
       exclusive: (work) => this.exclusive(work),
       ...(aliasesEnabled
         ? { sendAs: (fresh: boolean) => this.sendAs(fresh) }
@@ -317,7 +326,11 @@ export class GmailMail {
     }
     return out;
   }
-  /** Push/recovery entry point: refresh the profile and run the incremental engine. */
+  /**
+   * Push/recovery entry point: refresh the profile and run the incremental
+   * engine. What it finds is offered again by the next run until the caller
+   * has published it and called {@link pushPublished}.
+   */
   async pushSync(): Promise<{ changed: boolean; delivered: number }> {
     const fresh = await this.api.get<GmailProfile>("profile", 1);
     this.store.cache(this.email, "profile", fresh, 30_000);
@@ -327,9 +340,15 @@ export class GmailMail {
       ":" +
       (this.store.cursor(this.email) ?? "");
     const changed = state !== this.publishedState;
-    this.publishedState = state;
-    this.lastDelivered = this.undelivered.splice(0);
+    this.collectedState = state;
+    this.lastDelivered = [...this.undelivered];
     return { changed, delivered: this.lastDelivered.length };
+  }
+  /** Subscribers were told what the last {@link pushSync} found. */
+  pushPublished(): void {
+    this.publishedState = this.collectedState;
+    const told = new Set(this.lastDelivered);
+    this.undelivered = this.undelivered.filter((id) => !told.has(id));
   }
   /**
    * The messages this account has just received, as a push subscriber asked
@@ -625,7 +644,10 @@ export class GmailMail {
     return "g" + history + (revision ? "r" + revision : "");
   }
   async mailboxState(): Promise<string> {
-    const records = await this.mailboxes();
+    return this.stateOf(await this.mailboxes());
+  }
+  /** The mailbox state these records are, remembered for `Mailbox/changes`. */
+  private stateOf(records: Record<string, unknown>[]): string {
     const state = hash(records);
     this.store.mailboxSnapshot(
       this.email,
@@ -700,10 +722,22 @@ export class GmailMail {
    * The cache key carries the account state, which moves with every history
    * record, so counters are never older than the last change Gmail reported;
    * the time limit only bounds how long an idle account keeps the entry.
+   * A label renamed, added or deleted in Gmail leaves no history record: the
+   * entry also goes when the label listing no longer has the same names.
    */
   async labels(): Promise<GmailLabel[]> {
     const state = await this.state();
-    return this.cached("labels:" + state, LABELS_TTL, async () => {
+    const key = "labels:" + state;
+    const held = this.store.cached<GmailLabel[]>(this.email, key);
+    if (held) {
+      const names = (list: GmailLabel[]) => JSON.stringify(list.map((l) => [l.id, l.name]).sort());
+      // A listing Google doesn't give right now is no reason to drop the counters.
+      const listed = await this.labelList().catch(() => held);
+      if (names(listed) === names(held)) return held;
+      // The listing too: it can be the older of the two.
+      this.store.uncache(this.email, key, "labellist:" + state);
+    }
+    return this.cached(key, LABELS_TTL, async () => {
       const listed = await this.labelList();
       const one = (label: GmailLabel) =>
         this.api.get<GmailLabel>(`labels/${encodeURIComponent(label.id)}`, 1);
@@ -863,11 +897,17 @@ export class GmailMail {
     opts: { counts?: boolean } = {},
   ): Promise<Record<string, unknown>[]> {
     const counts = opts.counts !== false;
-    const [labels, profile, writable] = await Promise.all([
+    const [labels, profile] = await Promise.all([
       counts ? this.labels() : this.labelList(),
       this.profile(),
-      this.writable(),
     ]);
+    return this.mailboxesOf(labels, profile);
+  }
+  private async mailboxesOf(
+    labels: GmailLabel[],
+    profile: GmailProfile,
+  ): Promise<Record<string, unknown>[]> {
+    const writable = await this.writable();
     const unread = labels.find((label) => label.id === "UNREAD");
     const all: GmailLabel = {
       id: ALL_MAIL,
@@ -1431,10 +1471,10 @@ export class GmailMail {
           messages?: { id: string; threadId: string }[];
           nextPageToken?: string;
         }>(
-          // Keyed by account state: a listing that survives here is one
-          // no history record has touched, so it cannot go stale.
+          // Keyed by account state: a listing by label that survives here is
+          // one no history record has touched, so it cannot go stale.
           `page:${state}:${hash(listing)}:${pageSize}:${hash(cursor)}`,
-          MESSAGE_TTL,
+          listing.q ? SEARCH_TTL : MESSAGE_TTL,
           () =>
             this.api.get("messages", 5, {
               includeSpamTrash: "true",
@@ -1543,7 +1583,7 @@ export class GmailMail {
     const bins = searchesBins(args.filter);
     const references = await this.cached<{ id: string; threadId: string }[]>(
       `query:${state}:${hash(gmailQuery)}${bins ? "" : ":nobins"}`,
-      MESSAGE_TTL,
+      gmailQuery ? SEARCH_TTL : MESSAGE_TTL,
       async () => {
         const result = new Map<string, { id: string; threadId: string }>();
         let pageToken = "";
@@ -1815,7 +1855,7 @@ export class GmailMail {
                 5,
                 { format: "minimal" },
               );
-          const delta = emailPatch(message, patch, labels, held !== null);
+          const delta = emailPatch(message, patch, labels, held !== null, this.labelTags);
           const result =
             delta.addLabelIds.length || delta.removeLabelIds.length
               ? await relabel(message, delta)
@@ -2008,7 +2048,7 @@ export class GmailMail {
           throw new JmapError("requestTooLarge");
         return {
           accountId: this.accountId,
-          state: await this.mailboxState(),
+          state: this.stateOf(records),
           list: selected.map((r) => this.project(r, properties)),
           notFound: (ids ?? []).filter(
             (id) => !records.some((r) => r.id === id),
@@ -2017,16 +2057,11 @@ export class GmailMail {
       },
       "Mailbox/query": async (a) => {
         this.account(a);
-        if (a.sort != null)
-          throw new JmapError(
-            "unsupportedSort",
-            "Mailbox query sorting is not supported yet",
-          );
-        // Filtering and the id list read names, roles and visibility - never a
-        // counter - so this takes the listing that costs one Gmail call.
-        const records = mailboxFilter(
-          await this.mailboxes({ counts: false }),
-          a.filter,
+        // Filtering, sorting and the id list read names, roles and visibility -
+        // never a counter - so this takes the listing that costs one Gmail call.
+        const records = mailboxSort(
+          mailboxFilter(await this.mailboxes({ counts: false }), a.filter),
+          a.sort,
         );
         const position = a.position ?? 0;
         // No caller limit means "every mailbox that matches"; a default of 100
@@ -2059,6 +2094,9 @@ export class GmailMail {
       "Email/get": async (a) => {
         this.account(a);
         const properties = this.properties(a);
+        // Before the messages: a change that lands while they are read must
+        // still show up in the client's next `Email/changes`.
+        const state = await this.state();
         // List rows ask only for what the headers hold (and `hasAttachment`,
         // which they answer closely enough): Gmail's metadata format serves
         // them at a third of the price of the whole message.
@@ -2074,8 +2112,9 @@ export class GmailMail {
         const list: Record<string, unknown>[] = [];
         const notFound: string[] = [];
         const tag = await this.tags();
+        // An id Gmail can't have is left to the loop below, which answers `notFound` for it alone.
         await this.prefetch(
-          ids.map((id) => upstreamId(id, "m_")),
+          ids.filter((id) => /^m_[A-Za-z0-9_-]{1,128}$/.test(id)).map((id) => upstreamId(id, "m_")),
           format,
         );
         // Keep the outstanding work bounded even for a large caller-supplied batch.
@@ -2114,7 +2153,7 @@ export class GmailMail {
         }
         return {
           accountId: this.accountId,
-          state: await this.state(),
+          state,
           list,
           notFound,
         };
@@ -2195,7 +2234,7 @@ export class GmailMail {
           add("$draft", "$draft", null, drafts.messagesTotal ?? 0, drafts.messagesUnread ?? 0, false);
         return {
           accountId: this.accountId,
-          state: await this.mailboxState(),
+          state: this.stateOf(await this.mailboxesOf(labels, profile)),
           totalEmails: profile.messagesTotal,
           list,
           notFound: wanted

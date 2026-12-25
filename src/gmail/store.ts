@@ -101,7 +101,7 @@ export class GmailStore {
       CREATE TABLE IF NOT EXISTS gmail_push_sub (
         id TEXT PRIMARY KEY, email TEXT NOT NULL, device TEXT, url TEXT NOT NULL, types TEXT,
         expires INTEGER NOT NULL, code TEXT, verified INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, email_push TEXT
+        created_at INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, email_push TEXT, mac TEXT
       );
       CREATE INDEX IF NOT EXISTS gmail_push_sub_email ON gmail_push_sub(email);
       CREATE TABLE IF NOT EXISTS gmail_password (email TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, issued_at INTEGER NOT NULL DEFAULT 0, mac TEXT);
@@ -156,6 +156,14 @@ export class GmailStore {
     if (!passwordColumns.some((c) => c.name === "mac")) this.db.exec("ALTER TABLE gmail_password ADD COLUMN mac TEXT");
     // Before any row is changed.
     this.prepareSealedValues(file);
+    // Push subscriptions stored before their rows carried a MAC get one, in
+    // the transaction that adds the column: once for a database.
+    if (!subColumns.some((c) => c.name === "mac"))
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE gmail_push_sub ADD COLUMN mac TEXT");
+        for (const row of this.db.prepare("SELECT * FROM gmail_push_sub").all() as RawSub[])
+          this.db.prepare("UPDATE gmail_push_sub SET mac=? WHERE id=?").run(this.subMac(row), row.id);
+      })();
     this.db.exec("CREATE INDEX IF NOT EXISTS gmail_token_family ON gmail_token(family)");
     const columns = this.db
       .prepare("PRAGMA table_info(gmail_cache)")
@@ -303,6 +311,9 @@ export class GmailStore {
   }
   private tokenMac(t: Omit<TokenRow, "used_at" | "mac">): string {
     return this.rowMac(["gmail_token", t.hash, t.email, t.client, t.kind, t.parent, t.expires, t.family, t.family_since]);
+  }
+  private subMac(s: Pick<RawSub, "id" | "email" | "url" | "verified" | "email_push">): string {
+    return this.rowMac(["gmail_push_sub", s.id, s.email, s.url, s.verified, s.email_push]);
   }
   private macMatches(stored: string | null, expected: string): boolean {
     if (!stored || stored.length !== expected.length) return false;
@@ -863,6 +874,11 @@ export class GmailStore {
         .run(now, email, key);
     return value;
   }
+  /** Drops single cache entries; unlike {@link forget} it says nothing about the account having changed. */
+  uncache(email: string, ...keys: string[]): void {
+    const del = this.db.prepare("DELETE FROM gmail_cache WHERE email=? AND key=?");
+    for (const key of keys) del.run(email, key);
+  }
   /**
    * Caches one entry, sealed for its account and key under the vault key.
    *
@@ -1375,18 +1391,26 @@ export class GmailStore {
           "SELECT * FROM gmail_push_sub WHERE email=? ORDER BY created_at",
         )
         .all(email) as RawSub[]
-    ).map(fromSub);
+    )
+      .filter((r) => this.macMatches(r.mac, this.subMac(r)))
+      .map(fromSub);
   }
-  subscription(id: string): PushSub | null {
+  /** A subscription's row, if it is the one the store wrote (see {@link tokenRow}). */
+  private subRow(id: string): RawSub | undefined {
     const r = this.db
       .prepare("SELECT * FROM gmail_push_sub WHERE id=?")
       .get(id) as RawSub | undefined;
+    return r && this.macMatches(r.mac, this.subMac(r)) ? r : undefined;
+  }
+  subscription(id: string): PushSub | null {
+    const r = this.subRow(id);
     return r ? fromSub(r) : null;
   }
   subscribe(row: Omit<PushSub, "verified" | "failures">): PushSub {
+    const emailPush = row.emailPush ? JSON.stringify(row.emailPush) : null;
     this.db
       .prepare(
-        "INSERT INTO gmail_push_sub(id,email,device,url,types,expires,code,verified,created_at,failures,email_push) VALUES(?,?,?,?,?,?,?,0,?,0,?)",
+        "INSERT INTO gmail_push_sub(id,email,device,url,types,expires,code,verified,created_at,failures,email_push,mac) VALUES(?,?,?,?,?,?,?,0,?,0,?,?)",
       )
       .run(
         row.id,
@@ -1397,18 +1421,21 @@ export class GmailStore {
         row.expires,
         row.code,
         row.createdAt,
-        row.emailPush ? JSON.stringify(row.emailPush) : null,
+        emailPush,
+        this.subMac({ id: row.id, email: row.email, url: row.url, verified: 0, email_push: emailPush }),
       );
     return { ...row, verified: false, failures: 0 };
   }
   /** The code is compared by the database in full; a wrong one leaves the subscription unverified. */
   verifySubscription(id: string, code: string): boolean {
+    const row = this.subRow(id);
+    if (!row) return false;
     return (
       this.db
         .prepare(
-          "UPDATE gmail_push_sub SET verified=1,code=NULL WHERE id=? AND code=? AND verified=0",
+          "UPDATE gmail_push_sub SET verified=1,code=NULL,mac=? WHERE id=? AND code=? AND verified=0",
         )
-        .run(id, code).changes === 1
+        .run(this.subMac({ ...row, verified: 1 }), id, code).changes === 1
     );
   }
   updateSubscription(
@@ -1427,10 +1454,14 @@ export class GmailStore {
       this.db
         .prepare("UPDATE gmail_push_sub SET types=? WHERE id=?")
         .run(patch.types ? JSON.stringify(patch.types) : null, id);
-    if (patch.emailPush !== undefined)
+    if (patch.emailPush !== undefined) {
+      const row = this.subRow(id);
+      if (!row) return;
+      const emailPush = patch.emailPush ? JSON.stringify(patch.emailPush) : null;
       this.db
-        .prepare("UPDATE gmail_push_sub SET email_push=? WHERE id=?")
-        .run(patch.emailPush ? JSON.stringify(patch.emailPush) : null, id);
+        .prepare("UPDATE gmail_push_sub SET email_push=?,mac=? WHERE id=?")
+        .run(emailPush, this.subMac({ ...row, email_push: emailPush }), id);
+    }
   }
   unsubscribe(id: string, email: string): boolean {
     return (
@@ -1579,6 +1610,7 @@ interface RawSub {
   created_at: number;
   failures: number;
   email_push: string | null;
+  mac: string | null;
 }
 const fromSub = (r: RawSub): PushSub => ({
   id: r.id,

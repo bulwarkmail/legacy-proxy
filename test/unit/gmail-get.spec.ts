@@ -286,3 +286,70 @@ it("reads a page's threads in one minimal batch and keeps only their members", a
   expect(batch).toHaveBeenCalledTimes(2);
   expect(batch.mock.calls[1]![0]).toHaveLength(1);
 });
+
+it("reports the state the records were read under when mail changes during the read", async () => {
+  const store = open();
+  let historyId = "5";
+  let unread = 1;
+  const inbox = () => ({ id: "INBOX", name: "INBOX", type: "system", messagesTotal: 1, messagesUnread: unread });
+  const change = () => {
+    historyId = String(Number(historyId) + 1);
+    unread++;
+    store.forget(email, [], []);
+  };
+  let during: (() => void) | undefined;
+  const get = vi.fn(async (resource: string) => {
+    if (resource === "profile") return { ...profile, historyId };
+    if (resource === "history") return { historyId, history: [] };
+    if (resource === "labels") return { labels: [inbox()] };
+    if (resource === "labels/INBOX") {
+      const answer = inbox();
+      during?.();
+      during = undefined;
+      return answer;
+    }
+    if (resource === "messages/a") {
+      during?.();
+      during = undefined;
+      return message;
+    }
+    throw Error("Unexpected fixture resource " + resource);
+  });
+  const mail = new GmailMail(email, { get } as any, store);
+  const methods = mail.methods();
+  const accountId = mail.accountId;
+
+  const before = await mail.state();
+  during = change;
+  const emails = (await methods["Email/get"]!({ accountId, ids: ["m_a"], properties: ["subject"] })) as any;
+  expect(emails.state).toBe(before);
+  expect(await mail.state()).not.toBe(before);
+
+  for (const method of ["Mailbox/get", "Keyword/get"]) {
+    store.forget(email, [], []);
+    during = change;
+    const answer = (await methods[method]!({ accountId })) as any;
+    // From the state it was given, the client hears of the change.
+    expect(await methods["Mailbox/changes"]!({ accountId, sinceState: answer.state }), method).toMatchObject({
+      updated: expect.arrayContaining(["l_INBOX"]),
+    });
+  }
+});
+
+it("answers a malformed id with notFound and still reads the others", async () => {
+  const store = open();
+  const get = vi.fn(async (resource: string) => {
+    if (resource === "profile") return profile;
+    if (resource === "labels") return { labels: [] };
+    if (resource === "messages/a") return message;
+    throw Error("Unexpected fixture resource " + resource);
+  });
+  const mail = new GmailMail(email, { get } as any, store);
+  const read = async (ids: string[]) =>
+    (await mail.methods()["Email/get"]!({ accountId: mail.accountId, ids, properties: ["subject"] })) as any;
+  expect(await read(["m_a", "not an id", "t_a"])).toMatchObject({
+    list: [{ id: "m_a", subject: "Hello" }],
+    notFound: ["not an id", "t_a"],
+  });
+  expect(await read(["m_../x"])).toMatchObject({ list: [], notFound: ["m_../x"] });
+});

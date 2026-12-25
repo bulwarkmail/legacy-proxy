@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
-import { buildRfc822, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { buildRfc822, isDraftText, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
 import { GmailStore, type ScheduleRow } from "./store.js";
-import { ALL_MAIL, HIDDEN_LABELS, upstreamId, type GmailMessage } from "./message.js";
+import { ALL_MAIL, blobId, HIDDEN_LABELS, upstreamId, type GmailMessage } from "./message.js";
 import { writableLabel } from "./write.js";
 import type { GmailLabel } from "./store.js";
 
@@ -24,6 +24,21 @@ const address = (x: unknown): string => {
   if (!/^[^\s<>@,;]+@[^\s<>@,;]+$/.test(s)) fail("invalidProperties", "Invalid email address");
   return s;
 };
+/** The recipient lists of a draft. An entry may still be half typed there; sending refuses it. */
+const RECIPIENTS = ["to", "cc", "bcc"];
+const halfTyped = (entry: unknown): boolean => isDraftText(line(obj(entry).email).trim());
+/** `input` without the recipients still being typed, or null when every one is an address. */
+function withoutHalfTyped(input: Record<string, unknown>): Record<string, unknown> | null {
+  const out = { ...input };
+  let found = false;
+  for (const key of RECIPIENTS) {
+    const list = input[key];
+    if (!Array.isArray(list) || !list.some(halfTyped)) continue;
+    out[key] = list.filter((entry) => !halfTyped(entry));
+    found = true;
+  }
+  return found ? out : null;
+}
 interface Draft {
   id: string;
   message: GmailMessage & { raw?: string };
@@ -134,6 +149,8 @@ interface ComposeContext {
   download: (id: string) => Promise<{ body: Buffer; type: string }>;
   /** Current Gmail labels, for Email/import into places other than Drafts. */
   labels: () => Promise<GmailLabel[]>;
+  /** The tag keyword of a user label id; null for every label when tags are switched off. */
+  tags: () => Promise<(labelId: string) => string | null>;
   exclusive: <T>(work: () => Promise<T>) => Promise<T>;
   /** Absent when GMAIL_ALIASES_ENABLED is off: only the account address may send. */
   sendAs?: (fresh: boolean) => Promise<SendAs[]>;
@@ -292,7 +309,10 @@ export class GmailCompose {
   }
   /** Gmail labels for an Email/import that files mail somewhere other than Drafts.
    * Returns null when the input describes a draft, which keeps the drafts path. */
-  private async importLabels(input: Record<string, unknown>): Promise<string[] | null> {
+  private async importLabels(
+    input: Record<string, unknown>,
+    tag: (labelId: string) => string | null,
+  ): Promise<string[] | null> {
     const boxes = obj(input.mailboxIds ?? { l_DRAFT: true });
     if (boxes.l_DRAFT) {
       this.placement(input);
@@ -314,15 +334,22 @@ export class GmailCompose {
     for (const [key, value] of Object.entries(keywords)) {
       if (value !== true) fail("invalidProperties", "Keyword value must be true");
       if (key === "$draft") fail("invalidProperties", "Drafts can only be imported into the Drafts mailbox");
+      const tagged = labels.find((l) => tag(l.id) === key.toLowerCase());
+      if (tagged) ids.add(tagged.id);
     }
-    // Gmail has no place for other keywords ($answered, $forwarded, custom): they are dropped, not refused.
+    // Gmail has no place for other keywords ($answered, $forwarded, custom, a
+    // tag this account has no label for): they are dropped, not refused.
     if (!keywords.$seen) ids.add("UNREAD");
     if (keywords.$flagged) ids.add("STARRED");
     if (keywords.$important) ids.add("IMPORTANT");
     return [...ids];
   }
   /** File received mail through users.messages.import: no From check, ordering from the Date header. */
-  private async importRaw(raw: Buffer, labelIds: string[]): Promise<Record<string, unknown>> {
+  private async importRaw(
+    raw: Buffer,
+    labelIds: string[],
+    tag: (labelId: string) => string | null,
+  ): Promise<Record<string, unknown>> {
     const imported = await this.mutate<Partial<GmailMessage> & { id: string }>(
       "messages/import",
       25,
@@ -330,21 +357,28 @@ export class GmailCompose {
       { raw: raw.toString("base64url"), labelIds },
       { internalDateSource: "dateHeader", neverMarkSpam: "true" },
     );
-    // Gmail answers messages.import with the id alone: read the stored message for its thread and labels.
-    const message =
+    // Gmail answers messages.import with the id alone: read the stored message
+    // for its thread and labels. The mail is in Gmail whether or not that read
+    // works, so a failed one leaves out what only Gmail knows.
+    const message: Partial<GmailMessage> & { id: string } =
       imported.threadId && imported.labelIds
-        ? (imported as GmailMessage)
-        : await this.c.api.get<GmailMessage>("messages/" + encodeURIComponent(imported.id), 5, {
-            format: "minimal",
-          });
+        ? imported
+        : await this.c.api
+            .get<GmailMessage>("messages/" + encodeURIComponent(imported.id), 5, { format: "minimal" })
+            .catch(() => imported);
     const labels = message.labelIds ?? labelIds;
     const keywords: Record<string, true> = {};
     if (!labels.includes("UNREAD")) keywords.$seen = true;
     if (labels.includes("STARRED")) keywords.$flagged = true;
     if (labels.includes("IMPORTANT")) keywords.$important = true;
+    for (const id of labels) {
+      const keyword = tag(id);
+      if (keyword) keywords[keyword] = true;
+    }
     return {
       id: "m_" + message.id,
-      threadId: "t_" + message.threadId,
+      blobId: blobId(message.id, null),
+      ...(message.threadId ? { threadId: "t_" + message.threadId } : {}),
       size: message.sizeEstimate ?? raw.length,
       mailboxIds: Object.fromEntries(
         [ALL_MAIL, ...labels.filter((id) => !HIDDEN_LABELS.has(id)).map((id) => "l_" + id)].map((id) => [id, true]),
@@ -396,7 +430,8 @@ export class GmailCompose {
           fail("invalidProperties", "Invalid address list");
         for (const v of input[key] as unknown[]) {
           const a = obj(v);
-          address(a.email);
+          // Draft text is checked and written as text by buildRfc822.
+          if (!RECIPIENTS.includes(key) || !halfTyped(a)) address(a.email);
           if (a.name != null) line(a.name);
         }
       }
@@ -495,13 +530,24 @@ export class GmailCompose {
   async create(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.check();
     this.placement(input);
-    return this.createRaw(await this.rawFromCreate(input), input);
+    const raw = await this.rawFromCreate(input);
+    try {
+      return await this.createRaw(raw, input);
+    } catch (e) {
+      // Google may refuse a header that names no mailbox. The draft is worth
+      // more than the unfinished entry: save it without.
+      const finished =
+        e instanceof GmailNotSent && e.type === "invalidProperties" ? withoutHalfTyped(input) : null;
+      if (!finished) throw e;
+      return this.createRaw(await this.rawFromCreate(finished), finished);
+    }
   }
   private async createRaw(raw: Buffer, input?: Record<string, unknown>): Promise<Record<string, unknown>> {
     let threadId: string | undefined;
     const parent = (input?.inReplyTo as string[] | undefined)?.at(-1);
     if (parent) {
-      const q = 'in:anywhere rfc822msgid:"' + parent.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+      // Gmail search has no escape inside a phrase; the Message-ID is compared below.
+      const q = 'in:anywhere rfc822msgid:"' + parent.replace(/"/g, " ") + '"';
       const found = await this.c.api.get<{ messages?: { id: string; threadId: string }[] }>("messages", 5, {
         q,
         maxResults: "2",
@@ -532,6 +578,7 @@ export class GmailCompose {
     this.c.store.rememberDraft(this.c.email, draft.message.id, draft.id);
     return {
       id: "m_" + draft.message.id,
+      blobId: blobId(draft.message.id, null),
       threadId: "t_" + draft.message.threadId,
       size: raw.length,
       mailboxIds: { all: true, l_DRAFT: true },
@@ -659,9 +706,10 @@ export class GmailCompose {
         rcpts.some((r) => Object.keys(obj(r.parameters ?? {})).length)
       )
         fail("invalidProperties", "Custom SMTP envelopes and extensions are unsupported");
-      const actual = rcpts.map((r) => address(r.email).toLowerCase()).sort();
-      const expected = envelope.rcptTo.map((r) => r.email.toLowerCase()).sort();
-      if (JSON.stringify(actual) !== JSON.stringify(expected))
+      // As sets: an address in both To and Cc is one recipient, and clients may name it twice.
+      const actual = new Set(rcpts.map((r) => address(r.email).toLowerCase()));
+      const expected = new Set(envelope.rcptTo.map((r) => r.email.toLowerCase()));
+      if (actual.size !== expected.size || [...actual].some((a) => !expected.has(a)))
         fail("invalidProperties", "Envelope must match draft recipients");
     }
     return { original, identity, draft, raw, envelope, hold };
@@ -958,6 +1006,7 @@ export class GmailCompose {
     if (Object.keys(emails).length > 20) fail("requestTooLarge", "Too many imports");
     const oldState = await this.c.state();
     if (a.ifInState != null && a.ifInState !== oldState) fail("stateMismatch", "Email state changed");
+    const tag = await this.c.tags();
     const created: Record<string, unknown> = Object.create(null),
       notCreated: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(emails))
@@ -967,12 +1016,12 @@ export class GmailCompose {
           if (!["blobId", "mailboxIds", "keywords", "receivedAt"].includes(k))
             fail("invalidProperties", "Unsupported import property");
         // receivedAt is accepted for compatibility; Gmail orders imported mail by its Date header.
-        const labelIds = await this.importLabels(p);
+        const labelIds = await this.importLabels(p, tag);
         if (typeof p.blobId !== "string") fail("blobNotFound", "Missing MIME blob");
         const data = await this.c.download(p.blobId as string);
         if (!data.body.length || data.body.length > MAX_RAW) fail("tooLarge", "MIME import exceeds limit");
         if (labelIds) {
-          created[key] = await this.importRaw(data.body, labelIds);
+          created[key] = await this.importRaw(data.body, labelIds, tag);
           continue;
         }
         if (!(await this.c.enabled())) fail("accountReadOnly", "Composition disabled");

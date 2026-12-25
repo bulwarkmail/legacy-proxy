@@ -189,12 +189,15 @@ it("creates a subscription, sends the verification handshake and hides the code"
   expect(listed).toMatchObject({
     id,
     deviceClientId: "dev-1",
-    url: RELAY,
     types: ["EmailDelivery"],
     verified: false,
     keys: null,
   });
   expect(listed).not.toHaveProperty("verificationCode");
+  expect(listed).not.toHaveProperty("url");
+  await expect(call("PushSubscription/get", { properties: ["id", "url"] })).rejects.toMatchObject({
+    type: "forbidden",
+  });
   const wrong = await call("PushSubscription/set", {
     update: { [id]: { verificationCode: "nope" } },
   });

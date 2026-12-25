@@ -10,6 +10,7 @@ import { mapMessage } from "../../src/gmail/message.js";
 const email = "labels@example.test";
 const cleanup: (() => void)[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const f of cleanup.splice(0)) f();
 });
 const labels = [
@@ -214,4 +215,44 @@ it("does not fall back to one read per label when Google throttles the batch", a
 
   await expect(mail.labels()).rejects.toMatchObject({ type: "serverUnavailable" });
   expect(get.mock.calls.filter((c) => String(c[0]).startsWith("labels/"))).toHaveLength(0);
+});
+
+it("shows a label renamed in Gmail after a minute, and reports it as a change", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gmail-labels-"));
+  const store = new GmailStore(dir, crypto.randomBytes(32));
+  cleanup.push(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let current = labels;
+  const get = vi.fn(async (resource: string) => {
+    // Gmail's history doesn't move for a label change.
+    if (resource === "profile")
+      return { emailAddress: email, historyId: "5", messagesTotal: 2, threadsTotal: 2 };
+    if (resource === "labels") return { labels: current };
+    if (resource.startsWith("labels/")) return current.find((l) => l.id === resource.slice(7));
+    throw Error("Unexpected fixture resource " + resource);
+  });
+  const mail = new GmailMail(email, { get } as any, store);
+  const methods = mail.methods();
+  const accountId = mail.accountId;
+  const details = () => get.mock.calls.filter((c) => c[0].startsWith("labels/")).length;
+  const before = (await methods["Mailbox/get"]!({ accountId })) as any;
+  const read = details();
+
+  // An unchanged list keeps the counters it has.
+  vi.setSystemTime(Date.now() + 61_000);
+  expect(((await methods["Mailbox/get"]!({ accountId })) as any).state).toBe(before.state);
+  expect(details()).toBe(read);
+
+  current = labels.map((l) => (l.id === "Label_1" ? { ...l, name: "Invoices" } : l));
+  vi.setSystemTime(Date.now() + 61_000);
+  const after = (await methods["Mailbox/get"]!({ accountId })) as any;
+  expect(after.list.find((b: any) => b.id === "l_Label_1").name).toBe("Invoices");
+  expect(await methods["Mailbox/changes"]!({ accountId, sinceState: before.state })).toMatchObject({
+    created: [],
+    updated: ["l_Label_1"],
+    destroyed: [],
+  });
 });

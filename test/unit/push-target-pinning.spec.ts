@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { Store, type AccountRow, type PushSubscriptionRow } from "../../src/state/store.js";
 import { EventSourceHub } from "../../src/jmap/eventsource.js";
 import { PushDispatcher } from "../../src/push/dispatcher.js";
-import { pushSubscriptionSet } from "../../src/jmap/methods/push.js";
+import { pushSubscriptionGet, pushSubscriptionSet } from "../../src/jmap/methods/push.js";
 import { isPrivateAddress } from "../../src/util/pushTarget.js";
 import { log } from "../../src/util/log.js";
 import {
@@ -173,6 +173,17 @@ describe("what a push subscription may point at when it is created", () => {
         dispatcher: { sendVerification: async () => {}, notifySubscriberChange: () => {} } as never,
       },
     );
+
+  it("keeps the push URL out of what a client can read back", async () => {
+    resolveTo(PUBLIC, PUBLIC);
+    const id = (await create("https://relay.example.org/push/abc")).created!.c!.id as string;
+    const ctx = { account, store, dispatcher: {} as never };
+    const [listed] = (await pushSubscriptionGet({ ids: [id] }, ctx)).list;
+    expect(listed).toMatchObject({ id, deviceClientId: "d", verified: false });
+    expect(listed).not.toHaveProperty("url");
+    await expect(pushSubscriptionGet({ properties: ["id", "keys"] }, ctx)).rejects.toMatchObject({ type: "forbidden" });
+    store.destroyPushSubscription(id, account.id);
+  });
 
   it("refuses a plain http push URL", async () => {
     resolveTo(PUBLIC, PUBLIC);

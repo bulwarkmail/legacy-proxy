@@ -143,6 +143,22 @@ it("paginates exact IDs, de-duplicates pages, reverses and collapses threads, re
     type: "anchorNotFound",
   });
 });
+it("asks Gmail again for a search after a minute, and not for a folder listing", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { mail, get } = setup();
+  const listings = async (filter: unknown) => {
+    const before = get.mock.calls.length;
+    await mail.methods()["Email/query"]!({ accountId: mail.accountId, filter, limit: 2 });
+    return get.mock.calls.slice(before).filter((c) => c[0] === "messages").length;
+  };
+  const read = { operator: "AND", conditions: [{ inMailbox: "l_INBOX" }, { hasKeyword: "$seen" }] };
+  for (const filter of [{ subject: "test" }, read, { inMailbox: "l_INBOX" }])
+    expect(await listings(filter)).toBeGreaterThan(0);
+  for (const filter of [{ subject: "test" }, read]) expect(await listings(filter)).toBe(0);
+  vi.setSystemTime(Date.now() + 61_000);
+  for (const filter of [{ subject: "test" }, read]) expect(await listings(filter)).toBeGreaterThan(0);
+  expect(await listings({ inMailbox: "l_INBOX" })).toBe(0);
+});
 it("maps labels, charset, immutable part blobs, truncation and attachments", async () => {
   const get = vi.fn(async (p: any) => Buffer.from(p.body.data, "base64url"));
   const result = await mapMessage(
@@ -240,7 +256,9 @@ it("rejects other accounts and writes, invalidates mailbox state on label change
     type: "accountReadOnly",
   });
   const old = await mail.mailboxState();
-  store.cache(email, "labels:g123", [{ ...labels[0], name: "renamed" }], 60000);
+  const renamed = [{ ...labels[0], name: "renamed" }];
+  store.cache(email, "labellist:g123", { labels: renamed }, 60000);
+  store.cache(email, "labels:g123", renamed, 60000);
   expect(await mail.mailboxState()).not.toBe(old);
   expect(
     await methods["Mailbox/changes"]!({
@@ -292,6 +310,16 @@ it("matches every word of a free-text search and excludes mailboxes", () => {
   );
   expect(() => gmailFilter({ text: "  " }, boxes)).toThrow();
   expect(() => gmailFilter({ inMailboxOtherThan: "l_TRASH" }, boxes)).toThrow();
+});
+it("searches address, subject and body fields for each word and quoted phrase", () => {
+  expect(gmailFilter({ subject: '"quarterly report"' }, labels)).toBe('subject:"quarterly report"');
+  expect(gmailFilter({ from: 'jane "Doe Ltd"' }, labels)).toBe('from:"jane" from:"Doe Ltd"');
+  expect(gmailFilter({ body: 'invoice "net 30"' }, labels)).toBe('"invoice" "net 30"');
+  // A quote without its pair separates words; a backslash is a character like any other.
+  expect(gmailFilter({ to: 'a"b\\c' }, labels)).toBe('to:"a" to:"b\\c"');
+  expect(() => gmailFilter({ subject: '""' }, labels)).toThrow();
+  const quoted = [...labels, { id: "Label_1", name: 'The "A" list', type: "user" }];
+  expect(gmailFilter({ inMailbox: "l_Label_1" }, quoted)).toBe('label:"The  A  list"');
 });
 it("rotates bridge passwords and leaves non-bridge passwords to the legacy backend", async () => {
   const { store, mail } = setup();
@@ -808,6 +836,36 @@ it("finds the inbox by role so push previews work, and rejects unknown mailbox f
   await expect(call({ sortOrder: 1 })).rejects.toMatchObject({
     type: "unsupportedFilter",
   });
+});
+
+it("filters mailboxes by subscription and sorts them by order and name", async () => {
+  const { mail, get } = setup();
+  const fixture = get.getMockImplementation()!;
+  const user = [
+    { id: "Label_1", name: "Zebra", type: "user", labelListVisibility: "labelShow" },
+    { id: "Label_2", name: "apple", type: "user", labelListVisibility: "labelHide" },
+  ];
+  get.mockImplementation(async (resource: string, cost: number, params: any = {}) =>
+    resource === "labels" ? { labels: [...user, ...labels] } : fixture(resource, cost, params),
+  );
+  const ids = async (args: Record<string, unknown>) =>
+    ((await mail.methods()["Mailbox/query"]!({ accountId: mail.accountId, ...args })) as any).ids;
+  expect(await ids({ filter: { isSubscribed: false } })).toEqual(["l_Label_2"]);
+  expect(await ids({ filter: { isSubscribed: true } })).toEqual(["all", "l_Label_1", "l_INBOX"]);
+  expect(await ids({ sort: [] })).toEqual(["all", "l_Label_1", "l_Label_2", "l_INBOX"]);
+  expect(await ids({ sort: [{ property: "sortOrder" }, { property: "name" }] })).toEqual([
+    "l_INBOX",
+    "all",
+    "l_Label_2",
+    "l_Label_1",
+  ]);
+  expect(await ids({ sort: [{ property: "name", isAscending: false }] })).toEqual([
+    "l_Label_1",
+    "l_INBOX",
+    "l_Label_2",
+    "all",
+  ]);
+  await expect(ids({ sort: [{ property: "totalEmails" }] })).rejects.toMatchObject({ type: "unsupportedSort" });
 });
 
 it("answers unread-in-folder queries from the label counters instead of scanning", async () => {
