@@ -65,6 +65,10 @@ check "the wrong name is told apart" "tls_name mail.example.test" \
 check "the server is saved" "mail-example-test" "$(api POST /servers "$(jq -c .server <<<"${suggested}")" | jq -r .id)"
 check "and reachable" "true" "$(api POST /check '{}' | jq -r '[.servers[].services[].reachable] | all')"
 
+# Without DOMAIN the containers are there for this machine only.
+check "the web server is published where it should be" "$([ -n "${DOMAIN}" ] && echo 0.0.0.0:80 || echo 127.0.0.1:80)" \
+  "$("${APP[@]}" port caddy 80)"
+
 # From outside, at the one address.
 HOST="${DOMAIN:-bulwark.localhost}"
 URL="$([ -n "${DOMAIN}" ] && echo https || echo http)://${HOST}"
@@ -94,4 +98,11 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 check "and arrives" 1 "${got}"
+
+# Pointing the server elsewhere must not take the stored passwords along.
+moved="$(api GET /servers | jq -c '.servers[0] | .imap.host = "wrong-name.example.test"')"
+check "a new host is announced as signing people out" 2 "$(api POST /servers/mail-example-test/preview "${moved}" | jq -r .signedOut)"
+check "and does" "2 0" "$(api PUT /servers/mail-example-test "${moved}" | jq -r .signedOut) $(api GET /servers | jq -r '.servers[0].accounts')"
+check "a metadata address is refused" "imap.host address_blocked" \
+  "$(api PUT /servers/mail-example-test "$(jq -c '.imap.host = "169.254.169.254"' <<<"${moved}")" | jq -r '.error.fields[0] | "\(.field) \(.code)"')"
 echo "all good${KEEP:+, still running at ${URL}}"

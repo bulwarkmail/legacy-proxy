@@ -13,6 +13,11 @@ services:
     environment:
       PORT: 8080
       DATA_DIR: /data
+      # From the shell or .env when they are set there; else the proxy makes the keys.
+      VAULT_KEY:
+      SESSION_HMAC_KEY:
+      DEFAULT_PROVIDER:
+      PUBLIC_URL:
     volumes:
       - ./data:/data
       # A providers.json in this folder is used when there is one.
