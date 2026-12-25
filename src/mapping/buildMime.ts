@@ -775,7 +775,11 @@ export async function buildRfc822(
   for (const h of create.headers ?? []) {
     const name = h?.name?.trim() ?? "";
     if (!name || isReservedHeader(name)) continue;
-    root.addHeader(name, foldLongRuns(h.value ?? ""));
+    const value = foldLongRuns(h.value ?? "");
+    // MimeNode also encodes ASCII text that holds a quote. Plain ASCII on one
+    // line goes out as it is; anything else is left to MimeNode's encoding.
+    // (The type package declares strings only.)
+    root.addHeader(name, (/^[\t\x20-\x7e]+$/.test(value) ? { prepared: true, foldLines: true, value } : value) as string);
   }
 
   // MimeNode drops Bcc from the output by default. Keep it: the stored draft
