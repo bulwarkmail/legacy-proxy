@@ -234,6 +234,22 @@ describe("serializeVCard", () => {
     expect(c!.addresses!["a1"]).toMatchObject({ street: "Hof 1; Tor 2", locality: "Berlin" });
   });
 
+  it("writes a file inside a vCard 3.0 as a data: URI", () => {
+    const stored = [
+      "BEGIN:VCARD",
+      "VERSION:3.0",
+      "UID:p",
+      "FN:P",
+      "item1.PHOTO;X-CROP=1;TYPE=PNG;ENCODING=b:iVBO",
+      " Rw0K",
+      "LOGO;VALUE=uri:https://example.test/logo.png",
+      "END:VCARD",
+    ].join("\r\n");
+    const text = serializeVCard(parseVCards(stored)[0]!, { preserveFrom: stored });
+    expect(text).toContain("item1.PHOTO;X-CROP=1:data:image/png;base64,iVBORw0K\r\n");
+    expect(text).toContain("LOGO;VALUE=uri:https://example.test/logo.png\r\n");
+  });
+
   it("derives FN from components, org, or email when no full name is given", () => {
     expect(serializeVCard({ uid: "1", name: { components: [{ kind: "given", value: "Ada" }, { kind: "surname", value: "Lovelace" }] } }))
       .toContain("FN:Ada Lovelace");

@@ -472,7 +472,7 @@ describe("ContactCard/set", () => {
     expect(put.body).toContain("EMAIL;TYPE=work:alice+new@example.test");
     expect(put.body).toContain("NOTE:line one\\nline two");
     // Properties we don't model survive the round trip.
-    expect(put.body).toContain("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRg==");
+    expect(put.body).toContain("PHOTO:data:image/jpeg;base64,/9j/4AAQSkZJRg==");
     expect(put.body).toContain("X-CUSTOM-THING:keep me");
     expect(put.body).toContain("UID:alice-uid");
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);

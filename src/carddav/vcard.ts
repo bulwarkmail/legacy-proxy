@@ -571,7 +571,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   push("REV", {}, opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z"));
 
   if (opts.preserveFrom) {
-    for (const raw of unmanagedLines(opts.preserveFrom)) lines.push(raw);
+    for (const raw of unmanagedLines(opts.preserveFrom)) lines.push(toDataUri(raw));
   }
 
   lines.push("END:VCARD");
@@ -599,6 +599,47 @@ export function unmanagedLines(text: string): string[] {
     out.push(line);
   }
   return out;
+}
+
+// Properties that hold a file, and the media type when TYPE names none.
+const INLINE_PROPS: Record<string, { family: string; fallback: string }> = {
+  PHOTO: { family: "image", fallback: "image/jpeg" },
+  LOGO: { family: "image", fallback: "image/png" },
+  SOUND: { family: "audio", fallback: "audio/ogg" },
+  KEY: { family: "application", fallback: "application/octet-stream" },
+};
+const KEY_TYPES: Record<string, string> = { pgp: "application/pgp-keys", x509: "application/x-x509-ca-cert" };
+
+/**
+ * A file written inside the card as vCard 2.1 and 3.0 do it (ENCODING=b or
+ * BASE64, the format in TYPE), as the data: URI vCard 4.0 has for it; null
+ * for any other line.
+ */
+function inlineFile(p: ParsedLine): { mediaType: string; uri: string } | null {
+  const inline = Object.hasOwn(INLINE_PROPS, p.name) ? INLINE_PROPS[p.name] : undefined;
+  const types = (p.params["TYPE"] ?? []).map((t) => t.toLowerCase());
+  const base64 = [...(p.params["ENCODING"] ?? []).map((e) => e.toLowerCase()), ...types].some((e) => e === "b" || e === "base64");
+  if (!inline || !base64) return null;
+  const type = types.find((t) => !["b", "base64", "home", "work", "pref"].includes(t));
+  const mediaType = !type
+    ? inline.fallback
+    : type.includes("/")
+      ? type
+      : p.name === "KEY"
+        ? (KEY_TYPES[type] ?? inline.fallback)
+        : `${inline.family}/${type === "jpg" ? "jpeg" : type}`;
+  return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/\s+/g, "")}` };
+}
+
+/** A line of an existing card for a 4.0 card: a file inside it becomes a data: URI, its other parameters stay. */
+function toDataUri(line: string): string {
+  const parsed = parseLine(line, true);
+  const file = parsed && inlineFile(parsed);
+  if (!file) return line;
+  const head = line.slice(0, line.length - parsed.value.length - 1);
+  const [name, ...params] = splitUnquoted(head, ";");
+  const kept = params.filter((s) => s.includes("=") && !/^(?:ENCODING|TYPE|VALUE|MEDIATYPE)=/i.test(s));
+  return `${[name, ...kept].join(";")}:${file.uri}`;
 }
 
 function fullName(c: JsContact): string {
