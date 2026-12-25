@@ -183,7 +183,7 @@ function eventProps(v: Component): JsEvent {
 
   let duration = prop(v, "DURATION")?.value ?? null;
   if (!duration) {
-    duration = start && end ? formatDuration((utcMs(end) - utcMs(start)) / 1000, allDay) : allDay ? "P1D" : "PT0S";
+    duration = start && end ? durationBetween(start, end, allDay) : allDay ? "P1D" : "PT0S";
   }
   // Floating time has no instant: reading it as UTC shifted Open-Xchange
   // replies (no TZID) by the viewer's offset. Without utcStart the client
@@ -205,7 +205,7 @@ function eventProps(v: Component): JsEvent {
     showWithoutTime: allDay,
     duration,
     utcStart: utcStart === null ? null : isoUtc(utcStart),
-    utcEnd: utcStart === null ? null : isoUtc(utcStart + durationSeconds(duration) * 1000),
+    utcEnd: utcStart === null ? null : isoUtc(endMs(start!.local, start!.tz!, duration)),
     status: (prop(v, "STATUS")?.value.toLowerCase() as string | undefined) ?? "confirmed",
     freeBusyStatus: prop(v, "TRANSP")?.value.toUpperCase() === "TRANSPARENT" ? "free" : "busy",
     privacy: cls === "PRIVATE" ? "private" : cls === "CONFIDENTIAL" ? "secret" : "public",
@@ -571,20 +571,39 @@ function utcStamp(p: ParsedLine | undefined): string | null {
   return d ? isoUtc(utcMs(d)) : null;
 }
 
-function formatDuration(seconds: number, allDay: boolean): string {
+function durationBetween(start: IcalDate, end: IcalDate, allDay: boolean): string {
+  const seconds = (utcMs(end) - utcMs(start)) / 1000;
+  const d = formatDuration(seconds, allDay);
+  // Across a clock change days on the calendar and 24 hours are not the same:
+  // the length is given in hours then.
+  return allDay || endMs(start.local, start.tz ?? "Etc/UTC", d) === utcMs(end) ? d : formatDuration(seconds, false, false);
+}
+
+function formatDuration(seconds: number, allDay: boolean, inDays = true): string {
   const s = Math.max(0, Math.round(seconds));
-  if (allDay || (s > 0 && s % 86400 === 0)) return `P${Math.max(1, Math.round(s / 86400))}D`;
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  if (allDay || (inDays && s > 0 && s % 86400 === 0)) return `P${Math.max(1, Math.round(s / 86400))}D`;
+  const d = inDays ? Math.floor(s / 86400) : 0, h = Math.floor((s - d * 86400) / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   const time = `${h ? `${h}H` : ""}${m ? `${m}M` : ""}${r ? `${r}S` : ""}`;
   return `P${d ? `${d}D` : ""}${time ? `T${time}` : d ? "" : "T0S"}`;
 }
 
-function durationSeconds(d: string): number {
+/**
+ * The instant `duration` after the wall clock in `tz` reads `local`. Weeks and
+ * days move the date and keep the time of day; hours, minutes and seconds are
+ * exact (RFC 5545 §3.3.6, RFC 8984 §1.4.6).
+ */
+function endMs(local: string, tz: string, duration: string): number {
+  const { days, seconds } = parseDuration(duration);
+  const day = days ? utcToLocal(Date.parse(local + "Z") + days * 86_400_000, "Etc/UTC") : local;
+  return localToUtc(day, tz) + seconds * 1000;
+}
+
+function parseDuration(d: string): { days: number; seconds: number } {
   const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(d);
-  if (!m) return 0;
+  if (!m) return { days: 0, seconds: 0 };
   const [, sign, w, dd, h, mi, s] = m.map((x) => x ?? "0");
-  const total = ((Number(w) * 7 + Number(dd)) * 24 + Number(h)) * 3600 + Number(mi) * 60 + Number(s);
-  return sign === "-" ? -total : total;
+  const f = sign === "-" ? -1 : 1;
+  return { days: f * (Number(w) * 7 + Number(dd)), seconds: f * (Number(h) * 3600 + Number(mi) * 60 + Number(s)) };
 }
 
 function prop(c: Component, name: string): ParsedLine | undefined {
@@ -736,7 +755,7 @@ function vevent(
   const out = ["BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc(Date.now())}`];
   if (recurrenceId) out.push(recurrenceId);
   out.push(dateLine("DTSTART", start, tz, allDay));
-  out.push(dateLine("DTEND", addSeconds(start, durationSeconds(String(e.duration ?? (allDay ? "P1D" : "PT0S"))), tz, allDay), tz, allDay));
+  out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay));
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const textLine = (name: string, value: unknown) => {
     const same = sameText(stored, name, value);
@@ -806,10 +825,9 @@ function dateLine(name: string, local: string, tz: string | null, allDay: boolea
   return tz ? `${name};TZID=${tz}:${compact}` : `${name}:${compact}`;
 }
 
-function addSeconds(local: string, secs: number, tz: string | null, allDay: boolean): string {
-  const l = local.slice(0, 19);
-  if (allDay || !tz) return new Date(Date.parse(l + "Z") + secs * 1000).toISOString().slice(0, 19);
-  return utcToLocal(localToUtc(l, tz) + secs * 1000, tz);
+function addDuration(local: string, duration: string, tz: string | null, allDay: boolean): string {
+  const zone = allDay || !tz ? "Etc/UTC" : tz;
+  return utcToLocal(endMs(local.slice(0, 19), zone, duration), zone);
 }
 
 /**

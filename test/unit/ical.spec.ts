@@ -327,6 +327,29 @@ describe("participant details", () => {
   });
 });
 
+describe("durations across a clock change", () => {
+  // Summer time starts on 29 March 2026 in Europe/Berlin.
+  const event = (...lines: string[]) =>
+    icalToEvent(["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:d", "DTSTART;TZID=Europe/Berlin:20260328T100000", ...lines, "END:VEVENT", "END:VCALENDAR"].join("\r\n"), "e", "c")!;
+
+  it.each([
+    ["P2D", "20260330T100000", "2026-03-30T08:00:00Z"],
+    ["P1DT2H", "20260329T120000", "2026-03-29T10:00:00Z"],
+    ["PT48H", "20260330T110000", "2026-03-30T09:00:00Z"],
+  ])("keeps the time of day over days and counts hours exactly: %s", (duration, end, utcEnd) => {
+    const ev = event(`DURATION:${duration}`);
+    expect(ev).toMatchObject({ duration, utcEnd });
+    expect(eventToIcal(ev)).toMatch(new RegExp(`^DTEND;TZID=Europe/Berlin:${end}\\r?$`, "m"));
+  });
+
+  it("gives the length between a start and an end in hours", () => {
+    const ev = event("DTEND;TZID=Europe/Berlin:20260330T100000");
+    expect(ev).toMatchObject({ duration: "PT47H", utcEnd: "2026-03-30T08:00:00Z" });
+    expect(eventToIcal(ev)).toMatch(/^DTEND;TZID=Europe\/Berlin:20260330T100000\r?$/m);
+    expect(event("DTEND;TZID=Europe/Berlin:20260328T113000")).toMatchObject({ duration: "PT1H30M" });
+  });
+});
+
 describe("quote marks in names", () => {
   it.each([['Tom 5"', "Tom 5'"], ['Robert "Bob" Smith', "Robert 'Bob' Smith"], ['Smith, Robert "Bob"', "Smith, Robert 'Bob'"]])("keeps the participant %s", (name, read) => {
     const ics = eventToIcal({
