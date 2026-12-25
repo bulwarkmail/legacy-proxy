@@ -6,7 +6,8 @@ name: Build and publish Docker image
 # enough that multi-arch builds under qemu-user are not dependable.
 #
 # Images are published from main and v* tags only. For an image of another
-# branch, run this workflow by hand on that branch.
+# branch, run this workflow by hand on that branch. The tags are set only after
+# the unit tests (tests.yml) passed.
 #
 # Every published manifest list gets a signed build provenance attestation,
 # pushed to GHCR next to it:
@@ -25,6 +26,13 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # On pull requests tests.yml runs on its own.
+  tests:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+
   build:
     strategy:
       fail-fast: false
@@ -95,7 +103,7 @@ jobs:
 
   merge:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [tests, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
