@@ -86,6 +86,12 @@ describe("body values", () => {
     expect(email.preview).toBe("Welcome");
   });
 
+  it("leaves a tag inside a comment or an attribute out of the preview", async () => {
+    const html = '<!-- <td> --><p title="a <b">Welcome</p>';
+    const email = await fetchOne(Buffer.from(Buffer.from(html).toString("base64")));
+    expect(email.preview).toMatch(/^[^<]*Welcome$/);
+  });
+
   it("previews a long HTML part of unclosed tags without delay", async () => {
     const html = "<p>Welcome</p>" + "<".repeat(120_000) + "<style".repeat(20_000);
     const email = await fetchOne(Buffer.from(Buffer.from(html).toString("base64")));
