@@ -281,13 +281,13 @@ $EDITOR providers.json   # point the `generic` entry at your IMAP/SMTP/Sieve/Car
 docker compose -f compose.prod.yml up -d
 ```
 
-The compose file pulls `ghcr.io/bulwarkmail/legacy-proxy:1.0`, which follows
-the 1.0.x releases. Each release is also tagged with its full version
-(`1.0.0`); `latest` and `main` follow the main branch and are not releases.
+The compose file pulls `ghcr.io/bulwarkmail/legacy-proxy:1`, which follows
+the 1.x releases. Each release is also tagged with its full version
+(`1.1.0`); `latest` and `main` follow the main branch and are not releases.
 Every image carries a signed build provenance attestation:
 
 ```bash
-gh attestation verify oci://ghcr.io/bulwarkmail/legacy-proxy:1.0.0 --owner bulwarkmail
+gh attestation verify oci://ghcr.io/bulwarkmail/legacy-proxy:1.1.0 --owner bulwarkmail
 ```
 
 `curl http://localhost:8080/healthz` returns `{"ok":true}` once the server is
