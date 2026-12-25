@@ -29,6 +29,8 @@ export function emailPatch(
    * ignores adding a label a message has or removing one it lacks.
    */
   unsure = false,
+  /** Whether user labels are offered as `$label:` keywords. When not, such a keyword is one Gmail has no place for. */
+  labelTags = true,
 ): { addLabelIds: string[]; removeLabelIds: string[] } {
   const p = object(patch);
   const current = new Set(message.labelIds ?? []);
@@ -60,7 +62,7 @@ export function emailPatch(
       set(mapped.label, mapped.inverse ? !value : value);
       return;
     }
-    if (key.toLowerCase().startsWith(LABEL_KEYWORD)) {
+    if (labelTags && key.toLowerCase().startsWith(LABEL_KEYWORD)) {
       const label = tagged(key);
       if (label) return set(label.id, value);
       // Removing a tag no label answers to leaves the message as it is;

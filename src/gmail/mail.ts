@@ -1855,7 +1855,7 @@ export class GmailMail {
                 5,
                 { format: "minimal" },
               );
-          const delta = emailPatch(message, patch, labels, held !== null);
+          const delta = emailPatch(message, patch, labels, held !== null, this.labelTags);
           const result =
             delta.addLabelIds.length || delta.removeLabelIds.length
               ? await relabel(message, delta)

@@ -9,6 +9,7 @@ import { emailPatch } from "../../src/gmail/write.js";
 import { gmailFilter } from "../../src/gmail/filter.js";
 import { labelKeyword } from "../../src/gmail/message.js";
 import { JmapError } from "../../src/jmap/errors.js";
+import { GMAIL_MODIFY } from "../../src/gmail/config.js";
 
 const email = "tagger@gmail.com";
 const profile = { emailAddress: email, historyId: "7", messagesTotal: 1, threadsTotal: 1 };
@@ -97,6 +98,30 @@ it("refuses to invent a label for an unknown tag, but forgets one without compla
     addLabelIds: [],
     removeLabelIds: [],
   });
+});
+
+it("leaves labels alone when label tags are switched off", async () => {
+  const store = open();
+  await store.save(
+    email,
+    { mech: "XOAUTH2", username: email, refreshToken: "refresh", scopes: [GMAIL_MODIFY] },
+    { profile, labels },
+  );
+  const get = vi.fn(async (resource: string) => {
+    if (resource === "profile") return profile;
+    if (resource === "labels") return { labels };
+    if (resource === "messages/a") return message;
+    throw Error("Unexpected fixture resource " + resource);
+  });
+  const mutate = vi.fn();
+  const mail = new GmailMail(email, { get, mutate } as never, store, true, false, false, undefined, false, false);
+  const update = async (patch: unknown) =>
+    (await mail.methods()["Email/set"]!({ accountId: mail.accountId, update: { m_a: patch } })) as any;
+  for (const patch of [{ "keywords/$label:da_leggere": true }, { keywords: { $seen: true, "$label:da_leggere": true } }])
+    expect((await update(patch)).notUpdated.m_a.type).toBe("invalidProperties");
+  // The message shows no such keyword, so taking one off changes nothing.
+  expect((await update({ "keywords/$label:fornitori~1societ=c3=a0_agricola": null })).notUpdated).toBeNull();
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("strips labels only when the keywords it is given mention tags at all", () => {
