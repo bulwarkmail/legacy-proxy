@@ -1,9 +1,10 @@
 name: Unit tests
 
+# On main and v* tags, docker.yml calls this workflow and publishes the image
+# only when it passed.
+
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
+  workflow_call:
   pull_request:
     branches: [main]
   workflow_dispatch:
