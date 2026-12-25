@@ -327,6 +327,25 @@ export class GmailMail {
     return out;
   }
   /**
+   * Adds what a run of history delivered to what the next push announces.
+   * `since` is where the run starts; what another run has moved the cursor
+   * past already is left to that one. Returns the messages it added.
+   */
+  private async noteDeliveries(records: HistoryRecord[], since: string): Promise<string[]> {
+    const fresh = () => {
+      const cursor = this.store.cursor(this.email);
+      if (cursor === since) return records;
+      return cursor ? records.filter((h) => BigInt(h.id) > BigInt(cursor)) : [];
+    };
+    const found = await this.deliveries(fresh());
+    // The cursor may have moved while Gmail was asked about a message.
+    const still = addedMessages(fresh());
+    const delivered = found.filter((id) => still.has(id));
+    // Capped: without push nothing ever drains it.
+    this.undelivered = [...new Set([...this.undelivered, ...delivered])].slice(-MAX_BATCH);
+    return delivered;
+  }
+  /**
    * Push/recovery entry point: refresh the profile and run the incremental
    * engine. What it finds is offered again by the next run until the caller
    * has published it and called {@link pushPublished}.
@@ -465,11 +484,7 @@ export class GmailMail {
     this.syncFlight = (async () => {
       try {
         const history = await readHistory(this.api, cursor);
-        const delivered = await this.deliveries(history.records);
-        // Capped: without push nothing ever drains it.
-        this.undelivered = [
-          ...new Set([...this.undelivered, ...delivered]),
-        ].slice(-MAX_BATCH);
+        const delivered = await this.noteDeliveries(history.records, cursor);
         if (this.store.revision(this.email) === revision) {
           const changed = classify(history.records);
           this.applyHistory(history.historyId, changed);
@@ -1968,6 +1983,7 @@ export class GmailMail {
         "cannotCalculateChanges",
         "Too many changes; reload the current mailbox",
       );
+    await this.noteDeliveries(history.records, start);
     // Do not claim that a later history cursor is already reflected in local cached reads.
     this.applyHistory(history.historyId, classify(history.records));
     return {
