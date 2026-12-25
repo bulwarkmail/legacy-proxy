@@ -675,6 +675,15 @@ describe("AddressBook/set", () => {
     expect(pp.body).toContain("<D:displayname>Renamed</D:displayname>");
   });
 
+  it("refuses to make another book the default, and accepts the one that is", async () => {
+    const first = Buffer.from(dav.addBook("personal", "Personal")).toString("base64url");
+    const second = Buffer.from(dav.addBook("work", "Work")).toString("base64url");
+    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: second }, ctx)).rejects.toMatchObject({
+      type: "invalidArguments",
+    });
+    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: first }, ctx)).resolves.toMatchObject({ notUpdated: null });
+  });
+
   it("rejects unsupported properties and empty names", async () => {
     const href = dav.addBook("personal", "Personal");
     const id = Buffer.from(href).toString("base64url");
