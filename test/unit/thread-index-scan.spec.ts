@@ -73,6 +73,29 @@ describe("thread index scan", () => {
     expect(log.selects.sort()).toEqual(["INBOX", "[Gmail]/All Mail"]);
   });
 
+  it("keeps a folder's messages when the server refuses the search, and looks again", async () => {
+    const folders: Record<string, Status> = { INBOX: { messages: 1, uidNext: 2, uidValidity: 1n } };
+    const { client } = fakeServer(folders);
+    const account = store.upsertAccount({ slug: "c", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+    const ctx = { account, client, store };
+    await buildThreadIndex(ctx);
+    const { id } = store.prep(`SELECT id FROM mailbox WHERE account_id = ?`).get(account.id) as { id: number };
+    store.upsertEmailCacheRows([1, 2, 3].map((uid) => ({ accountId: account.id, mailboxId: id, uidvalidity: 1, uid, threadId: `T${uid}` })));
+    const uids = () => store.getEmailCacheUids(account.id, id).sort((a, b) => a - b);
+
+    folders.INBOX = { messages: 2, uidNext: 4, uidValidity: 1n };
+    const answer = (found: number[] | false) => ((client as unknown as { search: unknown }).search = async () => found);
+    answer(false);
+    store.bumpState(account.id, "email");
+    await buildThreadIndex(ctx);
+    expect(uids()).toEqual([1, 2, 3]);
+
+    answer([1, 3]);
+    store.bumpState(account.id, "email");
+    await buildThreadIndex(ctx);
+    expect(uids()).toEqual([1, 3]);
+  });
+
   it("shares one build between requests that arrive together", async () => {
     const { client, log } = fakeServer({ INBOX: { messages: 1, uidNext: 2, uidValidity: 1n } });
     const account = store.upsertAccount({ slug: "b", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });

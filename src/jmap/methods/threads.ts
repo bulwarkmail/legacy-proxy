@@ -186,6 +186,7 @@ async function syncMailboxScan(
   // Reconcile expunges (and self-heal any cache gaps): only when the row
   // count disagrees with EXISTS, ask the server for the live UID set.
   const cachedUids = store.getEmailCacheUids(account.id, mailboxId);
+  let messages = exists;
   if (cachedUids.length !== exists && !shouldReconcileUidsBySearch(exists, cachedUids.length)) {
     log.info(
       { mailboxId, exists, cached: cachedUids.length },
@@ -193,7 +194,11 @@ async function syncMailboxScan(
     );
   } else if (cachedUids.length !== exists) {
     const searchResult = exists > 0 ? await client.search({ all: true }, { uid: true }) : [];
-    const live = new Set(Array.isArray(searchResult) ? (searchResult as number[]) : []);
+    // Refused by the server (false), the search says nothing about the rows:
+    // they stay, and the count they have makes the next build look again.
+    const answered = Array.isArray(searchResult);
+    if (!answered) messages = cachedUids.length;
+    const live = new Set(answered ? (searchResult as number[]) : cachedUids);
     const stale = cachedUids.filter((uid) => !live.has(uid));
     store.deleteEmailCacheUids(account.id, mailboxId, stale);
     const cachedSet = new Set(cachedUids);
@@ -233,7 +238,7 @@ async function syncMailboxScan(
     mailbox_id: mailboxId,
     uidvalidity,
     uidnext: plan.uidnext,
-    messages: exists,
+    messages,
     scanned_at: Date.now(),
   });
 }

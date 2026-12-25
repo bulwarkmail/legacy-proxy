@@ -41,6 +41,8 @@ interface Folder {
 
 function fakeServer(folders: Record<string, Folder>) {
   const searched: string[] = [];
+  /** Folders whose SEARCH the server refuses, which imapflow answers with false. */
+  const refused = new Set<string>();
   let held: Promise<void> = Promise.resolve();
   const client = {
     mailbox: false as unknown,
@@ -76,6 +78,7 @@ function fakeServer(folders: Record<string, Folder>) {
     search: async () => {
       const p = (client.mailbox as { path: string }).path;
       searched.push(p);
+      if (refused.has(p)) return false;
       return [...folders[p]!.labelled];
     },
     fetch: async function* (_set: unknown, _q: unknown) {
@@ -83,7 +86,7 @@ function fakeServer(folders: Record<string, Folder>) {
       for (const uid of folders[p]!.labelled) yield { uid, internalDate: new Date(Date.UTC(2026, 10, 1, 0, uid)) };
     },
   };
-  return { client: client as unknown as ImapFlow, searched };
+  return { client: client as unknown as ImapFlow, searched, refused };
 }
 
 async function labelQuery(ctx: { account: { id: number }; client: ImapFlow; store: Store }, trashId: string) {
@@ -125,6 +128,30 @@ it("searches again only the folders that changed", async () => {
   searched.length = 0;
   expect((await labelQuery(ctx, trashId)).total).toBe(3);
   expect(searched).toEqual(["INBOX"]);
+});
+
+it("takes a refused search for no answer, not for an empty folder", async () => {
+  const account = store.upsertAccount({ slug: "e", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  const { client, refused } = fakeServer({
+    INBOX: { uids: [1, 2], labelled: [1], modseq: 10 },
+    Archive: { uids: [1], labelled: [1], modseq: 20 },
+    Trash: { uids: [], labelled: [], modseq: 40 },
+  });
+  const ctx = { account, client, store };
+  const folders = await listMailboxes(client, account, store);
+  const inbox = folders.find((m) => m.role === "inbox")!.id;
+  const inInbox = () => emailQuery({ accountId: String(account.id), filter: { inMailbox: inbox } } as never, ctx as never);
+  const trashId = folders.find((m) => m.role === "trash")!.id;
+
+  refused.add("INBOX").add("Archive");
+  await expect(inInbox()).rejects.toMatchObject({ type: "serverUnavailable" });
+  await expect(labelQuery(ctx, trashId)).rejects.toMatchObject({ type: "serverUnavailable" });
+  refused.delete("Archive");
+  expect((await labelQuery(ctx, trashId)).total).toBe(1);
+  // Nothing of it was kept.
+  refused.clear();
+  expect((await labelQuery(ctx, trashId)).total).toBe(2);
+  expect((await inInbox()).total).toBe(1);
 });
 
 it("searches a folder again after an expunge that left its modseq alone", async () => {
