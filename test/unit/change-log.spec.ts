@@ -29,3 +29,12 @@ it("cannot replay a period that contains an unlogged state move", () => {
   expect(store.entriesSince(1, "email", s0, s2)).toBeNull();
   expect(store.entriesSince(1, "email", s1, s2)).toEqual([{ state: s2, action: "created", id: "b" }]);
 });
+
+it("cannot replay a state that lost some of its entries", () => {
+  const ids = (from: number) => Array.from({ length: 500 }, (_, i) => `m${from + i}`);
+  const s1 = store.recordChanges(1, "email", { updated: ids(0) });
+  store.recordChanges(1, "email", { updated: ids(500) });
+  const s3 = store.recordChanges(1, "email", { destroyed: ids(1000) });
+  expect(store.entriesSince(1, "email", s1 - 1, s3)).toBeNull();
+  expect(store.entriesSince(1, "email", s1, s3)).toHaveLength(1000);
+});

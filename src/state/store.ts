@@ -834,6 +834,8 @@ export class Store {
   // can observe.
   private static readonly CHANGE_LOG_LIMIT = 1024;
   private changeLog = new Map<string, ChangeLogEntry[]>();
+  /** Per log, the highest state an entry was evicted from. */
+  private changeLogEvicted = new Map<string, number>();
 
   recordChanges(
     accountId: number,
@@ -852,7 +854,10 @@ export class Store {
     for (const id of created) buf.push({ state: newState, action: "created", id });
     for (const id of updated) buf.push({ state: newState, action: "updated", id });
     for (const id of destroyed) buf.push({ state: newState, action: "destroyed", id });
-    while (buf.length > Store.CHANGE_LOG_LIMIT) buf.shift();
+    if (buf.length > Store.CHANGE_LOG_LIMIT) {
+      const evicted = buf.splice(0, buf.length - Store.CHANGE_LOG_LIMIT);
+      this.changeLogEvicted.set(key, evicted[evicted.length - 1]!.state);
+    }
     this.changeLog.set(key, buf);
     return newState;
   }
@@ -870,6 +875,8 @@ export class Store {
     // If the oldest entry's state > sinceState + 1 then we're missing the
     // intermediate ones (got evicted). Conservative: bail.
     if (buf[0]!.state > sinceState + 1) return null;
+    // A state can have lost only some of its entries.
+    if (sinceState < (this.changeLogEvicted.get(key) ?? 0)) return null;
     return buf.filter((e) => e.state > sinceState && e.state <= currentState);
   }
 
@@ -879,6 +886,7 @@ export class Store {
   // that hides the change.
   bumpState(accountId: number, kind: string): number {
     this.changeLog.delete(`${accountId}|${kind}`);
+    this.changeLogEvicted.delete(`${accountId}|${kind}`);
     return this.nextState(accountId, kind);
   }
 
