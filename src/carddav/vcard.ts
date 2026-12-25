@@ -314,7 +314,8 @@ function resources(id: string, kinds: Record<string, string | null>, strict = fa
       const inline = /^data:/i.test(e.uri);
       // A data: URI without a media type takes the entry's.
       const uri = e.mediaType && /^[\w.+-]+\/[\w.+-]+$/.test(e.mediaType) ? e.uri.replace(/^data:;?(?=base64,)/i, `data:${e.mediaType};`) : e.uri;
-      return { name, params: { ...detailParams(e), MEDIATYPE: e.mediaType && !inline ? [e.mediaType] : undefined }, value: uriOrText(uri) };
+      const params = { VALUE: name === "KEY" && !HAS_SCHEME.test(uri) ? ["text"] : undefined, ...detailParams(e) };
+      return { name, params: { ...params, MEDIATYPE: e.mediaType && !inline ? [e.mediaType] : undefined }, value: uriOrText(uri) };
     }),
   };
 }
@@ -334,7 +335,8 @@ const EXTRAS: Record<string, Extra> = {
     },
   },
   media: resources("m", { PHOTO: "photo", LOGO: "logo", SOUND: "sound" }, true),
-  cryptoKeys: resources("k", { KEY: null }, true),
+  // A key may be written out as text (RFC 6350 §6.8.1).
+  cryptoKeys: resources("k", { KEY: null }),
   calendars: resources("c", { CALURI: "calendar", FBURL: "freeBusy" }),
   schedulingAddresses: resources("s", { CALADRURI: null }),
   directories: resources("d", { SOURCE: "entry", "ORG-DIRECTORY": "directory" }),
@@ -455,7 +457,15 @@ function entriesOf(prop: string, value: unknown): Array<[string, unknown]> | nul
     const { grammaticalGender, pronouns } = value as NonNullable<JsContact["speakToAs"]>;
     entries = [["grammaticalGender", grammaticalGender], ...Object.entries(pronouns ?? {}).map(([k, v]): [string, unknown] => [`pronouns/${k}`, v])];
   }
-  return entries.filter(([, v]) => v != null && v !== false && v !== "");
+  return entries.filter(([, v]) => !isBlank(v));
+}
+
+/** An entry that says nothing, such as one read from an empty "LANG:" line. It is left out like an empty phone number. */
+function isBlank(v: unknown): boolean {
+  if (v == null || v === false || v === "") return true;
+  if (typeof v !== "object") return false;
+  const e = v as Record<string, unknown>;
+  return !e["user"] && ["uri", "language", "value", "pronouns"].some((k) => e[k] === "");
 }
 
 const STORED_PROPS = new Set([

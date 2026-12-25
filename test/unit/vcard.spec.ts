@@ -275,6 +275,22 @@ describe("serializeVCard", () => {
     expect(parseVCards(serializeVCard(card))[0]).toMatchObject(extras);
   });
 
+  it("stores a key written out as text and leaves out entries that say nothing", () => {
+    const card = {
+      uid: "x",
+      name: { full: "X" },
+      cryptoKeys: { k0: { uri: "mQENBF+a/b=" }, k1: { uri: "" } },
+      onlineServices: { u0: { uri: "" }, u1: { uri: "", user: "ada" } },
+      preferredLanguages: { l0: { language: "" } },
+    };
+    expect(unstoredProps(card)).toEqual([]);
+    const text = serializeVCard(card);
+    expect(text).toContain("KEY;VALUE=text:mQENBF+a/b=\r\n");
+    expect(text).toContain("IMPP;USERNAME=ada:ada\r\n");
+    expect(text).not.toContain("LANG");
+    expect(parseVCards(text)[0]!.cryptoKeys).toEqual({ k1: { uri: "mQENBF+a/b=" } });
+  });
+
   it("keeps the line of an entry that didn't change and drops the one of an entry that did", () => {
     const stored = [
       "BEGIN:VCARD",
