@@ -257,19 +257,18 @@ export class PushIdleManager {
     // Open INBOX. imapflow returns a lock that other ops would normally need;
     // we hold it for the lifetime of the connection so IDLE never gets
     // interrupted by a mid-flight FETCH on this socket.
-    let inbox: unknown;
     try {
-      inbox = await client.mailboxOpen("INBOX");
+      const inbox = await client.mailboxOpen("INBOX");
+      if (worker.closing) {
+        client.logout().catch(() => {});
+        return;
+      }
+      this.noteInbox(account.id, inbox);
     } catch (err) {
       // The server can refuse INBOX and keep the connection.
       client.logout().catch(() => {});
       throw err;
     }
-    if (worker.closing) {
-      client.logout().catch(() => {});
-      return;
-    }
-    this.noteInbox(account.id, inbox);
 
     worker.client = client;
     worker.backoffMs = RECONNECT_MIN_MS;
