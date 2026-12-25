@@ -1514,11 +1514,13 @@ async function applyEmailUpdatesBatched(
       const result = await runUpdate(ops, ctx);
       for (const op of ops) done(op, result);
     } catch (err) {
+      const { srcMbox, destMbox } = ops[0]!;
+      // Said of the folder, so it holds for every message, and nothing moved yet.
+      const forAll = err instanceof JmapError && err.type !== "serverFail";
       // Without the MOVE extension a move is a copy and then a delete. When
       // the delete was refused the copies are there, and a retry would add more.
-      const { srcMbox, destMbox } = ops[0]!;
-      const copied = destMbox !== null && !ctx.client.capabilities.has("MOVE");
-      if (copied || ops.length === 1) {
+      const copied = destMbox !== null && !forAll && !ctx.client.capabilities.has("MOVE");
+      if (forAll || copied || ops.length === 1) {
         for (const op of ops) out.notUpdated[op.id] = toSetError(err);
         if (copied) {
           out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
@@ -1530,7 +1532,13 @@ async function applyEmailUpdatesBatched(
       // per-id success/error reporting stays exact.
       for (const op of ops) {
         try {
-          done(op, await runUpdate([op], ctx));
+          const result = await runUpdate([op], ctx);
+          if (destMbox && result.gone.has(op.uid)) {
+            // A MOVE that failed may have moved some of its messages.
+            out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+            out.changes.incomplete = true;
+          }
+          done(op, result);
         } catch (e) {
           out.notUpdated[op.id] = toSetError(e);
         }

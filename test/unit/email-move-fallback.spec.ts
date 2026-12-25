@@ -3,7 +3,7 @@
 // tried again.
 
 import { expect, it } from "vitest";
-import { emailSet } from "../../src/jmap/methods/email.js";
+import { emailChanges, emailSet } from "../../src/jmap/methods/email.js";
 import { fakeFolders } from "./fake-folders.js";
 
 it.each([1, 2])("copies %i messages once when the delete is refused, and lets clients see the copies", async (count) => {
@@ -17,4 +17,26 @@ it.each([1, 2])("copies %i messages once when the delete is refused, and lets cl
   expect(Object.keys(res.notUpdated ?? {}).sort()).toEqual([...ids].sort());
   expect(f.folders.Archive!.messages).toHaveLength(count);
   expect(res.newState).not.toBe(res.oldState);
+});
+
+it("lets clients see what a failed MOVE did move", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const [first, second] = [f.add("INBOX"), f.add("INBOX")];
+  const { newState } = await emailSet({ accountId: f.accountId, update: { [second]: { "keywords/$seen": true } } }, f.ctx);
+  const move = f.ctx.client.messageMove.bind(f.ctx.client);
+  f.ctx.client.messageMove = async (range, dest, options) => {
+    const uids = range as number[];
+    if (uids.length === 1) return move(range, dest, options);
+    await move(uids.slice(0, 1), dest, options);
+    return false;
+  };
+  const res = await emailSet(
+    { accountId: f.accountId, update: { [first]: { mailboxIds: f.in("Archive") }, [second]: { mailboxIds: f.in("Archive") } } },
+    f.ctx,
+  );
+  expect(res.updated).toEqual({ [second]: null });
+  expect(f.folders.Archive!.messages).toHaveLength(2);
+  await expect(emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
 });
