@@ -95,3 +95,17 @@ it("keeps the ids and the order of the folders below a renamed one", async () =>
   expect(after.find((m) => m.id === other)).toMatchObject({ name: "x", parentId: boxes[4]!.id });
   expect(after).toHaveLength(6);
 });
+
+it("refuses a name that holds the server's separator, and leaves the folders as they are", async () => {
+  const acc = account();
+  const { client, renames } = fakeServer("/", ["INBOX", "2026", "Bills"]);
+  const bills = (await listMailboxes(client, acc, store)).find((m) => m.name === "Bills")!.id;
+  const result = await mailboxSet(
+    { accountId: String(acc.id), create: { c1: { name: "2026/Invoices" } }, update: { [bills]: { name: "2026/Bills" } } },
+    { account: acc, client, store },
+  );
+  const refused = { type: "invalidProperties", properties: ["name"] };
+  expect(result.notCreated?.c1).toMatchObject(refused);
+  expect(result.notUpdated?.[bills]).toMatchObject(refused);
+  expect(renames).toEqual([]);
+});

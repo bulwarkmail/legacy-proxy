@@ -641,14 +641,24 @@ function joinPath(parent: string, leaf: string, delim: string): string {
   return parent.endsWith(delim) ? parent + leaf : parent + delim + leaf;
 }
 
+/** A folder's name as a client gives it: one level of the hierarchy, so never holding its separator. */
+function checkedLeaf(value: unknown, delim: string): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name) {
+    throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
+  }
+  if (name.includes(delim)) {
+    throw new JmapError("invalidProperties", `a folder name can't contain "${delim}" on this mail server`, {
+      properties: ["name"],
+    });
+  }
+  return name;
+}
+
 async function applyMailboxCreate(
   payload: Record<string, unknown>,
   ctx: { account: AccountRow; client: ImapFlow; store: Store },
 ): Promise<MailboxJson> {
-  const name = (payload.name as string | undefined)?.trim();
-  if (!name) {
-    throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
-  }
   const parentId = payload.parentId as string | null | undefined;
   let delim = "/";
   let parentPath = "";
@@ -667,7 +677,7 @@ async function applyMailboxCreate(
       .get(ctx.account.id) as { delim: string } | undefined;
     if (any?.delim) delim = any.delim;
   }
-  const fullPath = joinPath(parentPath, name, delim);
+  const fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
 
   // RFC 8621 §2.5: reject duplicate (parent, name). The proxy's cache was
   // refreshed at the top of mailboxSet, so a hit here means the name really
@@ -733,6 +743,9 @@ async function applyMailboxUpdate(
   const row = lookupMailboxRow(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!row) throw notFound();
 
+  const delim = row.delim || "/";
+  const renameName = patch.name == null ? undefined : checkedLeaf(patch.name, delim);
+
   // Subscription change (cheap, do it first so a later RENAME can fail without
   // rolling this back — the alternative would be to track and revert).
   if ("isSubscribed" in patch) {
@@ -746,10 +759,8 @@ async function applyMailboxUpdate(
   }
 
   // Name or parentId change → IMAP RENAME.
-  const renameName = "name" in patch ? (patch.name as string | undefined)?.trim() : undefined;
   const renameParent = "parentId" in patch ? (patch.parentId as string | null | undefined) : undefined;
   if (renameName !== undefined || renameParent !== undefined) {
-    const delim = row.delim || "/";
     const currentLeaf = leafName(row.name, delim);
     const nextLeaf = renameName ?? currentLeaf;
     let nextParentPath = "";
