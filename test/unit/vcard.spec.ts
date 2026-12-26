@@ -309,6 +309,33 @@ describe("serializeVCard", () => {
     expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));
   });
 
+  it("keeps the label of a number with the number's id, whatever another one says", () => {
+    const front = "item1.X-ABLabel:Front", back = "item2.X-ABLabel:Back";
+    const stored = card("3.0", "item1.TEL;X-OWN=1:111", front, "item2.TEL;X-OWN=2:222", back);
+    const numbers = (p1: string, p2: string) => edited(stored, (c) => { c.phones!["p1"]!.number = p1; c.phones!["p2"]!.number = p2; });
+    expect(numbers("222", "222")).toEqual(["item1.TEL:222", front, "item2.TEL;X-OWN=2:222", back].sort());
+    expect(numbers("222", "333")).toEqual(["item1.TEL:222", front, "item2.TEL:333", back].sort());
+    expect(numbers("222", "111")).toEqual(["item1.TEL:222", front, "item2.TEL:111", back].sort());
+    // An id the card didn't have finds the line of a removed number.
+    expect(edited(stored, (c) => { c.phones = { new: { number: "222" }, p1: { number: "222" } }; }))
+      .toEqual(["item1.TEL:222", front, "item2.TEL;X-OWN=2:222", back].sort());
+  });
+
+  it("keeps a changed line of any kind in its group", () => {
+    const lines = (n: string) => [
+      `NICKNAME:a${n}`, `NICKNAME:b${n}`, `EMAIL:a${n}`, `EMAIL:b${n}`, `TEL:1${n}`, `TEL:2${n}`, `ORG:a${n}`, `ORG:b${n}`, `TITLE:a${n}`, `ROLE:b${n}`, `TITLE:c${n}`,
+      `ADR:;;a${n};;;;`, `ADR:;;b${n};;;;`, `NOTE:a${n}`, `NOTE:b${n}`, `URL:a${n}`, `URL:b${n}`, `BDAY:2001010${n}`, `ANNIVERSARY:2002010${n}`, `ANNIVERSARY:2003010${n}`, `DEATHDATE:2004010${n}`,
+    ].map((l, i) => `item${i}.${l}`);
+    const changed = parseVCards(card("4.0", ...lines("2")))[0]!;
+    expect(edited(card("4.0", ...lines("1")), (c) => { Object.assign(c, changed); })).toEqual(lines("2").sort());
+  });
+
+  it("keeps the label of a chat address with its id too", () => {
+    const lines = (a: string, b: string) => [`item1.IMPP:xmpp:${a}@example.test`, "item1.X-ABLabel:Front", `item2.IMPP:xmpp:${b}@example.test`, "item2.X-ABLabel:Back"];
+    expect(edited(card("3.0", ...lines("a", "a")), (c) => { delete c.onlineServices!["os1"]; })).toEqual(lines("a", "a").slice(2));
+    expect(edited(card("3.0", ...lines("a", "b")), (c) => { c.onlineServices!["os1"]!.uri = "xmpp:b@example.test"; })).toEqual(lines("b", "b").sort());
+  });
+
   it("writes a replaced photo in the form of the card's version", () => {
     const uri = `data:image/png;base64,${PIXEL}`;
     const replaced = (stored: string) => {

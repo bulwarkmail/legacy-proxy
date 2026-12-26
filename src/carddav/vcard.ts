@@ -872,7 +872,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
-    if (on && uri) push("MEMBER", {}, escapeValue(uri));
+    if (on && uri) push("MEMBER", {}, escapeValue(uri), `members/${uri}`);
   }
 
   return lines;
@@ -882,19 +882,38 @@ interface StoredLine extends Line {
   raw: string;
 }
 
-/** The lines of a stored card that managedLines writes, each with what it would write for it. */
+/** The values of each key with the first of them last, to be taken off with pop(). */
+function lastFirst<T>(pairs: Array<[string, T]>): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const [key, value] of pairs.reverse()) {
+    const same = out.get(key);
+    if (same) same.push(value);
+    else out.set(key, [value]);
+  }
+  return out;
+}
+
+// The keys of the entries toJsContact numbers line by line.
+const NUMBERED: Record<string, string> = {
+  NICKNAME: "nicknames/n", EMAIL: "emails/e", TEL: "phones/p", ORG: "organizations/o", TITLE: "titles/t", ROLE: "titles/t",
+  ADR: "addresses/a", NOTE: "notes/n", URL: "links/l", ANNIVERSARY: "anniversaries/w",
+};
+const NAMED: Record<string, string> = { BDAY: "anniversaries/b1", DEATHDATE: "anniversaries/d1", "X-ADDRESSBOOKSERVER-KIND": "KIND" };
+
+/** The lines of a stored card for MANAGED_PROPS, each with the key of its entry and what managedLines writes for it. */
 function storedLines(text: string, v3: boolean): StoredLine[] {
   const old = unmanagedLines(text, true).map((raw) => ({ raw, p: parseLine(raw, true)! }));
-  const keys = new Map<string, string[]>();
-  for (const l of managedLines(toJsContact(old.map((o) => o.p)), v3)) {
-    const same = keys.get(l.text);
-    if (same) same.push(l.key);
-    else keys.set(l.text, [l.key]);
-  }
-  return old.flatMap(({ raw, p }) => {
-    // UID, FN and N come out for any card, also for one of a single line.
-    const line = managedLines(toJsContact([p]), v3).find((l) => l.key === p.name || !["UID", "FN", "N"].includes(l.key));
-    return line ? [{ raw, text: line.text, key: keys.get(line.text)?.shift() ?? line.text }] : [];
+  const texts = new Map(managedLines(toJsContact(old.map((o) => o.p)), v3).map((l) => [l.key, l.text]));
+  const count = new Map<string, number>();
+  return old.map(({ raw, p }) => {
+    let key = NAMED[p.name] ?? p.name;
+    const numbered = NUMBERED[p.name];
+    if (numbered) {
+      const n = (count.get(numbered) ?? 0) + 1;
+      count.set(numbered, n);
+      key = `${numbered}${n}`;
+    } else if (p.name.endsWith("MEMBER")) key = `members/${unescapeValue(p.value)}`;
+    return { raw, key, text: texts.get(key) ?? "" };
   });
 }
 
@@ -910,7 +929,9 @@ const GROUP_LABEL = /^[^.;:]+\.X-AB(?:LABEL|ADR)[;:]/i;
  * Serialise one JSContact as a vCard body (CRLF line endings). A card loaded
  * from a vCard 3.0 stays one, any other is written as 4.0. The line of an
  * entry that still says the same is written as stored; that of a changed entry
- * stays in its group, and the label of a removed one goes with it.
+ * stays in its group, and the label of a removed one goes with it. An entry is
+ * known by its id. One with an id the card didn't have takes the line of a
+ * removed entry that says the same: a client may use ids of its own.
  */
 export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
@@ -920,25 +941,20 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
 
   const stored = opts.preserveFrom ? storedLines(opts.preserveFrom, v3) : [];
   const labelled = new Set(stored.map((s) => groupOf(s.raw).toLowerCase()));
-  const byText = new Map<string, StoredLine[]>();
-  for (const s of stored) {
-    const same = byText.get(s.text);
-    if (same) same.push(s);
-    else byText.set(s.text, [s]);
-  }
-  const managed = managedLines(c, v3).map((l) => {
-    const same = byText.get(l.text) ?? [];
-    return { ...l, same: same.splice(Math.max(0, same.findIndex((s) => s.key === l.key)), 1)[0] };
-  });
-  // The groups of the entries whose stored line isn't written again.
-  const groups = new Map([...byText.values()].flat().map((s) => [s.key, groupOf(s.raw)]));
-  for (const { key, text, same } of managed) {
-    lines.push(same && sameVersion ? same.raw : (same ? groupOf(same.raw) : groups.get(key) ?? "") + text);
+  const byKey = new Map(stored.map((s) => [s.key, s]));
+  const managed = managedLines(c, v3);
+  const present = new Set(managed.map((l) => l.key));
+  const removed = lastFirst([...byKey.values()].filter((s) => !present.has(s.key)).map((s) => [s.text, s]));
+  for (const { key, text } of managed) {
+    const own = byKey.get(key) ?? removed.get(text)?.pop();
+    lines.push(own && sameVersion && own.text === text ? own.raw : (own ? groupOf(own.raw) : "") + text);
   }
 
   lines.push(`REV:${opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`);
 
   const card = c as unknown as Record<string, unknown>;
+  // The groups of the entries whose stored line isn't written again.
+  const groups = new Map<string, string>();
   const left = new Map(Object.keys(EXTRAS).map((prop) => [prop, new Set(entriesOf(prop, card[prop]) ?? [])]));
   if (opts.preserveFrom) {
     const readExtra = extraReader();
@@ -950,28 +966,23 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     // What a line and an entry have in common when they say the same. Only
     // keywords and relatedTo have keys that mean something.
     const saying = (prop: string, [key, value]: [string, unknown]) => `${prop} ${EXTRAS[prop]!.id === "" ? key : ""} ${sortedJson(value)}`;
-    // The entries by what they say, the first of them last.
-    const candidates = new Map<string, Array<[string, unknown]>>();
-    for (const [prop, entries] of left) {
-      for (const e of [...entries].reverse()) {
-        const id = saying(prop, e);
-        const same = candidates.get(id);
-        if (same) same.push(e);
-        else candidates.set(id, [e]);
-      }
-    }
+    const idOf = (prop: string, key: string) => `${prop}/${key}`;
+    const storedIds = new Set(old.flatMap((o) => (o.line?.entries ?? []).map(([key]) => idOf(o.line!.prop, key))));
+    const all = [...left].flatMap(([prop, entries]) => [...entries].map((e) => ({ id: idOf(prop, e[0]), e, says: saying(prop, e) })));
+    const byId = new Map(all.map((a) => [a.id, a]));
+    const added = lastFirst(all.filter((a) => !storedIds.has(a.id)).map((a) => [a.says, a.e]));
     for (const { raw, line } of old) {
       if (line?.entries.length) {
         labelled.add(groupOf(raw).toLowerCase());
         if (line.prop === "keywords" && !sameKeywords) continue;
         const entries = left.get(line.prop)!;
         const kept = line.entries.map((o) => {
-          const same = candidates.get(saying(line.prop, o)) ?? [];
-          while (same.length && !entries.has(same[same.length - 1]!)) same.pop();
-          return same[same.length - 1];
+          const own = byId.get(idOf(line.prop, o[0]));
+          if (!own) return added.get(saying(line.prop, o))?.pop();
+          return entries.has(own.e) && own.says === saying(line.prop, o) ? own.e : undefined;
         });
         if (kept.some((e) => !e)) {
-          for (const [key] of line.entries) groups.set(`${line.prop}/${key}`, groupOf(raw));
+          for (const [key] of line.entries) groups.set(idOf(line.prop, key), groupOf(raw));
           continue;
         }
         for (const e of kept) entries.delete(e!);
