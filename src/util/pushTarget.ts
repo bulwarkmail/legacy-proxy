@@ -29,6 +29,8 @@ for (const [addr, prefix] of [
   ["::", 128],
   ["::1", 128],
   ["100::", 64],
+  // Translation prefixes of a network's own (RFC 8215), never public.
+  ["64:ff9b:1::", 48],
   ["2001:db8::", 32],
   ["fc00::", 7],
   ["fe80::", 10],
@@ -44,12 +46,18 @@ const nat64 = new net.BlockList();
 nat64.addSubnet("64:ff9b::", 96, "ipv6");
 const sixToFour = new net.BlockList();
 sixToFour.addSubnet("2002::", 16, "ipv6");
+// IPv4-compatible (RFC 4291 §2.5.5.1) and IPv4-translated (RFC 2765) addresses.
+const tail = new net.BlockList();
+tail.addSubnet("::", 96, "ipv6");
+tail.addSubnet("::ffff:0:0:0", 96, "ipv6");
+const localNat64 = new net.BlockList();
+localNat64.addSubnet("64:ff9b:1::", 48, "ipv6");
 const teredo = new net.BlockList();
 teredo.addSubnet("2001::", 32, "ipv6");
 
 /**
  * True for any address that is not a public unicast one, including an IPv6
- * address whose embedded IPv4 address (NAT64, 6to4, Teredo) is not public.
+ * address whose embedded IPv4 address (see embeddedIPv4) is not public.
  * BlockList also matches the IPv4 rules against IPv4-mapped IPv6 addresses
  * (::ffff:a00:5).
  */
@@ -59,12 +67,27 @@ export function isPrivateAddress(address: string): boolean {
   return blocked.check(address, "ipv4");
 }
 
-/** The IPv4 addresses the packets of a NAT64, 6to4 or Teredo address end up at. */
+/** The IPv4 addresses the packets of a translated or tunnelled IPv6 address end up at. */
 export function embeddedIPv4(address: string): string[] {
   const g = ipv6Groups(address);
   const v4 = (hi: number, lo: number) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
   const embedded: string[] = [];
   if (nat64.check(address, "ipv6")) embedded.push(v4(g[6]!, g[7]!));
+  // Not "::1", which is loopback.
+  const loopback = g[7] === 1 && g.slice(0, 7).every((x) => x === 0);
+  if (tail.check(address, "ipv6") && !loopback) embedded.push(v4(g[6]!, g[7]!));
+  // RFC 6052 §2.2: where the address sits depends on the length of the network's prefix, 96, 64, 56 or 48.
+  if (localNat64.check(address, "ipv6")) {
+    const places = [
+      v4(g[6]!, g[7]!),
+      v4(((g[4]! & 255) << 8) | (g[5]! >> 8), ((g[5]! & 255) << 8) | (g[6]! >> 8)),
+      v4(((g[3]! & 255) << 8) | (g[4]! & 255), g[5]!),
+      v4(g[3]!, ((g[4]! & 255) << 8) | (g[5]! >> 8)),
+    ];
+    // The places it isn't at are zeros. With nothing in between it is at the end.
+    const atEnd = !g[3] && !g[4] && !g[5];
+    embedded.push(...places.filter((a, i) => !a.startsWith("0.") || (atEnd && i === 0)));
+  }
   if (sixToFour.check(address, "ipv6")) embedded.push(v4(g[1]!, g[2]!));
   if (teredo.check(address, "ipv6")) embedded.push(v4(g[2]!, g[3]!), v4(g[6]! ^ 0xffff, g[7]! ^ 0xffff));
   return embedded;
