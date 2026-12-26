@@ -1332,7 +1332,13 @@ export class Store {
     if (moves.length === 0) return;
     this.db.transaction(() => {
       const put = this.prep(`INSERT OR REPLACE INTO moved_email(account_id, old_id, new_id, moved_at) VALUES(?,?,?,?)`);
-      for (const [oldId, newId] of moves) put.run(accountId, oldId, newId, now);
+      // Gmail keeps every message in All Mail, so one moved there again gets
+      // the id it had there before. The message is at that id now.
+      const back = this.prep(`DELETE FROM moved_email WHERE account_id = ? AND old_id = ?`);
+      for (const [oldId, newId] of moves) {
+        put.run(accountId, oldId, newId, now);
+        if (newId !== null) back.run(accountId, newId);
+      }
       this.prep(`DELETE FROM moved_email WHERE moved_at < ?`).run(now - 7 * 24 * 60 * 60_000);
       this.prep(
         `DELETE FROM moved_email WHERE account_id = ? AND rowid <=

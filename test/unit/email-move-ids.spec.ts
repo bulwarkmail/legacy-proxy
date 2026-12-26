@@ -40,6 +40,15 @@ it("follows the ids of moves of the last week, up to a number per account", () =
   expect(["c", "f", "h"].map((id) => currentEmailId(store, account.id, id))).toEqual(["c", "g", "i"]);
 });
 
+it("follows a message back to an id it had before", () => {
+  const { account, store } = fakeFolders([]).ctx;
+  // Gmail: archive, Undo, archive again. All Mail has the message under one id all the time.
+  store.putMovedEmails(account.id, [["inbox-1", "all-1"]]);
+  store.putMovedEmails(account.id, [["all-1", "inbox-2"]]);
+  store.putMovedEmails(account.id, [["inbox-2", "all-1"]]);
+  expect(["inbox-1", "inbox-2", "all-1"].map((id) => currentEmailId(store, account.id, id))).toEqual(["all-1", "all-1", "all-1"]);
+});
+
 it.each([[["MOVE"]], [[]]])("finds a moved message on a server that doesn't tell its new UID (%j)", async (capabilities) => {
   const f = fakeFolders(["INBOX", "Trash"], capabilities);
   f.add("Trash", "<same@test>");
