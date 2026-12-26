@@ -361,6 +361,7 @@ describe("serializeVCard", () => {
         m3: { kind: "logo", uri: "data:image/svg+xml;base64,QUJD", mediaType: "image/svg+xml", contexts: { work: true }, pref: 1 },
         m4: { kind: "sound", uri: "data:audio/ogg;base64,QUJD", mediaType: "audio/ogg" },
       },
+      onlineServices: { os1: { uri: "https://social.test/@x", service: "Mastodon" } },
       cryptoKeys: {
         k1: { uri: "data:application/pgp-keys;base64,QUJD", mediaType: "application/pgp-keys" },
         k2: { uri: "data:application/pkcs7-mime;base64,QUJD", mediaType: "application/pkcs7-mime" },
@@ -375,7 +376,7 @@ describe("serializeVCard", () => {
       "PHOTO;VALUE=uri;MEDIATYPE=image/png:https://example.test/a.png",
       "PHOTO;VALUE=uri:data:image/svg+xml,%3Csvg/%3E",
       "LOGO;ENCODING=b;TYPE=SVG+XML,work,pref:QUJD",
-      "SOUND;ENCODING=b;TYPE=OGG:QUJD",
+      "SOUND;ENCODING=b;TYPE=OGG:QUJD", "X-SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://social.test/@x",
       "KEY;ENCODING=b;TYPE=PGP:QUJD", "KEY;ENCODING=b;TYPE=application/pkcs7-mime:QUJD", "KEY;VALUE=text:mQENBF+a/b=",
     ]) expect(out).toContain(line);
     expect(parseVCards(text)[0]).toMatchObject(added);

@@ -1081,9 +1081,10 @@ function fileType(name: string, mediaType: string): string[] {
   return type ? [type.startsWith(`${family}/`) ? type.slice(family.length + 1).toUpperCase() : type] : [];
 }
 
-/** A 4.0 line as vCard 3.0 writes it (RFC 2426): TYPE=pref, a file as ENCODING=b, Apple's names for groups. */
+/** A 4.0 line as vCard 3.0 writes it (RFC 2426): TYPE=pref, a file as ENCODING=b, Apple's names for groups and social profiles. */
 function toVersion3({ name, params = {}, value }: OutLine): OutLine {
   if (name === "KIND" || name === "MEMBER") return { name: `X-ADDRESSBOOKSERVER-${name}`, params, value };
+  if (name === "SOCIALPROFILE") name = "X-SOCIALPROFILE";
   const first = params["PREF"]?.[0] === "1";
   const types = [...(params["TYPE"] ?? []), ...(first ? ["pref"] : [])];
   const rest = { ...params, TYPE: types, PREF: first ? undefined : params["PREF"] };
