@@ -20,6 +20,16 @@ it("moves a message back by the id it had before the move", async () => {
   expect([...f.folders.INBOX!.messages[0]!.flags]).toEqual(["\\Seen"]);
 });
 
+it("answers notFound for a message another client deleted while the folder was open", async () => {
+  const f = fakeFolders(["INBOX", "Trash"]);
+  const id = f.add("INBOX");
+  await emailSet({ accountId: f.accountId, update: { [id]: { "keywords/$seen": true } } }, f.ctx);
+  f.deleteElsewhere("INBOX", 1);
+  const res = await emailSet({ accountId: f.accountId, update: { [id]: { mailboxIds: f.in("Trash") } } }, f.ctx);
+  expect(res.updated).toBeNull();
+  expect(res.notUpdated?.[id]).toMatchObject({ type: "notFound" });
+});
+
 it("tells other clients the old id is gone and names the new one", async () => {
   const f = fakeFolders(["INBOX", "Archive"]);
   const id = f.add("INBOX");

@@ -1568,8 +1568,13 @@ interface UpdateResult {
   newIds: Map<number, string>;
 }
 
-/** The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is answered with OK. */
-async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number>> {
+/**
+ * The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is
+ * answered with OK. `synced` says the folder was opened just now: in one that
+ * was open before, the server still lists what another client has deleted.
+ */
+async function missingUids(client: ImapFlow, uids: number[], synced: boolean): Promise<Set<number>> {
+  if (!synced) await client.noop();
   const missing = new Set(uids);
   const look = async () => {
     for (const set of uidSets(missing)) {
@@ -1635,9 +1640,10 @@ async function storeFlags(
 async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
   const newIds = new Map<number, string>();
+  const wasOpen = isOpen(ctx.client, srcMbox.name);
   const gone = await withMailbox(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, uidvalidity)) throw notFound();
-    const gone = await missingUids(ctx.client, ops.map((o) => o.uid));
+    const gone = await missingUids(ctx.client, ops.map((o) => o.uid), !wasOpen);
     const uids = ops.map((o) => o.uid).filter((uid) => !gone.has(uid));
     if (uids.length === 0) return gone;
     // Flag changes precede the move: after MOVE the source UIDs are gone.
@@ -1664,6 +1670,8 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
           }),
         );
       }
+      // The server names what it moved, so a message it leaves out was gone.
+      if (newIds.size > 0) for (const uid of uids) if (!newIds.has(uid)) gone.add(uid);
     }
     return gone;
   });
