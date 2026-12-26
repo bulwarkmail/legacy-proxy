@@ -40,7 +40,8 @@ class FakeDav {
   books = new Map<string, Book>();
   /** Reported on the home as the default book when set. */
   defaultBook?: string;
-  refusesBooks = false;
+  /** The status it answers a new book with, when it makes none. */
+  noBooks = 0;
   /** Paths in the home that something other than an address book has. */
   taken = new Set<string>();
   calls: Array<{ method: string; path: string; headers: Record<string, string>; body: string }> = [];
@@ -191,7 +192,7 @@ class FakeDav {
   }
 
   private mkcol(path: string, body: string): Response {
-    if (this.refusesBooks) return new Response("forbidden", { status: 403 });
+    if (this.noBooks) return new Response("no", { status: this.noBooks });
     if (this.books.has(path) || this.taken.has(path)) return new Response("exists", { status: 405 });
     if (!path.startsWith(HOME)) return new Response("conflict", { status: 409 });
     if (!/<C:addressbook\/>/.test(body)) return new Response("not an addressbook", { status: 403 });
@@ -778,9 +779,10 @@ describe("the webmail's book of trusted senders", () => {
   });
 
   it.each([
-    ["refuses another book", 71, () => { dav.refusesBooks = true; }],
-    ["has no free path for one", 72, () => { dav.taken = new Set(["contacts/", "contacts-2/", "contacts-3/"].map((p) => HOME + p)); }],
-  ])("stays the default where the server %s, which is asked again after an hour", async (_what, id, prepare) => {
+    ["refuses another book", 71, 61, () => { dav.noBooks = 403; }],
+    ["has no free path for one", 72, 61, () => { dav.taken = new Set(["contacts/", "contacts-2/", "contacts-3/"].map((p) => HOME + p)); }],
+    ["is out of order", 73, 2, () => { dav.noBooks = 503; }],
+  ])("stays the default where the server %s, which is asked again later (%i: after %i minutes)", async (_what, id, minutes, prepare) => {
     // An account of its own: the answer is remembered.
     const own: ContactCtx = { ...ctx, account: { id, username: "u" } as AccountRow };
     const list = async () => (await addressBookGet({ accountId: String(id), ids: null }, own)).list.map((b) => [b.name, b.isDefault]);
@@ -796,9 +798,9 @@ describe("the webmail's book of trusted senders", () => {
     expect(await list()).toEqual([["Trusted Senders", true]]);
     expect(asked()).toBe(once);
 
-    const later = Date.now() + 61 * 60 * 1000;
+    const later = Date.now() + minutes * 60 * 1000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(later);
-    dav.refusesBooks = false;
+    dav.noBooks = 0;
     dav.taken = new Set();
     try {
       expect(await list()).toEqual([["Trusted Senders", false], ["Contacts", true]]);

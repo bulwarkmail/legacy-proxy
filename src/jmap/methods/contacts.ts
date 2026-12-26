@@ -667,11 +667,13 @@ const booksInTheMaking = new Map<number, Promise<AddressBookInfo>>();
 // The accounts for which none came of it, and when to try again.
 const noBookUntil = new Map<number, number>();
 const NO_BOOK_MS = 60 * 60 * 1000;
+const UNREACHED_MS = 60 * 1000;
 
 /**
  * The books of an account, with one for its contacts made when the only ones
  * that can be written to are the webmail's trusted senders. Where none comes of
- * it, they stay as they are, and the server isn't asked again for an hour.
+ * it, they stay as they are, and the server isn't asked again for an hour, or
+ * for a minute when it gave no answer or an error of its own.
  */
 async function withContactsBook(client: CardDavClient, ctx: ContactCtx, books: AddressBookInfo[]): Promise<AddressBookInfo[]> {
   const id = ctx.account.id;
@@ -682,12 +684,16 @@ async function withContactsBook(client: CardDavClient, ctx: ContactCtx, books: A
     making = ensureDefaultBook(client, books).finally(() => booksInTheMaking.delete(id));
     booksInTheMaking.set(id, making);
   }
+  let wait = NO_BOOK_MS;
   try {
     if (takesContacts(await making)) return await client.listAddressBooks();
   } catch (e) {
+    const status = (e as { status?: number }).status ?? 0;
+    const refused = e instanceof JmapError || (status >= 400 && status < 500 && status !== 429);
+    if (!refused) wait = UNREACHED_MS;
     log.warn({ err: (e as Error).message }, "could not create an address book for contacts");
   }
-  noBookUntil.set(id, Date.now() + NO_BOOK_MS);
+  noBookUntil.set(id, Date.now() + wait);
   return books;
 }
 
