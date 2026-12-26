@@ -112,6 +112,11 @@ function isTrustedSendersBook(b: AddressBookInfo): boolean {
   return b.displayName === "Trusted Senders";
 }
 
+/** Whether a new contact can go into the book and be seen there. */
+function takesContacts(b: AddressBookInfo): boolean {
+  return canWriteContent(b.privileges) && !isTrustedSendersBook(b);
+}
+
 /**
  * The default book, so that a card created without addressBookIds has
  * somewhere to go: of those that can be written to the one the server names,
@@ -119,7 +124,7 @@ function isTrustedSendersBook(b: AddressBookInfo): boolean {
  */
 function defaultBook(books: AddressBookInfo[]): AddressBookInfo | undefined {
   const writable = books.filter((b) => canWriteContent(b.privileges));
-  return writable.find((b) => b.isDefault) ?? writable.find((b) => !isTrustedSendersBook(b)) ?? writable[0] ?? books[0];
+  return writable.find((b) => b.isDefault) ?? writable.find(takesContacts) ?? writable[0] ?? books[0];
 }
 
 function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBookJson {
@@ -500,7 +505,7 @@ export async function contactCardSet(
         // A fresh CardDAV account (Radicale in particular) has no
         // collections at all. Clients expect a default book to exist, so
         // materialise one rather than bounce the very first contact.
-        books = [await ensureDefaultBook(client)];
+        books = [await ensureDefaultBook(client, books)];
       } else if (!hasExplicitBook(input["addressBookIds"])) {
         books = await withContactsBook(client, ctx, books);
       }
@@ -631,47 +636,59 @@ function hasExplicitBook(addressBookIds: unknown): boolean {
   return Object.values(addressBookIds as Record<string, unknown>).some((on) => on === true);
 }
 
-const DEFAULT_BOOK_SLUG = "contacts";
+// More than one for a home where something else has the first, such as a calendar.
+const DEFAULT_BOOK_SLUGS = ["contacts", "contacts-2", "contacts-3"];
 const DEFAULT_BOOK_NAME = "Contacts";
 
-/** MKCOL a default address book in the home set and return its info. */
-async function ensureDefaultBook(client: CardDavClient): Promise<AddressBookInfo> {
+/** MKCOL a default address book in the home set, beside the ones there are, and return its info. */
+async function ensureDefaultBook(client: CardDavClient, existing: AddressBookInfo[]): Promise<AddressBookInfo> {
   const home = await client.addressBookHome();
-  const href = `${home}${DEFAULT_BOOK_SLUG}/`;
-  try {
-    await client.makeAddressBook(href, { displayName: DEFAULT_BOOK_NAME });
-    log.info({ href }, "created default address book");
-  } catch (e) {
-    // Lost a race with another request creating it: fine, use it.
-    if (!(e instanceof CardDavConflict)) throw e;
+  const taken = new Set(existing.map((b) => leaf(b.href)));
+  for (const slug of DEFAULT_BOOK_SLUGS.filter((s) => !taken.has(s))) {
+    const href = `${home}${slug}/`;
+    let made = true;
+    try {
+      await client.makeAddressBook(href, { displayName: DEFAULT_BOOK_NAME });
+      log.info({ href }, "created default address book");
+    } catch (e) {
+      if (!(e instanceof CardDavConflict)) throw e;
+      made = false;
+    }
+    const books = await client.listAddressBooks();
+    // Lost a race with another request creating it: fine, use that one.
+    const created = made ? books.find((b) => b.href === href) ?? defaultBook(books) : books.find(takesContacts);
+    if (created) return created;
   }
-  const books = await client.listAddressBooks();
-  const created = books.find((b) => b.href === href) ?? books[0];
-  if (!created) throw new JmapError("serverFail", "address book creation did not take effect");
-  return created;
+  throw new JmapError("serverFail", "address book creation did not take effect");
 }
 
 // The books being made, by account: requests that come in at once share one.
-const booksInTheMaking = new Map<number, Promise<unknown>>();
+const booksInTheMaking = new Map<number, Promise<AddressBookInfo>>();
+// The accounts for which none came of it, and when to try again.
+const noBookUntil = new Map<number, number>();
+const NO_BOOK_MS = 60 * 60 * 1000;
 
 /**
- * The books of an account, with one for its contacts made when it has only
- * the webmail's trusted senders. Where the server refuses, they stay as they are.
+ * The books of an account, with one for its contacts made when the only ones
+ * that can be written to are the webmail's trusted senders. Where none comes of
+ * it, they stay as they are, and the server isn't asked again for an hour.
  */
 async function withContactsBook(client: CardDavClient, ctx: ContactCtx, books: AddressBookInfo[]): Promise<AddressBookInfo[]> {
-  if (books.length === 0 || !books.every(isTrustedSendersBook)) return books;
   const id = ctx.account.id;
+  if (books.some(takesContacts) || !books.some((b) => canWriteContent(b.privileges))) return books;
+  if ((noBookUntil.get(id) ?? 0) > Date.now()) return books;
   let making = booksInTheMaking.get(id);
   if (!making) {
-    making = ensureDefaultBook(client).finally(() => booksInTheMaking.delete(id));
+    making = ensureDefaultBook(client, books).finally(() => booksInTheMaking.delete(id));
     booksInTheMaking.set(id, making);
   }
   try {
-    await making;
+    if (takesContacts(await making)) return await client.listAddressBooks();
   } catch (e) {
     log.warn({ err: (e as Error).message }, "could not create an address book for contacts");
   }
-  return client.listAddressBooks();
+  noBookUntil.set(id, Date.now() + NO_BOOK_MS);
+  return books;
 }
 
 function sameBook(v: unknown, wanted: string): boolean {
