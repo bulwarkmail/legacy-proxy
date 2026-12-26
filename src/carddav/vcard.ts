@@ -6,7 +6,6 @@
 // EXTRAS below. Anything else is passed through untouched on update.
 
 import { Buffer } from "node:buffer";
-import { isDeepStrictEqual } from "node:util";
 
 export interface JsContact {
   uid: string;
@@ -448,8 +447,9 @@ function addEntry(c: Record<string, unknown>, prop: string, key: string, value: 
   }
   // Two lines may relate to the same person in different ways.
   if (prop === "relatedTo" && Object.hasOwn(target, key)) {
-    const relation = { ...(target[key] as { relation?: object }).relation, ...(value as { relation?: object }).relation };
-    target[key] = Object.keys(relation).length ? { relation } : {};
+    const known = target[key] as { relation?: object };
+    const { relation } = value as { relation?: object };
+    if (relation) known.relation = Object.assign(known.relation ?? {}, relation);
   } else {
     target[key] = value;
   }
@@ -465,6 +465,13 @@ function entriesOf(prop: string, value: unknown): Array<[string, unknown]> | nul
     entries = [["grammaticalGender", grammaticalGender], ...Object.entries(pronouns ?? {}).map(([k, v]): [string, unknown] => [`pronouns/${k}`, v])];
   }
   return entries.filter(([, v]) => !isBlank(v));
+}
+
+/** JSON with the keys in order: the same for any two values that are deeply equal. */
+function sortedJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x: unknown) =>
+    x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x,
+  );
 }
 
 /** An entry that says nothing, such as one read from an empty "LANG:" line. It is left out like an empty phone number. */
@@ -856,29 +863,44 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   push("REV", {}, opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z"));
 
   const card = c as unknown as Record<string, unknown>;
-  const left = new Map(Object.keys(EXTRAS).map((prop) => [prop, entriesOf(prop, card[prop]) ?? []]));
+  const left = new Map(Object.keys(EXTRAS).map((prop) => [prop, new Set(entriesOf(prop, card[prop]) ?? [])]));
   if (opts.preserveFrom) {
     const readExtra = extraReader();
     const old = unmanagedLines(opts.preserveFrom).map((raw) => ({ raw, line: readExtra(parseLine(raw, true)!) }));
     // The categories are one list, whatever lines it is on.
     const oldKeywords = new Set(old.filter((o) => o.line?.prop === "keywords").flatMap((o) => o.line!.entries.map(([k]) => k)));
     const keywords = left.get("keywords")!;
-    const sameKeywords = keywords.length === oldKeywords.size && keywords.every(([k]) => oldKeywords.has(k));
+    const sameKeywords = keywords.size === oldKeywords.size && [...keywords].every(([k]) => oldKeywords.has(k));
+    // What a line and an entry have in common when they say the same. Only
+    // keywords and relatedTo have keys that mean something.
+    const saying = (prop: string, [key, value]: [string, unknown]) => `${prop} ${EXTRAS[prop]!.id === "" ? key : ""} ${sortedJson(value)}`;
+    // The entries by what they say, the first of them last.
+    const candidates = new Map<string, Array<[string, unknown]>>();
+    for (const [prop, entries] of left) {
+      for (const e of [...entries].reverse()) {
+        const id = saying(prop, e);
+        const same = candidates.get(id);
+        if (same) same.push(e);
+        else candidates.set(id, [e]);
+      }
+    }
     for (const { raw, line } of old) {
       if (line?.entries.length) {
         if (line.prop === "keywords" && !sameKeywords) continue;
         const entries = left.get(line.prop)!;
-        // Only keywords and relatedTo have keys that mean something.
-        const named = EXTRAS[line.prop]!.id === "";
-        const kept = line.entries.map(([key, value]) => entries.find(([k, v]) => (!named || k === key) && isDeepStrictEqual(v, value)));
+        const kept = line.entries.map((o) => {
+          const same = candidates.get(saying(line.prop, o)) ?? [];
+          while (same.length && !entries.has(same[same.length - 1]!)) same.pop();
+          return same[same.length - 1];
+        });
         if (kept.some((e) => !e)) continue;
-        left.set(line.prop, entries.filter((e) => !kept.includes(e)));
+        for (const e of kept) entries.delete(e!);
       }
       lines.push(toDataUri(raw));
     }
   }
   for (const [prop, entries] of left) {
-    for (const l of (entries.length && EXTRAS[prop]!.write(entries)) || []) push(l.name, l.params ?? {}, l.value);
+    for (const l of (entries.size && EXTRAS[prop]!.write([...entries])) || []) push(l.name, l.params ?? {}, l.value);
   }
 
   lines.push("END:VCARD");
