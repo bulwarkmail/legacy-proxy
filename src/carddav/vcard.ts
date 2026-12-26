@@ -103,6 +103,12 @@ export function unfold(text: string): string {
   return text.replace(/\r?\n[ \t]/g, "");
 }
 
+// A line names a few parameters, and the longest (LABEL, ALTREP, a list of
+// MEMBERs) take some kB. Photos and attachments are in the value, which has
+// no limit here.
+const MAX_PARAMS = 1000;
+const MAX_PARAM_CHARS = 1024 * 1024;
+
 // `keepCase` preserves parameter values: iCalendar's TZID=Europe/Berlin is case-sensitive.
 export function parseLine(line: string, keepCase = false): ParsedLine | null {
   // Property syntax:  GROUP.NAME;PARAM=val;PARAM=val:value
@@ -119,7 +125,7 @@ export function parseLine(line: string, keepCase = false): ParsedLine | null {
       break;
     }
   }
-  if (colonIdx < 0) return null;
+  if (colonIdx < 0 || colonIdx > MAX_PARAM_CHARS) return null;
 
   const head = line.slice(0, colonIdx);
   const value = line.slice(colonIdx + 1);
@@ -131,19 +137,20 @@ export function parseLine(line: string, keepCase = false): ParsedLine | null {
   const name = (dot >= 0 ? namePart.slice(dot + 1) : namePart).toUpperCase();
 
   const params: Record<string, string[]> = {};
-  for (let s = 1; s < segs.length; s++) {
+  for (let s = 1; s < segs.length && s <= MAX_PARAMS; s++) {
     const seg = segs[s]!;
     const eq = seg.indexOf("=");
     if (eq < 0) {
       // vCard 2.1 bare type, e.g. "HOME"
       const upper = seg.toUpperCase();
-      params["TYPE"] = (params["TYPE"] ?? []).concat(upper);
+      (params["TYPE"] ??= []).push(upper);
       continue;
     }
     const k = seg.slice(0, eq).toUpperCase();
     const v = seg.slice(eq + 1);
     const values = splitUnquoted(v, ",").map((x) => (keepCase ? stripQuotes(x) : stripQuotes(x).toUpperCase()));
-    params[k] = (params[k] ?? []).concat(values);
+    const list = (params[k] ??= []);
+    for (const x of values) list.push(x);
   }
   return { name, params, value };
 }

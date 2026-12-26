@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseVCards, serializeVCard, fold, escapeValue, unmanagedLines } from "../../src/carddav/vcard.js";
+import { parseLine, parseVCards, serializeVCard, fold, escapeValue, unmanagedLines } from "../../src/carddav/vcard.js";
 
 describe("parseVCards", () => {
   it("parses a vCard 4.0 with name, email, phone, org, address", () => {
@@ -250,5 +250,26 @@ describe("serializeVCard", () => {
       "END:VCARD",
     ].join("\r\n");
     expect(unmanagedLines(text)).toEqual(["PHOTO;ENCODING=b:abcdef", "X-FOO:bar"]);
+  });
+});
+
+describe("long lines", () => {
+  const card = (line: string) => ["BEGIN:VCARD", "VERSION:3.0", "FN:X", line, "END:VCARD"].join("\r\n");
+
+  it("reads a line with 50,000 parameters without a pause", () => {
+    for (const param of [";HOME", ";TYPE=home"]) {
+      const text = card(`TEL${param.repeat(50_000)}:+49 30 1`);
+      const start = performance.now();
+      const phones = parseVCards(text)[0]!.phones;
+      expect(performance.now() - start).toBeLessThan(1000);
+      expect(phones).toEqual({ p1: { number: "+49 30 1", contexts: { private: true } } });
+    }
+  });
+
+  it("keeps a photo of several MB and every value of a long parameter", () => {
+    const photo = "A".repeat(5_000_000);
+    expect(unmanagedLines(card(`PHOTO;ENCODING=b;TYPE=JPEG:${photo}`))).toEqual([`PHOTO;ENCODING=b;TYPE=JPEG:${photo}`]);
+    const members = Array.from({ length: 5000 }, (_, i) => `"mailto:person${i}@example.org"`);
+    expect(parseLine(`ATTENDEE;MEMBER=${members.join(",")}:mailto:a@example.org`, true)!.params["MEMBER"]).toHaveLength(5000);
   });
 });
