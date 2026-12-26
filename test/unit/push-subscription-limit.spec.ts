@@ -66,3 +66,19 @@ it("refuses one more than 50 that are in use", async () => {
   expect((await create()).notCreated?.c?.type).toBe("limit");
   expect(ids()).toHaveLength(50);
 });
+
+it("sends no more than 50 verifications in ten minutes, however often subscriptions are deleted", async () => {
+  let sent = 0;
+  const ctx = { account, store, dispatcher: { sendVerification: async () => void sent++, notifySubscriberChange: () => {} } as never };
+  const attempt = async () => {
+    const res = await pushSubscriptionSet({ create: { c: { deviceClientId: "d", url: "http://10.0.0.5:8080/push/new" } } }, ctx);
+    if (res.created) await pushSubscriptionSet({ destroy: [res.created.c!.id as string] }, ctx);
+    return res;
+  };
+  for (let i = 0; i < 50; i++) expect((await attempt()).notCreated).toBeNull();
+  expect((await attempt()).notCreated!.c!.type).toBe("rateLimit");
+  expect(sent).toBe(50);
+  const other = store.upsertAccount({ slug: "generic:v", kind: "generic", host: "h", username: "v", vault: Buffer.from("x") });
+  const res = await pushSubscriptionSet({ create: { c: { deviceClientId: "d", url: "http://10.0.0.5:8080/push/new" } } }, { ...ctx, account: other });
+  expect(res.notCreated).toBeNull();
+});

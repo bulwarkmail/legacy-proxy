@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { JmapError } from "../jmap/errors.js";
 import type { MethodTable } from "../jmap/router.js";
 import type { GmailStore, PushSub } from "./store.js";
+import { takeVerification } from "../push/verifyLimit.js";
 import {
   assertPublicPushTarget,
   postPush,
@@ -264,6 +265,8 @@ export class GmailSubscriptions {
     if (this.store.subscriptions(this.email).length >= MAX_PER_ACCOUNT)
       fail("limit", "Too many push subscriptions");
     const emailPush = parseEmailPush(p.emailPush, this.accountId);
+    if (!takeVerification(this.store, this.email))
+      fail("rateLimit", "Too many push subscriptions created, try again in a few minutes");
     const sub = this.store.subscribe({
       id: "gp_" + crypto.randomBytes(16).toString("hex"),
       email: this.email,
