@@ -60,6 +60,8 @@ export interface AddressBookInfo {
   ctag: string | null;
   /** The current user's privileges on the book, null when not reported. */
   privileges: string[] | null;
+  /** Whether the server names it as the default book. */
+  isDefault?: boolean;
 }
 
 export interface VCardResource {
@@ -326,12 +328,15 @@ export class CardDavClient {
       "DAV:resourcetype",
       "DAV:displayname",
       "urn:ietf:params:xml:ns:carddav addressbook-description",
+      // On the home itself, by servers that have a default book.
+      "urn:ietf:params:xml:ns:carddav default-addressbook-URL",
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "DAV:current-user-privilege-set",
     ]);
 
     const responses = splitResponses(xml);
+    const named = responses.map((r) => pickHref(r, "default-addressbook-URL")).find(Boolean)?.replace(/\/*$/, "/");
     const books: AddressBookInfo[] = [];
     for (const r of responses) {
       if (!hasResourceType(r, "addressbook")) continue;
@@ -344,6 +349,7 @@ export class CardDavClient {
         description: textOf(r, "addressbook-description") || null,
         ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         privileges: currentUserPrivileges(r),
+        ...(named && href.replace(/\/*$/, "/") === named ? { isDefault: true } : {}),
       });
     }
     // The state comes from these books, so no listing older than them may be

@@ -105,11 +105,21 @@ function splitCardId(id: string): { bookHref: string; resourceHref: string } | n
 }
 
 /**
- * The default book: the first one the server lists that can be written to,
- * so that a card created without addressBookIds has somewhere to go.
+ * The book in which the webmail keeps the senders whose images it loads. It
+ * goes by this name in every language, and its contact list leaves the book out.
+ */
+function isTrustedSendersBook(b: AddressBookInfo): boolean {
+  return b.displayName === "Trusted Senders";
+}
+
+/**
+ * The default book, so that a card created without addressBookIds has
+ * somewhere to go: of those that can be written to the one the server names,
+ * else the first that a contact shows up in.
  */
 function defaultBook(books: AddressBookInfo[]): AddressBookInfo | undefined {
-  return books.find((b) => canWriteContent(b.privileges)) ?? books[0];
+  const writable = books.filter((b) => canWriteContent(b.privileges));
+  return writable.find((b) => b.isDefault) ?? writable.find((b) => !isTrustedSendersBook(b)) ?? writable[0] ?? books[0];
 }
 
 function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBookJson {
@@ -146,7 +156,7 @@ export async function addressBookGet(
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
   const client = makeClient(ctx);
-  const books = await client.listAddressBooks();
+  const books = await withContactsBook(client, ctx, await client.listAddressBooks());
   const preferred = defaultBook(books);
   const projected = books.map((b) => projectAddressBook(b, b === preferred));
   const list = args.ids ? projected.filter((b) => args.ids!.includes(b.id)) : projected;
@@ -491,6 +501,8 @@ export async function contactCardSet(
         // collections at all. Clients expect a default book to exist, so
         // materialise one rather than bounce the very first contact.
         books = [await ensureDefaultBook(client)];
+      } else if (!hasExplicitBook(input["addressBookIds"])) {
+        books = await withContactsBook(client, ctx, books);
       }
       const picked = resolveBook(books, input["addressBookIds"]);
       if ("error" in picked) {
@@ -637,6 +649,29 @@ async function ensureDefaultBook(client: CardDavClient): Promise<AddressBookInfo
   const created = books.find((b) => b.href === href) ?? books[0];
   if (!created) throw new JmapError("serverFail", "address book creation did not take effect");
   return created;
+}
+
+// The books being made, by account: requests that come in at once share one.
+const booksInTheMaking = new Map<number, Promise<unknown>>();
+
+/**
+ * The books of an account, with one for its contacts made when it has only
+ * the webmail's trusted senders. Where the server refuses, they stay as they are.
+ */
+async function withContactsBook(client: CardDavClient, ctx: ContactCtx, books: AddressBookInfo[]): Promise<AddressBookInfo[]> {
+  if (books.length === 0 || !books.every(isTrustedSendersBook)) return books;
+  const id = ctx.account.id;
+  let making = booksInTheMaking.get(id);
+  if (!making) {
+    making = ensureDefaultBook(client).finally(() => booksInTheMaking.delete(id));
+    booksInTheMaking.set(id, making);
+  }
+  try {
+    await making;
+  } catch (e) {
+    log.warn({ err: (e as Error).message }, "could not create an address book for contacts");
+  }
+  return client.listAddressBooks();
 }
 
 function sameBook(v: unknown, wanted: string): boolean {
