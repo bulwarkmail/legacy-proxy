@@ -758,11 +758,14 @@ export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence
     const d = parseDate(prop(c, "RECURRENCE-ID"));
     if (d) origOverrides.set(inZone(d, tz), c);
   }
-  const base: JsEvent = { ...ev, recurrenceRule: null, recurrenceOverrides: null };
+  const base: JsEvent = { ...ev, start: null, recurrenceRule: null, recurrenceOverrides: null };
   for (const [key, patch] of Object.entries(overrides)) {
     if (patch.excluded || Object.keys(patch).length === 0) continue;
     const o = structuredClone(base);
     applyPatch(o, patch);
+    // An occurrence starts at its own slot unless it was moved (RFC 8984 §4.3.5),
+    // on the same wall clock when it is in another zone.
+    o.start ??= key;
     const oTz = typeof o.timeZone === "string" && validZone(o.timeZone) ? o.timeZone : null;
     const own = origOverrides.get(key);
     // A reply leaves every VEVENT at the SEQUENCE it had: it is the organizer's.

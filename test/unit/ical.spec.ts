@@ -416,6 +416,66 @@ describe("overrides that differ only in what the master also has", () => {
   });
 });
 
+describe("a changed day of a series", () => {
+  const stored = (start: string, end: string, day: string[]) =>
+    [
+      "BEGIN:VCALENDAR", "VERSION:2.0",
+      "BEGIN:VEVENT", "UID:s", `DTSTART${start}`, `DTEND${end}`, "RRULE:FREQ=DAILY", "SUMMARY:Daily", "END:VEVENT",
+      "BEGIN:VEVENT", "UID:s", ...day, "SUMMARY:Daily", "LOCATION:Room 2", "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+  const berlin = [";TZID=Europe/Berlin:20270201T090000", ";TZID=Europe/Berlin:20270201T100000"] as const;
+  const zoned = ["RECURRENCE-ID;TZID=Europe/Berlin:20270202T090000", "DTSTART;TZID=Europe/Berlin:20270202T090000", "DTEND;TZID=Europe/Berlin:20270202T100000"];
+  const datesOf = (ics: string) => ics.slice(ics.lastIndexOf("BEGIN:VEVENT")).split("\r\n").filter((l) => /^(RECURRENCE-ID|DTSTART|DTEND)/.test(l));
+
+  it.each([
+    ["in a zone", ...berlin, zoned],
+    ["with a length of its own", ...berlin, [zoned[0]!, zoned[1]!, "DTEND;TZID=Europe/Berlin:20270202T120000"]],
+    ["at the same wall clock in another zone", ...berlin, [zoned[0]!, "DTSTART;TZID=America/New_York:20270202T090000", "DTEND;TZID=America/New_York:20270202T100000"]],
+    ["at the same instant in another zone", ...berlin, [zoned[0]!, "DTSTART;TZID=America/New_York:20270202T030000", "DTEND;TZID=America/New_York:20270202T040000"]],
+    ["across a clock change", ";TZID=Europe/Berlin:20270327T090000", ";TZID=Europe/Berlin:20270327T100000",
+      ["RECURRENCE-ID;TZID=Europe/Berlin:20270328T090000", "DTSTART;TZID=Europe/Berlin:20270328T090000", "DTEND;TZID=Europe/Berlin:20270328T100000"]],
+    ["without a zone", ":20270201T090000", ":20270201T100000", ["RECURRENCE-ID:20270202T090000", "DTSTART:20270202T090000", "DTEND:20270202T100000"]],
+    ["in UTC", ":20270201T090000Z", ":20270201T100000Z", ["RECURRENCE-ID:20270202T090000Z", "DTSTART:20270202T090000Z", "DTEND:20270202T100000Z"]],
+    ["moved to another time", ...berlin, [zoned[0]!, "DTSTART;TZID=Europe/Berlin:20270202T150000", "DTEND;TZID=Europe/Berlin:20270202T160000"]],
+    ["moved to another date", ...berlin, [zoned[0]!, "DTSTART;TZID=Europe/Berlin:20270220T090000", "DTEND;TZID=Europe/Berlin:20270220T100000"]],
+    ["in a whole-day series, moved by a day", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270204", "DTEND;VALUE=DATE:20270205"]],
+    ["in a whole-day series", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270203", "DTEND;VALUE=DATE:20270204"]],
+    ["in a whole-day series, two days long", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270203", "DTEND;VALUE=DATE:20270205"]],
+  ])("keeps its date and time when the series is saved: %s", (_name, start, end, day) => {
+    const ics = stored(start, end, day);
+    expect(datesOf(eventToIcal({ ...icalToEvent(ics, "e", "c")!, title: "New title" }, ics))).toEqual(day);
+  });
+
+  it.each([
+    ["in a zone", ...berlin, "2027-02-05T09:00:00", [";TZID=Europe/Berlin:20270205T090000", ";TZID=Europe/Berlin:20270205T100000"]],
+    ["after a clock change", ...berlin, "2027-04-05T09:00:00", [";TZID=Europe/Berlin:20270405T090000", ";TZID=Europe/Berlin:20270405T100000"]],
+    ["without a zone", ":20270201T090000", ":20270201T100000", "2027-02-05T09:00:00", [":20270205T090000", ":20270205T100000"]],
+    ["in UTC", ":20270201T090000Z", ":20270201T100000Z", "2027-02-05T09:00:00", [":20270205T090000Z", ":20270205T100000Z"]],
+    ["in a whole-day series", ";VALUE=DATE:20270201", ";VALUE=DATE:20270203", "2027-02-05T00:00:00", [";VALUE=DATE:20270205", ";VALUE=DATE:20270207"]],
+  ])("is on its own day when it is changed for the first time, without a start: %s", (_name, start, end, key, [from, to]) => {
+    const ics = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:s", `DTSTART${start}`, `DTEND${end}`, "RRULE:FREQ=DAILY", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    const out = eventToIcal({ ...icalToEvent(ics, "e", "c")!, recurrenceOverrides: { [key]: { title: "Only here" } } }, ics);
+    expect(datesOf(out)).toEqual([`RECURRENCE-ID${from}`, `DTSTART${from}`, `DTEND${to}`]);
+  });
+
+  it.each([
+    [{ title: "Only here" }, "DTSTART;TZID=Europe/Berlin:20270205T090000", "DTEND;TZID=Europe/Berlin:20270205T100000"],
+    [{ start: null, duration: "PT2H" }, "DTSTART;TZID=Europe/Berlin:20270205T090000", "DTEND;TZID=Europe/Berlin:20270205T110000"],
+    [{ timeZone: "America/New_York" }, "DTSTART;TZID=America/New_York:20270205T090000", "DTEND;TZID=America/New_York:20270205T100000"],
+    [{ start: "2027-02-06T08:00:00" }, "DTSTART;TZID=Europe/Berlin:20270206T080000", "DTEND;TZID=Europe/Berlin:20270206T090000"],
+  ])("writes the patch %j of a client on the day it names", (patch, start, end) => {
+    const out = eventToIcal({
+      uid: "s", title: "Daily", start: "2027-02-01T09:00:00", timeZone: "Europe/Berlin", duration: "PT1H",
+      recurrenceRule: { frequency: "daily" }, recurrenceOverrides: { "2027-02-05T09:00:00": patch },
+    });
+    expect(datesOf(out)).toEqual(["RECURRENCE-ID;TZID=Europe/Berlin:20270205T090000", start, end]);
+  });
+});
+
 describe("generated VTIMEZONE", () => {
   it("places a transition that isn't on a UTC hour at the right minute", () => {
     const out = eventToIcal({ uid: "nf", title: "x", start: "2026-07-01T09:00:00", timeZone: "America/St_Johns", duration: "PT1H" } as never);
