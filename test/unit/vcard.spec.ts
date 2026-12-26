@@ -234,10 +234,87 @@ describe("serializeVCard", () => {
     expect(c!.addresses!["a1"]).toMatchObject({ street: "Hof 1; Tor 2", locality: "Berlin" });
   });
 
-  it("writes a file inside a vCard 3.0 as a data: URI", () => {
+  const card = (version: string, ...lines: string[]) => ["BEGIN:VCARD", `VERSION:${version}`, "UID:p", "FN:P", "N:P;;;;", ...lines, "END:VCARD"].join("\r\n");
+  const linesOf = (text: string) => text.replace(/\r\n /g, "").split("\r\n");
+  // A long value, so that its line is folded.
+  const PIXEL = "iVBORw0K".repeat(20);
+
+  it.each([
+    ["3.0", [
+      `PHOTO;ENCODING=b;TYPE=JPEG:${PIXEL}`,
+      `item1.PHOTO;X-ABCROP-RECTANGLE=ABClipRect_1&0&0&9&9&x==;type=png;encoding=B:${PIXEL}`,
+      "item1.X-ABLabel:Portrait",
+      "PHOTO;VALUE=uri:https://example.test/a.jpg",
+      `LOGO;TYPE=PNG;ENCODING=BASE64:${PIXEL}`,
+      "item2.LOGO;VALUE=uri;TYPE=PNG:https://example.test/logo.png",
+      `SOUND;TYPE=BASIC;ENCODING=b:${PIXEL}`,
+      `KEY;ENCODING=b;TYPE=X509:${PIXEL}`,
+      "item3.KEY;TYPE=PGP;X-OWN=1:mQENBF+a/b=",
+    ]],
+    ["4.0", [
+      `PHOTO;PREF=1;ALTID=1:data:image/jpeg;base64,${PIXEL}`,
+      `item1.PHOTO;ENCODING=b;TYPE=JPEG:${PIXEL}`,
+      "LOGO;MEDIATYPE=image/png:https://example.test/logo.png",
+      "KEY;MEDIATYPE=application/pgp-keys:https://example.test/key.asc",
+    ]],
+  ])("keeps the version of a %s card and its files as they are when something else changes", (version, files) => {
+    const stored = card(version, ...files, "NOTE:old");
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, notes: { n1: { note: "new" } } }, { preserveFrom: stored });
+    const out = linesOf(text);
+    expect(out).toContain(`VERSION:${version}`);
+    expect(out).toContain("NOTE:new");
+    expect(out.filter((l) => /^(item\d\.)?(PHOTO|LOGO|SOUND|KEY|X-ABLabel)\b/.test(l))).toEqual(files);
+  });
+
+  it("writes a replaced photo in the form of the card's version", () => {
+    const uri = `data:image/png;base64,${PIXEL}`;
+    const replaced = (stored: string) => {
+      const c = parseVCards(stored)[0]!;
+      c.media = { m1: { ...c.media!["m1"]!, uri, mediaType: "image/png" } };
+      const text = serializeVCard(c, { preserveFrom: stored });
+      expect(parseVCards(text)[0]!.media).toEqual(c.media);
+      return linesOf(text).filter((l) => l.includes("PHOTO"));
+    };
+    expect(replaced(card("3.0", "PHOTO;ENCODING=b;TYPE=JPEG:QUJD"))).toEqual([`PHOTO;ENCODING=b;TYPE=PNG:${PIXEL}`]);
+    expect(replaced(card("4.0", "PHOTO:data:image/jpeg;base64,QUJD"))).toEqual([`PHOTO:${uri}`]);
+  });
+
+  it("writes new entries of a 3.0 card the way vCard 3.0 has them, and reads them back the same", () => {
+    const stored = card("3.0");
+    const added = {
+      kind: "group" as const,
+      members: { "urn:uuid:a": true },
+      emails: { e1: { address: "x@example.test", contexts: { work: true }, pref: 1 }, e2: { address: "y@example.test", pref: 2 } },
+      media: {
+        m1: { kind: "photo", uri: "https://example.test/a.png", mediaType: "image/png" },
+        m2: { kind: "photo", uri: "data:image/svg+xml,%3Csvg/%3E", mediaType: "image/svg+xml" },
+        m3: { kind: "logo", uri: "data:image/svg+xml;base64,QUJD", mediaType: "image/svg+xml", contexts: { work: true }, pref: 1 },
+        m4: { kind: "sound", uri: "data:audio/ogg;base64,QUJD", mediaType: "audio/ogg" },
+      },
+      cryptoKeys: {
+        k1: { uri: "data:application/pgp-keys;base64,QUJD", mediaType: "application/pgp-keys" },
+        k2: { uri: "data:application/pkcs7-mime;base64,QUJD", mediaType: "application/pkcs7-mime" },
+        k3: { uri: "mQENBF+a/b=" },
+      },
+    };
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, ...added }, { preserveFrom: stored });
+    const out = linesOf(text);
+    for (const line of [
+      "X-ADDRESSBOOKSERVER-KIND:group", "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:a",
+      "EMAIL;TYPE=work,pref:x@example.test", "EMAIL;PREF=2:y@example.test",
+      "PHOTO;VALUE=uri;MEDIATYPE=image/png:https://example.test/a.png",
+      "PHOTO;VALUE=uri:data:image/svg+xml,%3Csvg/%3E",
+      "LOGO;ENCODING=b;TYPE=SVG+XML,work,pref:QUJD",
+      "SOUND;ENCODING=b;TYPE=OGG:QUJD",
+      "KEY;ENCODING=b;TYPE=PGP:QUJD", "KEY;ENCODING=b;TYPE=application/pkcs7-mime:QUJD", "KEY;VALUE=text:mQENBF+a/b=",
+    ]) expect(out).toContain(line);
+    expect(parseVCards(text)[0]).toMatchObject(added);
+  });
+
+  it("writes a file inside a vCard 2.1 as a data: URI", () => {
     const stored = [
       "BEGIN:VCARD",
-      "VERSION:3.0",
+      "VERSION:2.1",
       "UID:p",
       "FN:P",
       "item1.PHOTO;X-CROP=1;TYPE=PNG;ENCODING=b:iVBO",

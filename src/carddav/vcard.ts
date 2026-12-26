@@ -713,7 +713,8 @@ function toJsContact(props: ParsedLine[]): JsContact {
 }
 
 // ---------------------------------------------------------------------------
-// JSContact → vCard 4.0 serialisation (the write path for ContactCard/set).
+// JSContact → vCard serialisation (the write path for ContactCard/set): 4.0,
+// or 3.0 for a card that is stored as 3.0.
 // ---------------------------------------------------------------------------
 
 /**
@@ -763,16 +764,23 @@ export interface SerializeOpts {
   rev?: string;
 }
 
-/** Serialise one JSContact as a vCard 4.0 body (CRLF line endings). */
+/**
+ * Serialise one JSContact as a vCard body (CRLF line endings). A card loaded
+ * from a vCard 3.0 stays one, so the lines copied from it keep their meaning;
+ * any other is written as 4.0.
+ */
 export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
-  const lines: string[] = ["BEGIN:VCARD", "VERSION:4.0", `PRODID:${escapeValue(PRODID)}`];
+  const stored = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
+  const v3 = stored === "3.0";
+  const lines: string[] = ["BEGIN:VCARD", `VERSION:${v3 ? "3.0" : "4.0"}`, `PRODID:${escapeValue(PRODID)}`];
   const push = (name: string, params: Record<string, string[] | undefined>, value: string) => {
-    let head = name;
-    for (const [k, vs] of Object.entries(params)) {
+    const line = v3 ? toVersion3({ name, params, value }) : { name, params, value };
+    let head = line.name;
+    for (const [k, vs] of Object.entries(line.params ?? {})) {
       if (!vs || vs.length === 0) continue;
       head += `;${k}=${vs.map(quoteParam).join(",")}`;
     }
-    lines.push(`${head}:${value}`);
+    lines.push(`${head}:${line.value}`);
   };
 
   push("UID", {}, escapeValue(c.uid));
@@ -796,6 +804,9 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
       pick("suffix", "credential", "generation"),
     ];
     push("N", {}, n.map(escapeComponent).join(";"));
+  } else if (v3) {
+    // RFC 2426 §3.1.2 wants an N on every card.
+    push("N", {}, ";;;;");
   }
 
   for (const nick of Object.values(c.nicknames ?? {})) {
@@ -896,7 +907,8 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
         if (kept.some((e) => !e)) continue;
         for (const e of kept) entries.delete(e!);
       }
-      lines.push(toDataUri(raw));
+      // A 2.1 card becomes a 4.0 one, which has no ENCODING.
+      lines.push(v3 || stored === "4.0" ? raw : toDataUri(raw));
     }
   }
   for (const [prop, entries] of left) {
@@ -960,7 +972,7 @@ function inlineFile(p: ParsedLine): { mediaType: string; uri: string } | null {
   return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/\s+/g, "")}` };
 }
 
-/** A line of an existing card for a 4.0 card: a file inside it becomes a data: URI, its other parameters stay. */
+/** A line of a vCard 2.1 for a 4.0 card: a file inside it becomes a data: URI, its other parameters stay. */
 function toDataUri(line: string): string {
   const parsed = parseLine(line, true);
   const file = parsed && inlineFile(parsed);
@@ -969,6 +981,31 @@ function toDataUri(line: string): string {
   const [name, ...params] = splitUnquoted(head, ";");
   const kept = params.filter((s) => s.includes("=") && !/^(?:ENCODING|TYPE|VALUE|MEDIATYPE)=/i.test(s));
   return `${[name, ...kept].join(";")}:${file.uri}`;
+}
+
+/** The TYPE a vCard 3.0 gives a file of this media type: what inlineFile reads as the same one. */
+function fileType(name: string, mediaType: string): string[] {
+  const { family, fallback } = INLINE_PROPS[name]!;
+  const type = mediaType.toLowerCase();
+  if (name === "KEY") {
+    const known = Object.keys(KEY_TYPES).find((t) => KEY_TYPES[t] === type);
+    return known ? [known.toUpperCase()] : !type || type === fallback ? [] : [type];
+  }
+  return type ? [type.startsWith(`${family}/`) ? type.slice(family.length + 1).toUpperCase() : type] : [];
+}
+
+/** A 4.0 line as vCard 3.0 writes it (RFC 2426): TYPE=pref, a file as ENCODING=b, Apple's names for groups. */
+function toVersion3({ name, params = {}, value }: OutLine): OutLine {
+  if (name === "KIND" || name === "MEMBER") return { name: `X-ADDRESSBOOKSERVER-${name}`, params, value };
+  const first = params["PREF"]?.[0] === "1";
+  const types = [...(params["TYPE"] ?? []), ...(first ? ["pref"] : [])];
+  const rest = { ...params, TYPE: types, PREF: first ? undefined : params["PREF"] };
+  if (!Object.hasOwn(INLINE_PROPS, name) || !HAS_SCHEME.test(value)) return { name, params: rest, value };
+  const comma = value.indexOf(",");
+  const mediaType = /^data:([^;,]*);base64$/i.exec(value.slice(0, Math.max(0, comma)))?.[1];
+  const data = value.slice(comma + 1);
+  if (mediaType === undefined || /[^A-Za-z0-9+/=]/.test(data)) return { name, params: { ...rest, VALUE: ["uri"] }, value };
+  return { name, params: { ENCODING: ["b"], ...rest, TYPE: [...fileType(name, mediaType), ...types] }, value: data };
 }
 
 function fullName(c: JsContact): string {
