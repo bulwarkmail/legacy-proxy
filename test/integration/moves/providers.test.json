@@ -1,0 +1,9 @@
+{
+  "dovecot": {
+    "imap": { "host": "127.0.0.1", "port": 27143, "secure": false },
+    "smtp": { "host": "127.0.0.1", "port": 27587, "secure": false },
+    "sieve": null,
+    "carddav": null,
+    "auth": { "mech": ["PLAIN", "LOGIN"] }
+  }
+}
