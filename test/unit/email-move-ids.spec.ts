@@ -3,6 +3,7 @@
 
 import { expect, it } from "vitest";
 import { emailChanges, emailSet } from "../../src/jmap/methods/email.js";
+import { currentEmailId } from "../../src/jmap/movedEmails.js";
 import { fakeFolders } from "./fake-folders.js";
 
 it("moves a message back by the id it had before the move", async () => {
@@ -18,6 +19,25 @@ it("moves a message back by the id it had before the move", async () => {
 
   await emailSet({ accountId: f.accountId, update: { [id]: { "keywords/$seen": true } } }, f.ctx);
   expect([...f.folders.INBOX!.messages[0]!.flags]).toEqual(["\\Seen"]);
+});
+
+it("moves a message back after a restart of the proxy", async () => {
+  const f = fakeFolders(["INBOX", "Trash"]);
+  const id = f.add("INBOX");
+  await emailSet({ accountId: f.accountId, update: { [id]: { mailboxIds: f.in("Trash") } } }, f.ctx);
+  const undo = await emailSet({ accountId: f.accountId, update: { [id]: { mailboxIds: f.in("INBOX") } } }, f.restarted());
+  expect(undo.updated).toEqual({ [id]: null });
+  expect(f.folders.INBOX!.messages).toHaveLength(1);
+});
+
+it("follows the ids of moves of the last week, up to a number per account", () => {
+  const { account, store } = fakeFolders([]).ctx;
+  const day = 24 * 60 * 60_000;
+  store.putMovedEmails(account.id, [["a", "b"]], Date.now() - 8 * day);
+  store.putMovedEmails(account.id, [["c", "d"], ["d", "e"]]);
+  expect(["a", "c"].map((id) => currentEmailId(store, account.id, id))).toEqual(["a", "e"]);
+  store.putMovedEmails(account.id, [["f", "g"], ["h", "i"]], Date.now(), 2);
+  expect(["c", "f", "h"].map((id) => currentEmailId(store, account.id, id))).toEqual(["c", "g", "i"]);
 });
 
 it("answers notFound for a message another client deleted while the folder was open", async () => {

@@ -19,7 +19,7 @@ import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
-import { currentEmailId, rememberMove } from "../movedEmails.js";
+import { currentEmailId, rememberMoves } from "../movedEmails.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
@@ -1686,10 +1686,8 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
     // Source rows are gone; the copies in destMbox have new UIDs that the
     // next scan / Email/get will cache under their own ids.
     ctx.store.deleteEmailCacheUids(ctx.account.id, srcMbox.id, ops.map((o) => o.uid));
-    for (const op of ops) {
-      const newId = newIds.get(op.uid);
-      if (newId) rememberMove(ctx.store, ctx.account.id, op.currentId, newId);
-    }
+    const moved = ops.filter((o) => !gone.has(o.uid));
+    rememberMoves(ctx.store, ctx.account.id, new Map(moved.map((o) => [o.currentId, newIds.get(o.uid) ?? null])));
   }
   return { gone, newIds };
 }
