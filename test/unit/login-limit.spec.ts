@@ -132,7 +132,89 @@ describe("LoginLimiter", () => {
   it("stays bounded in size", async () => {
     const limiter = new LoginLimiter({ maxKeys: 100, maxPerAddress: 1_000_000 });
     for (let i = 0; i < 1000; i++) await fail(limiter, `198.51.${i >> 8}.${i & 255}`, `user${i}`, 1);
-    expect(limiter.trackedKeys).toBeLessThanOrEqual(200);
+    // By pair, by address, by name, and by name and network.
+    expect(limiter.trackedKeys).toBeLessThanOrEqual(400);
+  });
+});
+
+describe("logins from many networks", () => {
+  /** Wrong passwords, one per address; how many reached the mail server. */
+  const tries = async (limiter: LoginLimiter, user: string, addresses: string[]) => {
+    let sent = 0;
+    for (const a of addresses) {
+      const gate = await limiter.begin(a, user);
+      if (!gate.ok) continue;
+      gate.finish("refused");
+      sent++;
+    }
+    return sent;
+  };
+  const signIn = async (limiter: LoginLimiter, address: string, user: string) => {
+    const gate = await limiter.begin(address, user);
+    if (gate.ok) gate.finish("accepted");
+    return gate.ok;
+  };
+  const range = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i));
+
+  it("counts an IPv6 network's /56 and /48 as well", async () => {
+    const limiter = new LoginLimiter();
+    expect(await tries(limiter, "alice", range(256, (i) => `2001:db8:1:${i.toString(16)}::1`))).toBe(20);
+    expect(await tries(limiter, "bob", range(500, (i) => `2001:db8:2:${(i * 256 % 65_536 + (i >> 8)).toString(16)}::1`))).toBe(40);
+    // Over all names.
+    let sent = 0;
+    for (let i = 0; i < 1000; i++) sent += await tries(limiter, `user${i}`, [`2001:db8:3:${(i * 64).toString(16)}::1`]);
+    expect(sent).toBe(200);
+  });
+
+  it("leaves three tries for a name to every other network once fifty failed, and holds no known one", async () => {
+    const limiter = new LoginLimiter();
+    expect(await signIn(limiter, "2001:db8:aaaa:1::1", "alice")).toBe(true);
+    expect(await signIn(limiter, "203.0.113.9", "alice")).toBe(true);
+    expect(await tries(limiter, "alice", range(1000, (i) => `198.51.${i % 10}.${i % 250}`))).toBe(50);
+    // The whole of another provider's /32, a /48 each.
+    expect(await tries(limiter, "alice", range(1000, (i) => `2a00:1:${i.toString(16)}::1`))).toBe(3);
+    // The owner at home, next to a stranger, and somewhere new with two typing mistakes.
+    expect(await signIn(limiter, "2001:db8:aaaa:1::2", "alice")).toBe(true);
+    expect(await tries(limiter, "alice", range(9, (i) => `203.0.113.${20 + i}`))).toBe(3);
+    expect(await signIn(limiter, "203.0.113.9", "alice")).toBe(true);
+    expect(await tries(limiter, "alice", ["192.0.2.1", "192.0.2.1"])).toBe(2);
+    expect(await signIn(limiter, "192.0.2.1", "alice")).toBe(true);
+    // Nobody else is affected.
+    expect(await signIn(limiter, "198.51.1.200", "carol")).toBe(true);
+  });
+
+  it("counts tries still running against the three", async () => {
+    const limiter = new LoginLimiter();
+    await tries(limiter, "alice", range(50, (i) => `198.51.${i}.1`));
+    const gates = await Promise.all(range(10, (i) => `2a00:1:${i}::1`).map((a) => limiter.begin(a, "alice")));
+    expect(gates.filter((g) => g.ok)).toHaveLength(3);
+  });
+
+  it("lets names known at a held address in, until they used up a budget of their own", async () => {
+    const limiter = new LoginLimiter();
+    const at = "198.51.100.1";
+    for (let i = 0; i < 20; i++) await signIn(limiter, at, `known${i}`);
+    for (let i = 0; i < 100; i++) await tries(limiter, `stranger${i}`, [at]);
+    expect(await signIn(limiter, at, "new")).toBe(false);
+    expect(await signIn(limiter, at, "known0")).toBe(true);
+    let sent = 0;
+    for (let i = 1; i < 20; i++) sent += await tries(limiter, `known${i}`, range(20, () => at));
+    expect(sent).toBe(50);
+    expect(await signIn(limiter, at, "known0")).toBe(false);
+  });
+
+  it("forgets after thirty days where a name signed in", async () => {
+    let now = 0;
+    const limiter = new LoginLimiter({ now: () => now });
+    await signIn(limiter, "198.51.100.1", "alice");
+    const full = async () => {
+      for (let i = 0; i < 50; i++) await tries(limiter, `x${i}`, ["198.51.100.1"]);
+      return signIn(limiter, "198.51.100.1", "alice");
+    };
+    now = 29 * 24 * 60 * 60_000;
+    expect(await full()).toBe(true);
+    now += 31 * 24 * 60 * 60_000;
+    expect(await full()).toBe(false);
   });
 });
 

@@ -166,7 +166,7 @@ describe("the end of a check of the stored password", () => {
     }
   }, 30_000);
 
-  it("asks the server again at the first retry when the opener's own address is held", async () => {
+  it("asks the server again at the first retry when the opener's own sign-ins are held", async () => {
     const user = "ned@test.local";
     answers[user] = { "owner-password": ok, "second-app-password": ok };
     const owner = await tokenOf(user, "owner-password", "192.0.2.60");
@@ -177,8 +177,7 @@ describe("the end of a check of the stored password", () => {
       return "unavailable";
     };
     await tokenOf(user, "second-app-password", "10.60.0.1");
-    // The opener's address held: 50 wrong logins for names that don't exist.
-    for (let i = 0; i < 50; i++) await login(`nobody${i}@test.local`, "x", "10.60.0.1");
+    for (let i = 0; i < 10; i++) await login(user, `wrong-${i}`, "10.60.0.1");
     expect((await login(user, "second-app-password", "10.60.0.1")).statusCode).toBe(429);
     await untilClosed(user);
     expect(imap.attempts.filter((a) => a.user === user && a.pass === "owner-password").map((a) => a.answer)).toEqual([

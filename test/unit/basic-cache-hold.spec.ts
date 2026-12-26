@@ -100,11 +100,11 @@ describe("a held address that several users share", () => {
     expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
     await holdAddress(shared);
     const loginsAtHold = imap.logins;
-    for (let i = 0; i < 9; i++) expect((await session("zoe@test.local", `wrong-${i}`, shared)).statusCode).toBe(429);
+    for (let i = 0; i < 9; i++) expect((await session("zoe@test.local", `wrong-${i}`, shared)).statusCode).toBe(401);
     expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(200);
-    expect((await session("Zoe@Test.Local", "wrong-9", shared)).statusCode).toBe(429);
+    expect((await session("Zoe@Test.Local", "wrong-9", shared)).statusCode).toBe(401);
     expect((await session("zoe@test.local", "right-password", shared)).statusCode).toBe(429);
-    expect(imap.logins).toBe(loginsAtHold);
+    expect(imap.logins).toBe(loginsAtHold + 10);
     // From another address the user is a different pair.
     expect((await session("zoe@test.local", "right-password", "192.0.2.30")).statusCode).toBe(200);
   });
@@ -123,11 +123,11 @@ describe("a held address that several users share", () => {
     const shared = "203.0.113.11";
     expect((await session("dan@test.local ", "right-password", shared)).statusCode).toBe(200);
     await holdAddress(shared);
-    for (let i = 0; i < 10; i++) expect((await session("dan@test.local ", `wrong-${i}`, shared)).statusCode).toBe(429);
+    for (let i = 0; i < 10; i++) expect((await session("dan@test.local ", `wrong-${i}`, shared)).statusCode).toBe(401);
     expect((await session("dan@test.local ", "right-password", shared)).statusCode).toBe(429);
   });
 
-  it("holds the login again once its validation is more than five minutes old", async () => {
+  it("asks the mail server again once the validation is more than five minutes old", async () => {
     const shared = "203.0.113.7";
     const start = Date.now();
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -137,7 +137,9 @@ describe("a held address that several users share", () => {
       await holdAddress(shared);
       expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(200);
       vi.setSystemTime(start + 6 * 60_000);
-      expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(429);
+      const before = imap.logins;
+      expect((await session("ben@test.local", "right-password", shared)).statusCode).toBe(200);
+      expect(imap.logins).toBe(before + 1);
     } finally {
       vi.useRealTimers();
     }
