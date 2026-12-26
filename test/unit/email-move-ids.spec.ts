@@ -40,6 +40,28 @@ it("follows the ids of moves of the last week, up to a number per account", () =
   expect(["c", "f", "h"].map((id) => currentEmailId(store, account.id, id))).toEqual(["c", "g", "i"]);
 });
 
+it.each([[["MOVE"]], [[]]])("finds a moved message on a server that doesn't tell its new UID (%j)", async (capabilities) => {
+  const f = fakeFolders(["INBOX", "Trash"], capabilities);
+  f.add("Trash", "<same@test>");
+  const id = f.add("INBOX", "<same@test>");
+  const other = f.add("INBOX");
+  await emailSet({ accountId: f.accountId, update: { [id]: { mailboxIds: f.in("Trash") }, [other]: { mailboxIds: f.in("Trash") } } }, f.ctx);
+  const undo = await emailSet({ accountId: f.accountId, update: { [id]: { mailboxIds: f.in("INBOX") } } }, f.ctx);
+  expect(undo.updated).toEqual({ [id]: null });
+  expect(f.folders.INBOX!.messages.map((m) => m.messageId)).toEqual(["<same@test>"]);
+  expect(f.folders.Trash!.messages.map((m) => m.uid)).toEqual([1, 3]);
+});
+
+it("takes none of two moved messages that look the same, and doesn't say it deleted one", async () => {
+  const f = fakeFolders(["INBOX", "Trash"], []);
+  const ids = [f.add("INBOX", "<twin@test>"), f.add("INBOX", "<twin@test>")];
+  await emailSet({ accountId: f.accountId, update: Object.fromEntries(ids.map((id) => [id, { mailboxIds: f.in("Trash") }])) }, f.ctx);
+  const undo = await emailSet({ accountId: f.accountId, update: { [ids[0]!]: { mailboxIds: f.in("INBOX") } }, destroy: [ids[1]!] }, f.ctx);
+  expect(undo.notUpdated?.[ids[0]!]).toMatchObject({ type: "notFound" });
+  expect(undo.notDestroyed?.[ids[1]!]).toMatchObject({ type: "notFound" });
+  expect(f.folders.Trash!.messages).toHaveLength(2);
+});
+
 it("answers notFound for a message another client deleted while the folder was open", async () => {
   const f = fakeFolders(["INBOX", "Trash"]);
   const id = f.add("INBOX");
