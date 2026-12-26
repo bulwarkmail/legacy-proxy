@@ -4,8 +4,10 @@
 // rules, not expanded - the client expands them itself.
 
 import { escapeValue, fold, parseLine, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
+import { JmapError } from "../jmap/errors.js";
 import { applyPatch } from "../jmap/methods/dav.js";
 import { WINDOWS_ZONES } from "./windows-zones.js";
+import { finish, inSlices, type Steps } from "../util/slices.js";
 import crypto from "node:crypto";
 
 interface Component {
@@ -16,12 +18,56 @@ interface Component {
 
 export type JsEvent = Record<string, unknown>;
 
+// The conversions below work through files of any size, so their loops yield
+// every so many items (util/slices.ts).
+const EVERY = 64;
+
+/** The parts of `s` between commas, one at a time. */
+function* pieces(s: string, comma = /,/g): Generator<string> {
+  const re = new RegExp(comma);
+  let at = 0;
+  for (let m = re.exec(s); m; m = re.exec(s)) {
+    yield s.slice(at, m.index);
+    at = re.lastIndex;
+  }
+  yield s.slice(at);
+}
+
+const CHUNK = 64 * 1024;
+
+/** unescapeValue for a text of any length. */
+function* unescaped(v: string): Steps<string> {
+  let out = "";
+  for (let at = 0; at < v.length; ) {
+    let end = Math.min(at + CHUNK, v.length);
+    // Not between a backslash and what it escapes.
+    let slashes = 0;
+    while (end - slashes > at && v[end - slashes - 1] === "\\") slashes++;
+    if (end < v.length && slashes % 2 === 1) end = end - 1 > at ? end - 1 : end + 1;
+    out += unescapeValue(v.slice(at, end));
+    at = end;
+    if (at < v.length) yield;
+  }
+  return out;
+}
+
 /** Parse an iCalendar body into its component tree (top level: VCALENDARs). */
-export function parseComponents(text: string): Component[] {
-  unknownZones.clear();
+function* parseComponents(text: string): Steps<Component[]> {
   const root: Component = { type: "", props: [], children: [] };
   const stack = [root];
-  for (const raw of unfold(text).split(/\r?\n/)) {
+  let n = 0;
+  for (let at = 0; at <= text.length; ) {
+    // One content line: up to a line break that no space or tab follows (RFC 5545 §3.1).
+    let raw = "";
+    for (;;) {
+      if (++n % EVERY === 0) yield;
+      const nl = text.indexOf("\n", at);
+      const end = nl < 0 ? text.length : nl;
+      raw += text.slice(at, nl > at && text[nl - 1] === "\r" ? end - 1 : end);
+      at = end + 1;
+      if (nl < 0 || (text[at] !== " " && text[at] !== "\t")) break;
+      at++;
+    }
     const line = raw.trim();
     if (!line) continue;
     const p = parseLine(line, true);
@@ -44,8 +90,16 @@ export function parseComponents(text: string): Component[] {
  * Convert one CalDAV resource to a JSCalendar Event, or null when it holds
  * no VEVENT (e.g. a VTODO).
  */
-export function icalToEvent(text: string, id: string, calendarId: string): JsEvent | null {
-  return veventsToEvent(vevents(text), id, calendarId);
+export const icalToEvent = (text: string, id: string, calendarId: string): JsEvent | null => finish(eventSteps(text, id, calendarId));
+
+/** icalToEvent with other requests served in between. */
+export const icalToEventInSlices = (text: string, id: string, calendarId: string): Promise<JsEvent | null> =>
+  inSlices(eventSteps(text, id, calendarId));
+
+function eventSteps(text: string, id: string, calendarId: string): Steps<JsEvent | null> {
+  return withOwnZones((function* () {
+    return yield* veventsToEvent(yield* vevents(text), id, calendarId);
+  })());
 }
 
 /**
@@ -53,12 +107,19 @@ export function icalToEvent(text: string, id: string, calendarId: string): JsEve
  * JSCalendar Event per UID, for CalendarEvent/parse. Unlike a CalDAV resource
  * such a file may carry any number of unrelated events.
  */
-export function icalToEvents(ics: string): JsEvent[] {
+export const icalToEvents = (ics: string): JsEvent[] => finish(withOwnZones(eventsSteps(ics)));
+
+/** icalToEvents with other requests served in between. */
+export const icalToEventsInSlices = (ics: string): Promise<JsEvent[]> => inSlices(withOwnZones(eventsSteps(ics)));
+
+function* eventsSteps(ics: string): Steps<JsEvent[]> {
   // A VEVENT without UID is an event of its own; grouping them under "" would
   // keep only the first.
   const byUid = new Map<string | symbol, Component[]>();
-  for (const v of vevents(ics)) {
-    const uid = text(v, "UID") || Symbol("no uid");
+  let n = 0;
+  for (const v of yield* vevents(ics)) {
+    if (++n % EVERY === 0) yield;
+    const uid = (yield* text(v, "UID")) || Symbol("no uid");
     if (!byUid.has(uid)) byUid.set(uid, []);
     byUid.get(uid)!.push(v);
   }
@@ -66,8 +127,8 @@ export function icalToEvents(ics: string): JsEvent[] {
   for (const group of byUid.values()) {
     // Without a master (an invitation to single occurrences), each instance
     // is an event of its own, with its recurrenceId.
-    if (group.some((v) => !prop(v, "RECURRENCE-ID"))) out.push(veventsToEvent(group, null, null)!);
-    else for (const v of group) out.push(veventsToEvent([v], null, null)!);
+    if (group.some((v) => !prop(v, "RECURRENCE-ID"))) out.push((yield* veventsToEvent(group, null, null))!);
+    else for (const v of group) out.push((yield* veventsToEvent([v], null, null))!);
   }
   return out;
 }
@@ -84,14 +145,16 @@ export function hasMoreEntriesThan(ics: string, limit: number): boolean {
  * master - mailbox.org bumps an edited override's SEQUENCE but leaves the
  * master's alone - so a rewrite has to start above all of them.
  */
-export function highestSequence(ics: string): number {
-  return Math.max(0, ...vevents(ics).map((v) => Number(prop(v, "SEQUENCE")?.value ?? 0) || 0));
+export const highestSequenceInSlices = (ics: string): Promise<number> => inSlices(sequenceSteps(ics));
+
+function* sequenceSteps(ics: string): Steps<number> {
+  let highest = 0;
+  for (const v of yield* vevents(ics)) highest = Math.max(highest, Number(prop(v, "SEQUENCE")?.value ?? 0) || 0);
+  return highest;
 }
 
-function vevents(ics: string): Component[] {
-  return parseComponents(ics)
-    .flatMap((c) => c.children)
-    .filter((c) => c.type === "VEVENT");
+function* vevents(ics: string): Steps<Component[]> {
+  return (yield* parseComponents(ics)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
 }
 
 // What an override VEVENT can change for its occurrence. Anything it differs
@@ -104,23 +167,26 @@ const OVERRIDE_KEYS = [
   "freeBusyStatus", "privacy", "participants", "alerts", "virtualLocations", "keywords",
 ] as const;
 
-function veventsToEvent(vevents: Component[], id: string | null, calendarId: string | null): JsEvent | null {
+function* veventsToEvent(vevents: Component[], id: string | null, calendarId: string | null): Steps<JsEvent | null> {
+  yield;
   const master = vevents.find((v) => !prop(v, "RECURRENCE-ID"));
   if (!master) {
     const instance = vevents.find((v) => parseDate(prop(v, "RECURRENCE-ID"))) ?? vevents[0];
-    return instance ? instanceToEvent(instance, id, calendarId) : null;
+    return instance ? yield* instanceToEvent(instance, id, calendarId) : null;
   }
 
-  const ev = eventProps(master);
+  const ev = yield* eventProps(master);
   const tz = (ev.timeZone as string | null) ?? null;
   const overrides: Record<string, unknown> = {};
 
   // RDATE adds occurrences outside the rule; JSCalendar has them as overrides
   // whose key the rule doesn't produce (RFC 8984 §4.3.5), here empty patches.
   // EXDATE and RECURRENCE-ID below take precedence for the same key.
-  for (const key of rdateKeys(master, tz)) overrides[key] = {};
+  for (const key of yield* rdateKeys(master, tz)) overrides[key] = {};
+  let n = 0;
   for (const ex of master.props.filter((p) => p.name === "EXDATE")) {
-    for (const v of ex.value.split(",")) {
+    for (const v of pieces(ex.value)) {
+      if (++n % EVERY === 0) yield;
       const d = parseDate({ ...ex, value: v });
       if (d) overrides[inZone(d, tz)] = { excluded: true };
     }
@@ -130,7 +196,8 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
     const rid = o === master ? undefined : prop(o, "RECURRENCE-ID");
     const d = rid && parseDate(rid);
     if (!d) continue;
-    const full = eventProps(o);
+    yield;
+    const full = yield* eventProps(o);
     const key = inZone(d, tz);
     const patch: Record<string, unknown> = {};
     for (const k of OVERRIDE_KEYS) {
@@ -154,7 +221,7 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
     "@type": "Event",
     calendarIds: calendarId === null ? null : { [calendarId]: true },
     ...ev,
-    recurrenceRule: rrule ? parseRRule(rrule.value, tz) : null,
+    recurrenceRule: rrule ? yield* rruleSteps(rrule.value, tz) : null,
     recurrenceOverrides: Object.keys(overrides).length ? overrides : null,
     excludedRecurrenceRule: null,
     useDefaultAlerts: false,
@@ -167,13 +234,13 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
 // the event, with its recurrenceId (RFC 8984 §4.3.1); eventToIcal keeps the
 // others as they are. One whose RECURRENCE-ID can't be read is an event of
 // its own.
-function instanceToEvent(v: Component, id: string | null, calendarId: string | null): JsEvent {
+function* instanceToEvent(v: Component, id: string | null, calendarId: string | null): Steps<JsEvent> {
   const rid = parseDate(prop(v, "RECURRENCE-ID"));
   return {
     id,
     "@type": "Event",
     calendarIds: calendarId === null ? null : { [calendarId]: true },
-    ...eventProps(v),
+    ...(yield* eventProps(v)),
     recurrenceId: rid?.local ?? null,
     recurrenceIdTimeZone: rid?.tz ?? null,
     recurrenceRule: null,
@@ -184,7 +251,7 @@ function instanceToEvent(v: Component, id: string | null, calendarId: string | n
   };
 }
 
-function eventProps(v: Component): JsEvent {
+function* eventProps(v: Component): Steps<JsEvent> {
   const start = parseDate(prop(v, "DTSTART"));
   const end = parseDate(prop(v, "DTEND"));
   const allDay = start?.date ?? false;
@@ -199,12 +266,12 @@ function eventProps(v: Component): JsEvent {
   // shows the wall clock.
   const utcStart = start && !allDay && start.tz ? utcMs(start) : null;
 
-  const location = text(v, "LOCATION");
+  const location = yield* text(v, "LOCATION");
   const cls = prop(v, "CLASS")?.value.toUpperCase();
   return {
-    uid: text(v, "UID") ?? "",
-    title: text(v, "SUMMARY") ?? "",
-    description: text(v, "DESCRIPTION") ?? "",
+    uid: (yield* text(v, "UID")) ?? "",
+    title: (yield* text(v, "SUMMARY")) ?? "",
+    description: (yield* text(v, "DESCRIPTION")) ?? "",
     descriptionContentType: "text/plain",
     created: utcStamp(prop(v, "CREATED")),
     updated: utcStamp(prop(v, "LAST-MODIFIED") ?? prop(v, "DTSTAMP")),
@@ -219,18 +286,19 @@ function eventProps(v: Component): JsEvent {
     freeBusyStatus: prop(v, "TRANSP")?.value.toUpperCase() === "TRANSPARENT" ? "free" : "busy",
     privacy: cls === "PRIVATE" ? "private" : cls === "CONFIDENTIAL" ? "secret" : "public",
     locations: location ? { "1": { "@type": "Location", name: location } } : null,
-    virtualLocations: virtualLocations(v),
-    keywords: keywords(v),
-    participants: participants(v),
-    alerts: alerts(v),
+    virtualLocations: yield* virtualLocations(v),
+    keywords: yield* keywords(v),
+    participants: yield* participants(v),
+    alerts: yield* alerts(v),
   };
 }
 
 // RFC 7986 CONFERENCE <-> virtualLocations: a meeting link with its label and features.
-function virtualLocations(v: Component): Record<string, unknown> | null {
+function* virtualLocations(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, unknown> = {};
   let n = 0;
   for (const p of v.props) {
+    if (n % EVERY === EVERY - 1) yield;
     if (p.name !== "CONFERENCE" || !p.value.trim()) continue;
     const features = p.params.FEATURE?.map((f) => f.toLowerCase()).filter(Boolean) ?? [];
     out[`v${++n}`] = {
@@ -243,9 +311,11 @@ function virtualLocations(v: Component): Record<string, unknown> | null {
   return n ? out : null;
 }
 
-function conferenceLines(e: JsEvent): string[] {
+function* conferenceLines(e: JsEvent): Steps<string[]> {
   const out: string[] = [];
+  let n = 0;
   for (const l of Object.values((e.virtualLocations ?? {}) as Record<string, { uri?: unknown; name?: unknown; features?: unknown }>)) {
+    if (++n % EVERY === 0) yield;
     if (typeof l?.uri !== "string" || !l.uri.trim()) continue;
     const params = [";VALUE=URI"];
     const features = Object.keys((l.features ?? {}) as Record<string, unknown>).filter((f) => /^[\w-]+$/.test(f));
@@ -257,11 +327,13 @@ function conferenceLines(e: JsEvent): string[] {
 }
 
 // CATEGORIES <-> keywords. One property may list several, split at unescaped commas.
-function keywords(v: Component): Record<string, boolean> | null {
+function* keywords(v: Component): Steps<Record<string, boolean> | null> {
   const out: Record<string, boolean> = {};
+  let n = 0;
   for (const p of v.props) {
     if (p.name !== "CATEGORIES") continue;
-    for (const k of p.value.split(/(?<!\\),/)) {
+    for (const k of pieces(p.value, /(?<!\\),/g)) {
+      if (++n % EVERY === 0) yield;
       const word = unescapeValue(k).trim();
       if (word) out[word] = true;
     }
@@ -269,8 +341,13 @@ function keywords(v: Component): Record<string, boolean> | null {
   return Object.keys(out).length ? out : null;
 }
 
-function categoriesLine(e: JsEvent): string[] {
-  const words = Object.entries((e.keywords ?? {}) as Record<string, unknown>).filter(([k, on]) => on === true && k).map(([k]) => escapeValue(k));
+function* categoriesLine(e: JsEvent): Steps<string[]> {
+  const words: string[] = [];
+  let n = 0;
+  for (const [k, on] of Object.entries((e.keywords ?? {}) as Record<string, unknown>)) {
+    if (++n % EVERY === 0) yield;
+    if (on === true && k) words.push(escapeValue(k));
+  }
   return words.length ? [`CATEGORIES:${words.join(",")}`] : [];
 }
 
@@ -287,11 +364,12 @@ export function participantId(email: string): string {
   return "p" + crypto.createHash("sha1").update(email.toLowerCase()).digest("base64url").slice(0, 10);
 }
 
-function participants(v: Component): Record<string, unknown> | null {
+function* participants(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, Record<string, unknown>> = {};
   let n = 0;
   for (const p of v.props) {
     if (p.name !== "ORGANIZER" && p.name !== "ATTENDEE") continue;
+    if (n % EVERY === EVERY - 1) yield;
     const email = p.value.replace(/^mailto:/i, "");
     const roles: Record<string, boolean> = {};
     if (p.name === "ORGANIZER") roles.owner = true;
@@ -378,10 +456,11 @@ function triggeredAlarms(v: Component | undefined): Component[] {
   return (v?.children ?? []).filter((a) => a.type === "VALARM" && prop(a, "TRIGGER"));
 }
 
-function alerts(v: Component): Record<string, unknown> | null {
+function* alerts(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, unknown> = {};
   let n = 0;
   for (const a of triggeredAlarms(v)) {
+    if (n % EVERY === EVERY - 1) yield;
     const t = prop(a, "TRIGGER")!;
     const abs = t.params.VALUE?.[0]?.toUpperCase() === "DATE-TIME";
     out[`a${++n}`] = {
@@ -435,7 +514,7 @@ function alarmLines(id: string, a: Record<string, unknown>, title: unknown, stor
 
 // -- RRULE ---------------------------------------------------------------------
 
-export function parseRRule(value: string, tz: string | null): Record<string, unknown> {
+function* rruleSteps(value: string, tz: string | null): Steps<Record<string, unknown>> {
   const parts = Object.fromEntries(
     value.split(";").map((kv) => {
       const i = kv.indexOf("=");
@@ -443,19 +522,20 @@ export function parseRRule(value: string, tz: string | null): Record<string, unk
     }),
   );
   const nums = (k: string) => (parts[k] ? String(parts[k]).split(",").map(Number) : null);
+  const byDay: unknown[] = [];
+  for (const d of parts.BYDAY ? pieces(String(parts.BYDAY)) : []) {
+    if (byDay.length % EVERY === EVERY - 1) yield;
+    const m = /^([+-]?\d+)?([A-Z]{2})$/i.exec(d.trim());
+    const day = (m?.[2] ?? d).toLowerCase();
+    byDay.push(m?.[1] ? { "@type": "NDay", day, nthOfPeriod: Number(m[1]) } : { "@type": "NDay", day });
+  }
   const until = parts.UNTIL ? parseDate({ name: "UNTIL", params: {}, value: parts.UNTIL }) : null;
   return {
     "@type": "RecurrenceRule",
     frequency: String(parts.FREQ ?? "DAILY").toLowerCase(),
     interval: Number(parts.INTERVAL ?? 1),
     firstDayOfWeek: String(parts.WKST ?? "MO").toLowerCase(),
-    byDay: parts.BYDAY
-      ? String(parts.BYDAY).split(",").map((d) => {
-          const m = /^([+-]?\d+)?([A-Z]{2})$/i.exec(d.trim());
-          const day = (m?.[2] ?? d).toLowerCase();
-          return m?.[1] ? { "@type": "NDay", day, nthOfPeriod: Number(m[1]) } : { "@type": "NDay", day };
-        })
-      : null,
+    byDay: parts.BYDAY ? byDay : null,
     byMonthDay: nums("BYMONTHDAY"),
     byMonth: parts.BYMONTH ? String(parts.BYMONTH).split(",") : null,
     byYearDay: nums("BYYEARDAY"),
@@ -481,10 +561,12 @@ interface IcalDate {
 }
 
 /** The occurrences a VEVENT's RDATEs add, as LocalDateTimes in `tz`. */
-function rdateKeys(master: Component, tz: string | null): string[] {
+function* rdateKeys(master: Component, tz: string | null): Steps<string[]> {
   const keys: string[] = [];
+  let n = 0;
   for (const rd of master.props.filter((p) => p.name === "RDATE")) {
-    for (const v of rd.value.split(",")) {
+    for (const v of pieces(rd.value)) {
+      if (++n % EVERY === 0) yield;
       // VALUE=PERIOD is start/end or start/duration: the start is the slot.
       // Its own length is not kept; the occurrence gets the event's duration.
       const d = parseDate({ ...rd, value: v.split("/")[0]! });
@@ -547,8 +629,25 @@ const knownZones = new Set<string>();
 // The names Intl refused while the present file or event is worked on, as each
 // costs time. A file names a handful of zones; past the limit a zone not seen
 // before counts as unknown.
-const unknownZones = new Set<string>();
+let unknownZones = new Set<string>();
 const MAX_UNKNOWN_ZONES = 1000;
+
+/** The steps with a list of refused names of their own, as several files may be worked on in turn. */
+function* withOwnZones<T>(steps: Steps<T>): Steps<T> {
+  const own = new Set<string>();
+  for (;;) {
+    const others = unknownZones;
+    unknownZones = own;
+    let r: IteratorResult<undefined, T>;
+    try {
+      r = steps.next();
+    } finally {
+      unknownZones = others;
+    }
+    if (r.done) return r.value;
+    yield;
+  }
+}
 
 function validZone(tz: string): boolean {
   // Every zone name is short and ASCII.
@@ -649,9 +748,9 @@ function prop(c: Component, name: string): ParsedLine | undefined {
   return c.props.find((p) => p.name === name);
 }
 
-function text(c: Component, name: string): string | undefined {
+function* text(c: Component, name: string): Steps<string | undefined> {
   const p = prop(c, name);
-  return p ? unescapeValue(p.value) : undefined;
+  return p ? yield* unescaped(p.value) : undefined;
 }
 
 // -- JSCalendar -> iCalendar -------------------------------------------------------
@@ -670,8 +769,8 @@ const MANAGED = new Set([
 const DESCRIPTION_VERSIONS = new Set(["X-ALT-DESC", "STYLED-DESCRIPTION"]);
 
 /** The stored VEVENT's lines eventToIcal doesn't write itself, for `e` written over it. */
-function keptLines(c: Component, e: JsEvent): string[] {
-  const descChanged = sameText(c, "DESCRIPTION", e.description) === null;
+function* keptLines(c: Component, e: JsEvent): Steps<string[]> {
+  const descChanged = (yield* sameText(c, "DESCRIPTION", e.description)) === null;
   return c.props.filter((p) => !MANAGED.has(p.name) && !(descChanged && DESCRIPTION_VERSIONS.has(p.name))).map(rawLine);
 }
 
@@ -679,11 +778,11 @@ function keptLines(c: Component, e: JsEvent): string[] {
  * The stored line for a text property when `value` is still what it says,
  * so its LANGUAGE and ALTREP stay; null when it changed or there is none.
  */
-function sameText(c: Component | undefined, name: string, value: unknown): string | null {
+function* sameText(c: Component | undefined, name: string, value: unknown): Steps<string | null> {
   const p = c && prop(c, name);
   if (!p) return value ? null : "";
   const norm = (s: string) => s.replace(/\r\n?/g, "\n");
-  return norm(unescapeValue(p.value)) === norm(String(value ?? "")) ? rawLine(p) : null;
+  return norm(yield* unescaped(p.value)) === norm(String(value ?? "")) ? rawLine(p) : null;
 }
 
 /**
@@ -691,32 +790,76 @@ function sameText(c: Component | undefined, name: string, value: unknown): strin
  * iCalendar body on update: its VTIMEZONEs and unmodelled master properties
  * are kept.
  */
-export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): string {
-  unknownZones.clear();
+export const eventToIcal = (ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): string =>
+  finish(withOwnZones(icalSteps(ev, original, opts)));
+
+/** eventToIcal with other requests served in between. */
+export const eventToIcalInSlices = (ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): Promise<string> =>
+  inSlices(withOwnZones(icalSteps(ev, original, opts)));
+
+// As much as the proxy reads back from a calendar server. Every changed day is
+// written with all of the event's people and texts, so a small event can grow far.
+const MAX_WRITTEN_CHARS = 20 * 1024 * 1024;
+
+/** The lines of a resource, refused once they are more than can be read back. */
+class Lines {
+  readonly all: string[] = [];
+  private chars = 0;
+
+  push(...lines: string[]): void {
+    this.add(lines);
+  }
+
+  add(lines: Iterable<string>): void {
+    for (const l of lines) {
+      this.chars += l.length;
+      if (this.chars > MAX_WRITTEN_CHARS) throw new JmapError("tooLarge", "the event is too large to be saved");
+      this.all.push(l);
+    }
+  }
+}
+
+/** A copy of an event; its texts are shared. */
+function copyOf<T>(v: T): T {
+  if (Array.isArray(v)) return v.map(copyOf) as T;
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, copyOf(x)])) as T;
+  return v;
+}
+
+function* icalSteps(ev: JsEvent, original: string | undefined, opts: { keepSequence?: boolean }): Steps<string> {
   const tz = typeof ev.timeZone === "string" && validZone(ev.timeZone) ? ev.timeZone : null;
   const allDay = ev.showWithoutTime === true;
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bulwark//legacy-proxy//EN", "CALSCALE:GREGORIAN"];
+  const lines = new Lines();
+  lines.push("BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bulwark//legacy-proxy//EN", "CALSCALE:GREGORIAN");
+  let n = 0;
   const overrides = (ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>;
 
   // Every zone a DTSTART or DTEND is written in needs its VTIMEZONE (RFC 5545
   // §3.2.19), an occurrence moved to another zone included.
   // From the parsed tree, line by line: a regex over the raw text takes
   // quadratic time on a body full of unclosed VTIMEZONEs.
-  const origCalendar = original ? parseComponents(original).find((c) => c.type === "VCALENDAR") : undefined;
+  const stored = original ? yield* parseComponents(original) : [];
+  const origCalendar = stored.find((c) => c.type === "VCALENDAR");
   // The calendar's own X- lines (X-WR-CALNAME, X-MICROSOFT-CDO-..., ...).
   for (const p of origCalendar?.props ?? []) if (p.name.startsWith("X-")) lines.push(rawLine(p));
-  const keptZones = original ? parseComponents(original).flatMap((c) => c.children).filter((c) => c.type === "VTIMEZONE") : [];
-  for (const z of keptZones) lines.push(...rawComponent(z));
+  const keptZones = stored.flatMap((c) => c.children).filter((c) => c.type === "VTIMEZONE");
+  const keptNames = new Set(keptZones.map((k) => prop(k, "TZID")?.value.trim()));
+  for (const z of keptZones) {
+    lines.add(rawComponent(z));
+    yield;
+  }
   const year = Number(String(ev.start ?? "").slice(0, 4)) || new Date().getUTCFullYear();
   const zones = new Set<string>();
   if (tz && !allDay) zones.add(tz);
   if (typeof ev.recurrenceIdTimeZone === "string" && validZone(ev.recurrenceIdTimeZone)) zones.add(ev.recurrenceIdTimeZone);
   for (const o of Object.values(overrides)) {
+    if (++n % EVERY === 0) yield;
     if (typeof o.timeZone === "string" && validZone(o.timeZone) && !(o.showWithoutTime ?? allDay)) zones.add(o.timeZone);
   }
   for (const z of zones) {
-    if (isUtc(z) || keptZones.some((k) => prop(k, "TZID")?.value.trim() === z)) continue;
-    lines.push(...vtimezone(z, year));
+    if (isUtc(z) || keptNames.has(z)) continue;
+    lines.add(vtimezone(z, year));
+    yield;
   }
 
   // A single occurrence stored without its series (see instanceToEvent) is
@@ -724,7 +867,7 @@ export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence
   // resource stay as they were.
   const instance = typeof ev.recurrenceId === "string" ? ev.recurrenceId : null;
   const instanceTz = typeof ev.recurrenceIdTimeZone === "string" && validZone(ev.recurrenceIdTimeZone) ? ev.recurrenceIdTimeZone : tz;
-  const origVevents = original ? vevents(original) : [];
+  const origVevents = stored.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
   const ridOf = (c: Component) => {
     const d = parseDate(prop(c, "RECURRENCE-ID"));
     return d ? d.local : null;
@@ -732,36 +875,47 @@ export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence
   const masterOrig = instance === null
     ? origVevents.find((c) => !prop(c, "RECURRENCE-ID"))
     : origVevents.find((c) => ridOf(c) === instance) ?? origVevents[0];
-  const extra = masterOrig ? keptLines(masterOrig, ev) : [];
+  const extra = masterOrig ? yield* keptLines(masterOrig, ev) : [];
 
-  const exdates = Object.entries(overrides).filter(([, o]) => o.excluded).map(([k]) => dateLine("EXDATE", k, tz, allDay));
   // An added occurrence comes back as an override with an empty patch; one the
   // original had as RDATE may carry changes too. Both need their RDATE, or the
   // occurrence (and any RECURRENCE-ID written for it) is gone. RDATE on a slot
   // the rule produces as well is counted once (RFC 5545 §3.8.5.3), so writing
   // it for an untouched rule occurrence is harmless.
-  const originalRdates = new Set(masterOrig && instance === null ? rdateKeys(masterOrig, tz) : []);
+  const originalRdates = new Set(masterOrig && instance === null ? yield* rdateKeys(masterOrig, tz) : []);
   const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (Object.keys(o).length === 0 || originalRdates.has(k));
-  const rdates = Object.entries(overrides).filter(([k, o]) => isRdate(k, o)).map(([k]) => dateLine("RDATE", k, tz, allDay));
+  const rdates: string[] = [];
+  const exdates: string[] = [];
+  for (const [k, o] of Object.entries(overrides)) {
+    if (++n % EVERY === 0) yield;
+    if (o.excluded) exdates.push(dateLine("EXDATE", k, tz, allDay));
+    if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay));
+  }
   const origParts = participantLines(masterOrig);
   const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, tz, allDay)}`] : [];
   const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay);
-  lines.push(...vevent(ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig));
+  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig);
   if (instance !== null) {
-    for (const c of origVevents) if (c !== masterOrig && prop(c, "RECURRENCE-ID")) lines.push(...rawComponent(c));
+    for (const c of origVevents) {
+      if (c !== masterOrig && prop(c, "RECURRENCE-ID")) lines.add(rawComponent(c));
+      yield;
+    }
   }
 
   // The stored override VEVENTs by occurrence key, for what the mapping
   // doesn't model (X- properties, parameters on its attendees).
   const origOverrides = new Map<string, Component>();
   for (const c of instance === null ? origVevents : []) {
+    if (++n % EVERY === 0) yield;
     const d = parseDate(prop(c, "RECURRENCE-ID"));
     if (d) origOverrides.set(inZone(d, tz), c);
   }
   const base: JsEvent = { ...ev, start: null, recurrenceRule: null, recurrenceOverrides: null };
   for (const [key, patch] of Object.entries(overrides)) {
+    if (++n % EVERY === 0) yield;
     if (patch.excluded || Object.keys(patch).length === 0) continue;
-    const o = structuredClone(base);
+    yield;
+    const o = copyOf(base);
     applyPatch(o, patch);
     // An occurrence starts at its own slot unless it was moved (RFC 8984 §4.3.5),
     // on the same wall clock when it is in another zone.
@@ -771,19 +925,26 @@ export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence
     // A reply leaves every VEVENT at the SEQUENCE it had: it is the organizer's.
     const ownSeq = own && prop(own, "SEQUENCE");
     if (opts.keepSequence && ownSeq) o.sequence = Number(ownSeq.value) || 0;
-    const ownExtra = own ? keptLines(own, o) : [];
+    const ownExtra = own ? yield* keptLines(own, o) : [];
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
     // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
     const alarmSource = own && "alerts" in patch ? own : masterOrig;
-    lines.push(...vevent(o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource));
+    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource);
   }
   lines.push("END:VCALENDAR");
   // Each entry is one content line. A line break in a value that skipped
   // escaping would start a property of its own, so none gets through.
-  return lines.map((l) => fold(l.replace(/[\r\n]+/g, " "))).join("\r\n") + "\r\n";
+  const folded: string[] = [];
+  for (const l of lines.all) {
+    if (folded.length % EVERY === EVERY - 1) yield;
+    folded.push(fold(l.replace(/[\r\n]+/g, " ")));
+  }
+  return folded.join("\r\n") + "\r\n";
 }
 
-function vevent(
+/** Adds the VEVENT for `e` to `out`. */
+function* vevent(
+  out: Lines,
   e: JsEvent,
   tz: string | null,
   allDay: boolean,
@@ -792,32 +953,33 @@ function vevent(
   originalParticipants?: Map<string, ParsedLine>,
   stored?: Component,
   alarmSource: Component | undefined = stored,
-): string[] {
+): Steps<void> {
   const start = String(e.start ?? "");
   // UID is TEXT (RFC 5545 §3.8.4.7) and read back unescaped, so it is written escaped.
-  const out = ["BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc(Date.now())}`];
+  out.push("BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc(Date.now())}`);
+  let n = 0;
   if (recurrenceId) out.push(recurrenceId);
   out.push(dateLine("DTSTART", start, tz, allDay));
   out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay));
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
-  const textLine = (name: string, value: unknown) => {
-    const same = sameText(stored, name, value);
+  const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;
+  for (const [name, value] of [["SUMMARY", e.title], ["DESCRIPTION", e.description], ["LOCATION", location]] as const) {
+    const same = yield* sameText(stored, name, value);
     if (same) out.push(same);
     else if (same === null && value) out.push(`${name}:${escapeValue(String(value))}`);
-  };
-  textLine("SUMMARY", e.title);
-  textLine("DESCRIPTION", e.description);
-  textLine("LOCATION", Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name);
-  out.push(...conferenceLines(e), ...categoriesLine(e));
+  }
+  out.add(yield* conferenceLines(e));
+  out.add(yield* categoriesLine(e));
   if (typeof e.status === "string") out.push(`STATUS:${e.status.toUpperCase()}`);
   out.push(`TRANSP:${e.freeBusyStatus === "free" ? "TRANSPARENT" : "OPAQUE"}`);
   out.push(`CLASS:${e.privacy === "private" ? "PRIVATE" : e.privacy === "secret" ? "CONFIDENTIAL" : "PUBLIC"}`);
   out.push(`SEQUENCE:${Number(e.sequence ?? 0) || 0}`);
   if (typeof e.created === "string") out.push(`CREATED:${compactUtc(Date.parse(e.created))}`);
   out.push(`LAST-MODIFIED:${compactUtc(Date.now())}`);
-  out.push(...extra);
+  out.add(extra);
 
   for (const p of Object.values((e.participants ?? {}) as Record<string, Record<string, unknown>>)) {
+    if (++n % EVERY === 0) yield;
     const send = (p.sendTo as Record<string, string> | undefined)?.imip;
     const addr = String(p.email ?? send ?? p.calendarAddress ?? "").replace(/^mailto:/i, "");
     if (!addr) continue;
@@ -831,12 +993,12 @@ function vevent(
 
   const storedAlarms = triggeredAlarms(alarmSource);
   for (const [id, a] of Object.entries((e.alerts ?? {}) as Record<string, Record<string, unknown> | null>)) {
-    if (a) out.push(...alarmLines(id, a, e.title, storedAlarms));
+    if (++n % EVERY === 0) yield;
+    if (a) out.add(alarmLines(id, a, e.title, storedAlarms));
   }
   // Components the mapping doesn't model (RFC 9073 VLOCATION, PARTICIPANT) stay.
-  for (const c of stored?.children ?? []) if (c.type !== "VALARM") out.push(...rawComponent(c));
+  for (const c of stored?.children ?? []) if (c.type !== "VALARM") out.add(rawComponent(c));
   out.push("END:VEVENT");
-  return out;
 }
 
 function rruleString(r: Record<string, unknown>, tz: string | null, allDay: boolean): string {

@@ -1184,14 +1184,17 @@ function quoteParam(v: string): string {
 
 /** RFC 6350 §3.2: fold at 75 octets, continuation lines start with a space. */
 export function fold(line: string): string {
-  const bytes = Buffer.from(line, "utf8");
-  if (bytes.length <= 75) return line;
+  const bytes = Buffer.byteLength(line, "utf8");
+  if (bytes <= 75) return line;
+  // One byte for each character: no need to look at them one by one.
+  if (bytes === line.length) return line.slice(0, 75) + line.slice(75).replace(/[\s\S]{1,74}/g, "\r\n $&");
   const out: string[] = [];
   let cur = "";
   let curLen = 0;
   const limit = 75;
   for (const ch of line) {
-    const n = Buffer.byteLength(ch, "utf8");
+    const code = ch.codePointAt(0)!;
+    const n = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
     const budget = out.length === 0 ? limit : limit - 1;
     if (curLen + n > budget) {
       out.push(cur);

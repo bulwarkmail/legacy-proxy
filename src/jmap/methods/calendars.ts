@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
 import { canWriteContent, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
-import { eventToIcal, hasMoreEntriesThan, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
@@ -478,9 +478,9 @@ function restrictCalendars(plan: EventQueryPlan, ids: Set<string>): void {
  * A resource as an event, or null when it holds none or can't be converted:
  * one broken event must not take the others of its calendar with it.
  */
-function readEvent(data: string, id: string, calendarId: string): JsEvent | null {
+async function readEvent(data: string, id: string, calendarId: string): Promise<JsEvent | null> {
   try {
-    return icalToEvent(data, id, calendarId);
+    return await icalToEventInSlices(data, id, calendarId);
   } catch (e) {
     log.warn({ err: (e as Error).message, id }, "calendar event can't be converted; left out");
     return null;
@@ -507,12 +507,11 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
     // Text is matched the same way, CalDAV text-match being optional too.
     if (plan.uid !== undefined || plan.texts.length) {
       const res = await client.multiGetEvents(c.href, hrefs);
-      hrefs = res
-        .filter((r) => {
-          const ev = readEvent(r.data, encodeId(`${c.href}\n${r.href}`), encodeId(c.href));
-          return !!ev && (plan.uid === undefined || ev.uid === plan.uid) && plan.texts.every((t) => matchesText(ev, t.key, t.value));
-        })
-        .map((r) => r.href);
+      hrefs = [];
+      for (const r of res) {
+        const ev = await readEvent(r.data, encodeId(`${c.href}\n${r.href}`), encodeId(c.href));
+        if (ev && (plan.uid === undefined || ev.uid === plan.uid) && plan.texts.every((t) => matchesText(ev, t.key, t.value))) hrefs.push(r.href);
+      }
     }
     return hrefs.map((h) => encodeId(`${c.href}\n${h}`));
   });
@@ -590,7 +589,7 @@ export async function calendarEventGet(args: { accountId: string; ids?: string[]
     for (const r of await client.multiGetEvents(calHref, [...hrefs.keys()])) {
       const id = hrefs.get(r.href);
       if (!id) continue;
-      const ev = readEvent(r.data, id, encodeId(calHref));
+      const ev = await readEvent(r.data, id, encodeId(calHref));
       if (ev) {
         list.push(ev);
         found.add(r.href);
@@ -711,7 +710,7 @@ export async function calendarEventSet(
         sequence: Number(ev.sequence) || 0,
         created: typeof ev.created === "string" && !Number.isNaN(Date.parse(ev.created)) ? ev.created : new Date().toISOString(),
       };
-      await client.putEvent(href, eventToIcal(event));
+      await client.putEvent(href, await eventToIcalInSlices(event));
       created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
     } catch (e) {
       notCreated[cid] = itemFailed("create", cid, e, Object.keys(ev));
@@ -732,7 +731,7 @@ export async function calendarEventSet(
       const calId = encodeId(parts.calHref);
       if (!calById.has(calId) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
-      const current = res && icalToEvent(res.data, id, calId);
+      const current = res && (await icalToEventInSlices(res.data, id, calId));
       if (!res || !current) throw new JmapError("notFound", "no such event");
 
       const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !EVENT_READ_ONLY.has(k.split("/")[0]!)));
@@ -749,11 +748,11 @@ export async function calendarEventSet(
       // §2.1.4), and an attendee's PARTSTAT change must leave it as it is.
       const reply = !("sequence" in p) && isReply(before, current);
       if (!("sequence" in p) && !reply) {
-        current.sequence = Math.max(Number(current.sequence) || 0, highestSequence(res.data)) + 1;
+        current.sequence = Math.max(Number(current.sequence) || 0, await highestSequenceInSlices(res.data)) + 1;
       }
       // Without an etag there is nothing to make the write conditional on;
       // If-None-Match: * would refuse it, since the resource exists.
-      await client.putEvent(parts.href, eventToIcal(current, res.data, { keepSequence: reply }), res.etag, { overwrite: true });
+      await client.putEvent(parts.href, await eventToIcalInSlices(current, res.data, { keepSequence: reply }), res.etag, { overwrite: true });
       updated[id] = null;
     } catch (e) {
       notUpdated[id] = itemFailed("update", id, e, Object.keys(patch));
@@ -882,7 +881,7 @@ export async function calendarEventParse(
     }
     let events: JsEvent[] = [];
     try {
-      events = icalToEvents(ics);
+      events = await icalToEventsInSlices(ics);
     } catch (e) {
       log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
     }
