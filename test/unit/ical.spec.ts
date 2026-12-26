@@ -621,3 +621,15 @@ describe("what an edit keeps of the stored event", () => {
     expect(occurrence).toMatch(/^ACTION:EMAIL$/m);
   });
 });
+
+describe("long lines", () => {
+  it("reads an invitation with 50,000 parameters on a line without a pause", () => {
+    for (const param of [";A", ";A=b"]) {
+      const ics = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:1", "DTSTART:20270105T100000Z", `ATTENDEE;PARTSTAT=ACCEPTED${param.repeat(50_000)}:mailto:bob@example.org`, "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+      const start = performance.now();
+      const [ev] = icalToEvents(ics);
+      expect(performance.now() - start).toBeLessThan(1000);
+      expect(Object.values(ev!.participants as object)).toMatchObject([{ email: "bob@example.org", participationStatus: "accepted" }]);
+    }
+  });
+});
