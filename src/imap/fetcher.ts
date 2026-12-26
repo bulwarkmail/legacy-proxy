@@ -384,6 +384,29 @@ function wantedBodyParts(sel: ReturnType<typeof selectBodies>, opts: BodyFetchOp
   return wanted;
 }
 
+// The most parts of one message whose text is read; a digest has a few hundred.
+const MAX_TEXT_PARTS = 1000;
+// What the parts of one FETCH may take on the command line, beside the UIDs
+// (see uids.ts). Dovecot refuses a line over 64 kB, and hangs up after 20
+// refused commands, which would leave the other messages without their text.
+const MAX_PARTS_BYTES = 4000;
+
+/** Part ids in portions that fit into one command each. */
+function partPortions(partIds: string[]): string[][] {
+  const portions: string[][] = [];
+  let left = 0;
+  for (const id of partIds) {
+    const bytes = `BODY.PEEK[${id}] `.length;
+    if (bytes > left) {
+      portions.push([]);
+      left = MAX_PARTS_BYTES;
+    }
+    portions.at(-1)!.push(id);
+    left -= bytes;
+  }
+  return portions;
+}
+
 // Fetch bodyValues for many messages, batching one FETCH per distinct
 // part-id set instead of one FETCH per message. Sibling messages in a thread
 // almost always share the same MIME shape ("1" or "1.1"+"1.2"), so an open
@@ -401,7 +424,7 @@ async function fetchBodyValuesBatched(
       out.set(item.uid, {});
       continue;
     }
-    const partIds = [...item.wanted.keys()].sort();
+    const partIds = [...item.wanted.keys()].slice(0, MAX_TEXT_PARTS).sort();
     const key = partIds.join(",");
     let g = groups.get(key);
     if (!g) {
@@ -415,12 +438,17 @@ async function fetchBodyValuesBatched(
     const byUid = new Map(g.members.map((m) => [m.uid, m]));
     const rawByUid = new Map<number, Map<string, Buffer>>();
     try {
-      for await (const msg of fetchByUid(
-        client,
-        g.members.map((m) => m.uid),
-        { uid: true, bodyParts: g.partIds },
-      )) {
-        if (msg.uid != null && msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
+      for (const bodyParts of partPortions(g.partIds)) {
+        for await (const msg of fetchByUid(
+          client,
+          g.members.map((m) => m.uid),
+          { uid: true, bodyParts },
+        )) {
+          if (msg.uid == null || !msg.bodyParts) continue;
+          const read = rawByUid.get(msg.uid);
+          if (read) for (const [id, raw] of msg.bodyParts) read.set(id, raw);
+          else rawByUid.set(msg.uid, msg.bodyParts);
+        }
       }
     } catch (e) {
       // Without a connection the mails would all be shown empty.
@@ -428,13 +456,15 @@ async function fetchBodyValuesBatched(
       // fall through: members without raw parts get isEncodingProblem below
       log.warn({ uids: g.members.map((m) => m.uid), partIds: g.partIds, ...imapErrorDetails(e) }, "body part FETCH failed");
     }
+    const asked = new Set(g.partIds);
     for (const m of g.members) {
       const bodyParts = rawByUid.get(m.uid);
       const values: JmapEmail["bodyValues"] = {};
       for (const [partId, part] of byUid.get(m.uid)!.wanted) {
         const raw = bodyParts?.get(partId);
         if (!raw) {
-          values[partId] = { value: "", isEncodingProblem: true, isTruncated: false };
+          const left = !asked.has(partId);
+          values[partId] = { value: "", isEncodingProblem: !left, isTruncated: left };
           continue;
         }
         const decoded = decodeTransferEncoding(raw, part.encoding);
