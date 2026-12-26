@@ -19,6 +19,7 @@ import type { DavConfig } from "../util/config.js";
 import { checkedFetch } from "../util/checkedFetch.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
+import { elements, firstElement, replaceSections } from "../util/xml.js";
 
 export interface CardDavOpts {
   host: string;
@@ -807,9 +808,16 @@ function isDotSegment(p: string): boolean {
 // encoder writes and some servers decode to a dot or a slash.
 const OVERLONG_UTF8 = /%(?:c0|c1)|%e0%[89][0-9a-f]|%f0%8[0-9a-f]/i;
 
+/** A path without the slashes at its end. */
+export function withoutTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === "/") end--;
+  return path.slice(0, end);
+}
+
 /** The last segment of a collection's path, its name when it has no other. */
 export function leafName(href: string): string {
-  const trimmed = href.replace(/\/+$/, "");
+  const trimmed = withoutTrailingSlashes(href);
   return decodeSegment(trimmed.slice(trimmed.lastIndexOf("/") + 1));
 }
 
@@ -867,37 +875,19 @@ function collectNamespaces(props: string[]): { prefix(uri: string): string; decl
 
 /** Split a multistatus body into one chunk per <response>. */
 export function splitResponses(xml: string): string[] {
-  const re = /<(?:[A-Za-z][\w-]*:)?response\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?response>/g;
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    if (m[1] !== undefined) out.push(m[1]);
-  }
-  return out;
+  return [...elements(xml, "response", "")].map((e) => e.content);
 }
 
 /** Pull the first <href> child, decoded. */
 export function extractHref(chunk: string): string | null {
-  const m = /<(?:[A-Za-z][\w-]*:)?href\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?href>/i.exec(chunk);
-  if (!m || m[1] === undefined) return null;
-  try {
-    return decodeXmlText(m[1]).trim();
-  } catch {
-    return m[1].trim();
-  }
+  const href = firstElement(chunk, "href");
+  return href && decodeXmlText(href.content).trim();
 }
 
 /** Read the text content of the first element with the given local name. */
 export function textOf(chunk: string, localName: string): string | null {
-  const re = new RegExp(
-    `<(?:[A-Za-z][\\w-]*:)?${localName}\\b[^>]*?(?:/>|>([\\s\\S]*?)</(?:[A-Za-z][\\w-]*:)?${localName}>)`,
-    "i",
-  );
-  const m = re.exec(chunk);
-  if (!m) return null;
-  if (m[0].endsWith("/>")) return "";
-  if (m[1] === undefined) return null;
-  return decodeXmlText(m[1]).trim();
+  const el = firstElement(chunk, localName);
+  return el && decodeXmlText(el.content).trim();
 }
 
 /** Detect a resourcetype that includes a given local name (e.g. "addressbook"). */
@@ -908,7 +898,8 @@ export function hasResourceType(chunk: string, localName: string): boolean {
   }
   // Some servers return resourcetype as a self-closing wrapper; fall back to a
   // raw scan of the chunk.
-  return new RegExp(`<(?:[A-Za-z][\\w-]*:)?resourcetype\\b[^>]*>[\\s\\S]*?<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(chunk);
+  const open = /<(?:[A-Za-z][\w-]*:)?resourcetype\b[^>]*>/i.exec(chunk.slice(0, chunk.lastIndexOf(">") + 1));
+  return open !== null && new RegExp(`<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(chunk.slice(open.index + open[0].length));
 }
 
 /**
@@ -919,9 +910,10 @@ export function hasResourceType(chunk: string, localName: string): boolean {
 export function currentUserPrivileges(chunk: string): string[] | null {
   const block = textOf(chunk, "current-user-privilege-set");
   if (!block) return null;
-  const names = [...block.matchAll(/<(?:[A-Za-z][\w-]*:)?privilege\b[^>]*>\s*<(?:[A-Za-z][\w-]*:)?([\w-]+)/g)].map((m) =>
-    m[1]!.toLowerCase(),
-  );
+  const names = [...elements(block, "privilege")].flatMap(({ content }) => {
+    const name = /^\s*<(?:[A-Za-z][\w-]*:)?([\w-]+)/.exec(content)?.[1];
+    return name ? [name.toLowerCase()] : [];
+  });
   return names.length > 0 ? names : null;
 }
 
@@ -937,13 +929,9 @@ export function canWriteContent(privileges: string[] | null): boolean {
 
 /** Pick the first href inside the named element, e.g. <addressbook-home-set><href>…</href></addressbook-home-set>. */
 export function pickHref(xml: string, parentLocalName: string): string | null {
-  const re = new RegExp(
-    `<(?:[A-Za-z][\\w-]*:)?${parentLocalName}\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z][\\w-]*:)?${parentLocalName}>`,
-    "i",
-  );
-  const m = re.exec(xml);
-  if (!m || m[1] === undefined) return null;
-  return extractHref(m[1]);
+  // A server that lacks the property in one place answers with an empty element there.
+  for (const { content } of elements(xml, parentLocalName)) if (content.trim()) return extractHref(content);
+  return null;
 }
 
 const NAMED_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
@@ -955,15 +943,15 @@ const NAMED_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', ap
  * surrogate, U+0000) stays as written.
  */
 function decodeXmlText(s: string): string {
-  return s.replace(
-    /<!\[CDATA\[([\s\S]*?)\]\]>|&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g,
-    (m, cdata: string | undefined, ref: string) => {
-      if (cdata !== undefined) return cdata;
-      const named = NAMED_ENTITIES[ref];
-      if (named !== undefined) return named;
-      const cp = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
-      const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
-      return valid ? String.fromCodePoint(cp) : m;
-    },
-  );
+  return replaceSections(s, "<![CDATA[", "]]>", (inner) => inner, decodeReferences);
+}
+
+function decodeReferences(s: string): string {
+  return s.replace(/&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g, (m, ref: string) => {
+    const named = NAMED_ENTITIES[ref];
+    if (named !== undefined) return named;
+    const cp = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+    return valid ? String.fromCodePoint(cp) : m;
+  });
 }

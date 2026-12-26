@@ -5,9 +5,10 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts,
+  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
+import { elements } from "../util/xml.js";
 
 export interface CalendarInfo {
   href: string;
@@ -82,6 +83,15 @@ export function resetCalDavCaches(): void {
   etagCache.clear();
 }
 
+/** The address of a mailto: URI; one that isn't percent-encoded properly is taken as written. */
+function decodeAddress(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 export class CalDavClient extends CardDavClient {
   constructor(opts: Omit<CardDavOpts, "caldav">) {
     super({ ...opts, caldav: true });
@@ -97,12 +107,12 @@ export class CalDavClient extends CardDavClient {
     if (cached) return cached.addrs;
     const principal = await this.discoverPrincipal();
     const xml = await this.propfind(principal, 0, ["urn:ietf:params:xml:ns:caldav calendar-user-address-set"]);
-    const set = /<(?:[A-Za-z][\w-]*:)?calendar-user-address-set\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?calendar-user-address-set>/i.exec(xml)?.[1] ?? "";
-    const entries = [...set.matchAll(/<(?:[A-Za-z][\w-]*:)?href\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?href>/gi)]
-      .map((m) => ({ preferred: /preferred\s*=\s*"1"/.test(m[1] ?? ""), value: (m[2] ?? "").trim() }))
+    const set = [...elements(xml, "calendar-user-address-set")].find((e) => e.content.trim())?.content ?? "";
+    const entries = [...elements(set, "href")]
+      .map((e) => ({ preferred: /preferred\s*=\s*"1"/.test(e.attributes), value: e.content.trim() }))
       .filter((e) => /^mailto:/i.test(e.value));
     entries.sort((a, b) => Number(b.preferred) - Number(a.preferred));
-    const addrs = [...new Set(entries.map((e) => decodeURIComponent(e.value.replace(/^mailto:/i, ""))))];
+    const addrs = [...new Set(entries.map((e) => decodeAddress(e.value.replace(/^mailto:/i, ""))))];
     rememberEntry(addressCache, this.cacheKey, { addrs, at: Date.now() }, ADDRESS_TTL_MS);
     return addrs;
   }
@@ -191,11 +201,11 @@ export class CalDavClient extends CardDavClient {
   private async memberDigest(calHref: string): Promise<string | null> {
     const xml = await this.propfind(calHref, 1, ["DAV:getetag"]);
     const members: { href: string; etag: string | null }[] = [];
-    const self = normalizeHref(calHref).replace(/\/+$/, "");
+    const self = withoutTrailingSlashes(normalizeHref(calHref));
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
       // The collection answers for itself too, possibly written differently.
-      if (!href || normalizeHref(href).replace(/\/+$/, "") === self || hasResourceType(r, "collection")) continue;
+      if (!href || withoutTrailingSlashes(normalizeHref(href)) === self || hasResourceType(r, "collection")) continue;
       members.push({ href, etag: textOf(r, "getetag") });
     }
     return etagDigest(members);
@@ -278,8 +288,7 @@ export class CalDavClient extends CardDavClient {
       changed.push(href);
     }
     // The new token follows the responses at the top level.
-    const tokens = [...xml.matchAll(/<(?:[A-Za-z][\w-]*:)?sync-token\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?sync-token>/gi)];
-    const next = tokens.at(-1)?.[1]?.trim();
+    const next = [...elements(xml, "sync-token")].filter((e) => e.content.trim()).at(-1)?.content.trim();
     return next ? { token: next, changed, removed } : null;
   }
 

@@ -336,6 +336,13 @@ it("reads an invitation of any size, but a whole calendar only from an upload", 
   expect(res.notParsable).toEqual([part("2"), part("3")]);
 });
 
+it("takes a scheduling address that isn't percent-encoded properly as written", async () => {
+  vi.stubGlobal("fetch", async () => ms(`<D:response><D:href>/p/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/p/</D:href></D:current-user-principal><C:calendar-user-address-set><D:href>mailto:50%zz@example.org</D:href><D:href preferred="1">mailto:a%2Bb@example.org</D:href></C:calendar-user-address-set></D:prop></D:propstat></D:response>`));
+  const provider = { caldav: { host: "dav.example", port: 443, secure: true } } as ProviderConfig;
+  const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };
+  expect(await calendarUserAddresses(ctx)).toEqual(["a+b@example.org", "50%zz@example.org"]);
+});
+
 it("evaluates a range and calendars sent as nested AND / OR", async () => {
   const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
   const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };

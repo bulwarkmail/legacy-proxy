@@ -111,4 +111,10 @@ describe("parseAutoconfig", () => {
   it("finds nothing in a file that is not autoconfig", () => {
     expect(parseAutoconfig("<html><body>Not found</body></html>", "example.org")).toEqual({ imap: [], smtp: [], refused: [] });
   });
+
+  it("reads a file full of unclosed comments and servers without a pause", () => {
+    const start = performance.now();
+    for (const tag of ["<!--", "<incomingServer>", "<incomingServer "]) parseAutoconfig(tag.repeat(200_000), "example.org");
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
 });

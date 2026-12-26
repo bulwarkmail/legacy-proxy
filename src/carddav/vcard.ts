@@ -1010,7 +1010,7 @@ export function unmanagedLines(text: string, managed = false): string[] {
   const out: string[] = [];
   let inCard = false;
   for (const raw of unfold(text).split(/\r?\n/)) {
-    const line = raw.replace(/\s+$/, "");
+    const line = raw.trimEnd();
     if (!line) continue;
     const upper = line.toUpperCase();
     if (upper === "BEGIN:VCARD") {

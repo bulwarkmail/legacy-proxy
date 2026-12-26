@@ -15,7 +15,7 @@
 import crypto from "node:crypto";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
-import { CardDavClient, davOptions, CardDavConflict, canWriteContent, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
+import { CardDavClient, davOptions, CardDavConflict, canWriteContent, withoutTrailingSlashes, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
 import { normalizeHref } from "../../caldav/client.js";
 import { parseVCards, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
@@ -848,7 +848,7 @@ function collectionSlug(name: string, existing: AddressBookInfo[]): string {
 }
 
 function leaf(href: string): string {
-  const t = href.replace(/\/+$/, "");
+  const t = withoutTrailingSlashes(href);
   return t.slice(t.lastIndexOf("/") + 1);
 }
 

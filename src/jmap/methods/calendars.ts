@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
-import { canWriteContent, davOptions } from "../../carddav/client.js";
+import { canWriteContent, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { eventToIcal, hasMoreEntriesThan, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
@@ -622,7 +622,7 @@ const EVENT_READ_ONLY = new Set(["id", "uid", "@type", "created", "updated", "ut
 // An event id names a resource directly inside its calendar; anything else
 // (the calendar itself, something below or beside it) is not an event.
 export function isMember(parts: { calHref: string; href: string }): boolean {
-  const cal = normalizeHref(parts.calHref).replace(/\/*$/, "/");
+  const cal = `${withoutTrailingSlashes(normalizeHref(parts.calHref))}/`;
   const href = normalizeHref(parts.href);
   if (!href.startsWith(cal)) return false;
   const rest = href.slice(cal.length);
