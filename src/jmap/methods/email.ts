@@ -1673,8 +1673,6 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
         );
       }
       for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
-      // The server names what it moved, so a message it leaves out was gone.
-      if (newIds.size > 0) for (const uid of uids) if (!newIds.has(uid)) gone.add(uid);
     }
     return gone;
   });

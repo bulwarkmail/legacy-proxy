@@ -72,6 +72,27 @@ it("answers notFound for a message another client deleted while the folder was o
   expect(res.notUpdated?.[id]).toMatchObject({ type: "notFound" });
 });
 
+it("doesn't call a message gone whose new UID the server leaves out", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const [told, untold] = [f.add("INBOX"), f.add("INBOX")];
+  const { newState } = await emailSet({ accountId: f.accountId, update: { [told]: { "keywords/$seen": true } } }, f.ctx);
+  const move = f.ctx.client.messageMove.bind(f.ctx.client);
+  f.ctx.client.messageMove = async (range, dest, options) => {
+    const moved = await move(range, dest, options);
+    if (moved) moved.uidMap?.delete(2);
+    return moved;
+  };
+  const res = await emailSet(
+    { accountId: f.accountId, update: { [told]: { mailboxIds: f.in("Archive") }, [untold]: { mailboxIds: f.in("Archive") } } },
+    f.ctx,
+  );
+  expect(res.updated).toEqual({ [told]: null, [untold]: null });
+  // Clients read the folder again, which is how they learn its id.
+  await expect(emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+});
+
 it("tells other clients the old id is gone and names the new one", async () => {
   const f = fakeFolders(["INBOX", "Archive"]);
   const id = f.add("INBOX");
