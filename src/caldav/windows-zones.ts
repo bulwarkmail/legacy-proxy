@@ -1,7 +1,7 @@
 // Windows time zone names (Outlook / Exchange TZIDs) to IANA zones: CLDR's
 // windowsZones.xml, territory 001. Regenerate from
 // https://github.com/unicode-org/cldr/blob/main/common/supplemental/windowsZones.xml
-export const WINDOWS_ZONES: Readonly<Record<string, string>> = {
+export const WINDOWS_ZONES: ReadonlyMap<string, string> = new Map(Object.entries({
   "Dateline Standard Time": "Etc/GMT+12",
   "UTC-11": "Etc/GMT+11",
   "Aleutian Standard Time": "America/Adak",
@@ -144,4 +144,4 @@ export const WINDOWS_ZONES: Readonly<Record<string, string>> = {
   "Tonga Standard Time": "Pacific/Tongatapu",
   "Samoa Standard Time": "Pacific/Apia",
   "Line Islands Standard Time": "Pacific/Kiritimati",
-};
+}));

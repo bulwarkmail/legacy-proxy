@@ -955,7 +955,7 @@ function inlineFile(p: ParsedLine): { mediaType: string; uri: string } | null {
     : type.includes("/")
       ? type
       : p.name === "KEY"
-        ? (KEY_TYPES[type] ?? inline.fallback)
+        ? (Object.hasOwn(KEY_TYPES, type) ? KEY_TYPES[type]! : inline.fallback)
         : `${inline.family}/${type === "jpg" ? "jpeg" : type}`;
   return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/\s+/g, "")}` };
 }

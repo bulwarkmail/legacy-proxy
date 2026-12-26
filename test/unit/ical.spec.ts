@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { parseVCards } from "../../src/carddav/vcard.js";
 import { eventToIcal, icalToEvent, icalToEvents, localToUtc, utcToLocal } from "../../src/caldav/ical.js";
 
 const series = [
@@ -688,4 +689,14 @@ describe("long lines", () => {
     expect(eventToIcal({ uid: "2", title: "x", start: "2026-06-01T09:00:00", duration: "PT1H", timeZone: "Pacific/Chatham" })).toContain("DTSTART;TZID=Pacific/Chatham:");
     expect(icalToEvent("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:3\r\nDTSTART;TZID=Pacific/Norfolk:20260601T090000\r\nEND:VEVENT\r\nEND:VCALENDAR", "3", "c")!.timeZone).toBe("Pacific/Norfolk");
   });
+});
+
+it.each(["constructor", "toString", "__proto__"])("reads an event and a contact that name %s as zone, kind and type", (name) => {
+  const ics = `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART;TZID=${name}:20260601T090000\r\nATTENDEE;CUTYPE=${name}:mailto:a@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR`;
+  const [ev] = icalToEvents(ics);
+  expect(ev).toMatchObject({ start: "2026-06-01T09:00:00", timeZone: null });
+  const participants = { p: { "@type": "Participant", email: "a@example.org", roles: { attendee: true }, kind: name } };
+  expect(eventToIcal({ ...ev!, participants })).toContain("\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:a@example.org\r\n");
+  const [card] = parseVCards(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nKEY;ENCODING=b;TYPE=${name}:QUJD\r\nEND:VCARD`);
+  expect(Object.values(card!.cryptoKeys!)[0]).toMatchObject({ mediaType: "application/octet-stream" });
 });

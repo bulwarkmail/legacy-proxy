@@ -358,7 +358,7 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
   for (const [k, vs] of Object.entries(original?.params ?? {})) {
     if (!MANAGED_PARTICIPANT_PARAMS.has(k)) params.push([k, vs.map(quoteParam).join(","), true]);
   }
-  const kind = typeof p.kind === "string" ? KIND_TO_CUTYPE[p.kind] : undefined;
+  const kind = typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
   if (kind) params.push(["CUTYPE", kind]);
   if (typeof p.sentBy === "string" && p.sentBy) params.push(["SENT-BY", `mailto:${p.sentBy.replace(/^mailto:/i, "")}`]);
   if (typeof p.scheduleAgent === "string" && p.scheduleAgent) params.push(["SCHEDULE-AGENT", p.scheduleAgent.toUpperCase()]);
@@ -518,7 +518,7 @@ function zoneOf(params: ParsedLine["params"]): string | null {
     // without a zone and the server's reply put it an hour off. Any other
     // unknown TZID is still floating: resolving it would mean evaluating the
     // resource's VTIMEZONE, which we don't do.
-    zone = (tzid && (validZone(tzid) ? tzid : WINDOWS_ZONES[tzid] ?? prefixedZone(tzid))) || null;
+    zone = (tzid && (validZone(tzid) ? tzid : WINDOWS_ZONES.get(tzid) ?? prefixedZone(tzid))) || null;
     lineZones.set(params, zone);
   }
   return zone;
