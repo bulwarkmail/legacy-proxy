@@ -19,7 +19,7 @@ import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
-import { currentEmailId, rememberMove } from "../movedEmails.js";
+import { currentEmailId, findMoved, rememberMoves, traceBeforeMove, type MoveTrace } from "../movedEmails.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
@@ -1533,7 +1533,9 @@ async function applyEmailUpdatesBatched(
       const forAll = err instanceof JmapError && err.type !== "serverFail";
       // Without the MOVE extension a move is a copy and then a delete. When
       // the delete was refused the copies are there, and a retry would add more.
-      const copied = destMbox !== null && !forAll && !ctx.client.capabilities.has("MOVE");
+      // A connection lost during a move leaves open whether it was done.
+      const lost = ctx.client.usable === false;
+      const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
       if (forAll || copied || ops.length === 1) {
         for (const op of ops) out.notUpdated[op.id] = toSetError(err);
         if (copied) {
@@ -1564,12 +1566,17 @@ async function applyEmailUpdatesBatched(
 interface UpdateResult {
   /** UIDs the source folder no longer holds. */
   gone: Set<number>;
-  /** After a move: the new email id by old UID, where the server told it (UIDPLUS). */
+  /** After a move: the new email id by old UID, where the server told it (UIDPLUS) or the message was found. */
   newIds: Map<number, string>;
 }
 
-/** The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is answered with OK. */
-async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number>> {
+/**
+ * The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is
+ * answered with OK. `synced` says the folder was opened just now: in one that
+ * was open before, the server still lists what another client has deleted.
+ */
+async function missingUids(client: ImapFlow, uids: number[], synced: boolean): Promise<Set<number>> {
+  if (!synced) await client.noop();
   const missing = new Set(uids);
   const look = async () => {
     for (const set of uidSets(missing)) {
@@ -1634,10 +1641,14 @@ async function storeFlags(
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
 async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
+  const idIn = (folder: MailboxLookup, validity: number, uid: number) =>
+    encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, uidvalidity: validity, uid });
   const newIds = new Map<number, string>();
+  let trace: MoveTrace | null = null;
+  const wasOpen = isOpen(ctx.client, srcMbox.name);
   const gone = await withMailbox(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, uidvalidity)) throw notFound();
-    const gone = await missingUids(ctx.client, ops.map((o) => o.uid));
+    const gone = await missingUids(ctx.client, ops.map((o) => o.uid), !wasOpen);
     const uids = ops.map((o) => o.uid).filter((uid) => !gone.has(uid));
     if (uids.length === 0) return gone;
     // Flag changes precede the move: after MOVE the source UIDs are gone.
@@ -1649,32 +1660,33 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
       if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
     }
     if (destMbox) {
+      if (!ctx.client.capabilities.has("UIDPLUS")) {
+        trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
+      }
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
       if (!moved) {
-        throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
-      }
-      for (const [uid, newUid] of moved.uidMap ?? []) {
-        newIds.set(
-          uid,
-          encodeEmailId({
-            accountIdx: ctx.account.id,
-            mailboxIdx: destMbox.id,
-            uidvalidity: Number(moved.uidValidity ?? 0n),
-            uid: newUid,
-          }),
+        throw new JmapError(
+          "serverFail",
+          ctx.client.usable === false
+            ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
+            : `MOVE to "${destMbox.name}" failed`,
         );
       }
+      for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
   });
   if (destMbox) {
+    if (trace && newIds.size === 0) {
+      // The move is done, so what fails here only leaves the new ids unknown.
+      const found = await findMoved(ctx.client, destMbox.name, trace).catch(() => new Map<number, number>());
+      for (const [uid, newUid] of found) newIds.set(uid, idIn(destMbox, (trace as MoveTrace).uidValidity, newUid));
+    }
     // Source rows are gone; the copies in destMbox have new UIDs that the
     // next scan / Email/get will cache under their own ids.
     ctx.store.deleteEmailCacheUids(ctx.account.id, srcMbox.id, ops.map((o) => o.uid));
-    for (const op of ops) {
-      const newId = newIds.get(op.uid);
-      if (newId) rememberMove(ctx.store, ctx.account.id, op.currentId, newId);
-    }
+    const moved = ops.filter((o) => !gone.has(o.uid));
+    rememberMoves(ctx.store, ctx.account.id, new Map(moved.map((o) => [o.currentId, newIds.get(o.uid) ?? null])));
   }
   return { gone, newIds };
 }

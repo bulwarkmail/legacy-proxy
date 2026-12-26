@@ -19,6 +19,24 @@ it.each([1, 2])("copies %i messages once when the delete is refused, and lets cl
   expect(res.newState).not.toBe(res.oldState);
 });
 
+it("lets clients look again when the connection was lost during a move, and doesn't try twice", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const ids = [f.add("INBOX"), f.add("INBOX")];
+  let moves = 0;
+  f.ctx.client.messageMove = async () => {
+    moves++;
+    Object.assign(f.ctx.client, { usable: false });
+    return false;
+  };
+  const res = await emailSet(
+    { accountId: f.accountId, update: Object.fromEntries(ids.map((id) => [id, { mailboxIds: f.in("Archive") }])) },
+    f.ctx,
+  );
+  expect(res.notUpdated?.[ids[0]!]).toMatchObject({ type: "serverFail", description: expect.stringContaining("connection") });
+  expect(res.newState).not.toBe(res.oldState);
+  expect(moves).toBe(1);
+});
+
 it("lets clients see what a failed MOVE did move", async () => {
   const f = fakeFolders(["INBOX", "Archive"]);
   const [first, second] = [f.add("INBOX"), f.add("INBOX")];

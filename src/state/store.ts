@@ -211,6 +211,18 @@ CREATE TABLE IF NOT EXISTS blob_cache (
   expires    INTEGER NOT NULL
 );
 
+-- The email id a message got by a move, by the id it had before, for clients
+-- that still use that one (jmap/movedEmails.ts). NULL: moved, new id unknown.
+CREATE TABLE IF NOT EXISTS moved_email (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  old_id     TEXT    NOT NULL,
+  new_id     TEXT,
+  moved_at   INTEGER NOT NULL,
+  PRIMARY KEY (account_id, old_id)
+);
+CREATE INDEX IF NOT EXISTS moved_email_account_idx ON moved_email(account_id);
+CREATE INDEX IF NOT EXISTS moved_email_age_idx ON moved_email(moved_at);
+
 CREATE TABLE IF NOT EXISTS upload (
   id         TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL,
@@ -760,7 +772,7 @@ export class Store {
       const order = this.prep(
         `SELECT m.name, s.sort_order FROM mailbox_sort_order s JOIN mailbox m ON m.id = s.mailbox_id WHERE s.account_id = ? ORDER BY m.id`,
       ).all(accountId) as { name: string; sort_order: number }[];
-      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
+      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "moved_email", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
         this.prep(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
       }
       for (const { name, sort_order } of order) {
@@ -1313,6 +1325,34 @@ export class Store {
       }
     });
     txn(uids);
+  }
+
+  /** Keeps the ids messages have after a move, by the ids before it, for a week and up to `max` per account. */
+  putMovedEmails(accountId: number, moves: [oldId: string, newId: string | null][], now = Date.now(), max = 10_000): void {
+    if (moves.length === 0) return;
+    this.db.transaction(() => {
+      const put = this.prep(`INSERT OR REPLACE INTO moved_email(account_id, old_id, new_id, moved_at) VALUES(?,?,?,?)`);
+      // Gmail keeps every message in All Mail, so one moved there again gets
+      // the id it had there before. The message is at that id now.
+      const back = this.prep(`DELETE FROM moved_email WHERE account_id = ? AND old_id = ?`);
+      for (const [oldId, newId] of moves) {
+        put.run(accountId, oldId, newId, now);
+        if (newId !== null) back.run(accountId, newId);
+      }
+      this.prep(`DELETE FROM moved_email WHERE moved_at < ?`).run(now - 7 * 24 * 60 * 60_000);
+      this.prep(
+        `DELETE FROM moved_email WHERE account_id = ? AND rowid <=
+         (SELECT rowid FROM moved_email WHERE account_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?)`,
+      ).run(accountId, accountId, max);
+    })();
+  }
+
+  /** The id the message got when it was moved: null when it isn't known, undefined when it wasn't moved. */
+  movedEmail(accountId: number, oldId: string): string | null | undefined {
+    const row = this.prep(`SELECT new_id FROM moved_email WHERE account_id = ? AND old_id = ?`).get(accountId, oldId) as
+      | { new_id: string | null }
+      | undefined;
+    return row?.new_id;
   }
 
   // Everything the thread index needs, account-wide, ordered by receivedAt

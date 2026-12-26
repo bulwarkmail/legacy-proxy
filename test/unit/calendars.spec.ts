@@ -296,6 +296,7 @@ it("parses uploaded .ics files and invitation parts, reporting unknown or event-
   const fakeStore = {
     getUpload: (id: string, accountId: number) => (accountId === 1 && uploads.has(id) ? { ctype: "text/calendar", body: uploads.get(id)! } : null),
     getCachedBlob: () => null,
+    movedEmail: () => undefined,
     prep: () => ({ get: (mailboxIdx: number) => (mailboxIdx === 7 ? { id: 7, name: "INBOX" } : undefined) }),
   } as unknown as Store;
   const downloads: unknown[][] = [];
