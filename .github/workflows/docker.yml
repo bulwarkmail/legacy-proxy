@@ -9,6 +9,10 @@ name: Build and publish Docker image
 # branch, run this workflow by hand on that branch. The tags are set only after
 # the unit tests (tests.yml) passed.
 #
+# A push to main moves `main` and nothing else. `latest`, `1` and `1.2` move only
+# with the newest stable version they stand for: a 1.2.x published after 1.3.0
+# moves `1.2` and leaves `1` and `latest` alone.
+#
 # Every published manifest list gets a signed build provenance attestation,
 # pushed to GHCR next to it:
 # `gh attestation verify oci://ghcr.io/bulwarkmail/legacy-proxy:<tag> --owner bulwarkmail`.
@@ -129,18 +133,41 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Find what this version is the newest of
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+            | sed 's#^refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V)
+          newest_of() {
+            local newest
+            newest=$(awk -v start="$1" 'index($0, start) == 1' <<< "$stable" | tail -n 1)
+            if [ "$GITHUB_REF" = "refs/tags/$newest" ]; then echo true; else echo false; fi
+          }
+          major="${GITHUB_REF_NAME%%.*}."
+          minor="${GITHUB_REF_NAME%.*}."
+          {
+            echo "all=$(newest_of v)"
+            echo "major=$(newest_of "$major")"
+            echo "minor=$(newest_of "$minor")"
+          } | tee -a "$GITHUB_OUTPUT"
+
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # The semver rules would add "latest" for every stable tag.
+          flavor: latest=false
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.newest.outputs.minor }}
+            type=semver,pattern={{major}},enable=${{ steps.newest.outputs.major }}
             type=sha,format=long
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=latest,enable=${{ steps.newest.outputs.all }}
 
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests
