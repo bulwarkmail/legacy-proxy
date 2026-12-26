@@ -5,6 +5,7 @@ import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
+import "./encodedWords.js";
 
 export interface ImapConnOpts {
   provider: ProviderConfig;
