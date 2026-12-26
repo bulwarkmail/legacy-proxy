@@ -266,6 +266,49 @@ describe("serializeVCard", () => {
     expect(out.filter((l) => /^(item\d\.)?(PHOTO|LOGO|SOUND|KEY|X-ABLabel)\b/.test(l))).toEqual(files);
   });
 
+  const iphone = [
+    "item1.TEL;type=pref:+49 30 1", "item1.X-ABLabel:Büro",
+    "TEL;type=CELL;type=VOICE;X-OWN=1:+49 170 1",
+    "item2.ADR;type=HOME:;;Hof 1;Berlin;;10115;Germany", "item2.X-ABADR:de",
+    "item3.URL;type=pref:https://example.test/", "item3.X-ABLabel:_$!<HomePage>!$_",
+    "item4.EMAIL;type=INTERNET:x@example.test", "item4.X-ABLabel:Verein",
+    "BDAY;VALUE=date;X-APPLE-OMIT-YEAR=1604:1604-06-21",
+    `item5.PHOTO;ENCODING=b;TYPE=JPEG;X-ABCROP-RECTANGLE=ABClipRect_1&0&0&9&9&x==:${PIXEL}`, "item5.X-ABLabel:Porträt",
+    "item6.X-ABDATE;type=pref:2010-01-01", "item6.X-ABLabel:_$!<Anniversary>!$_",
+  ];
+  // Without what every save writes anew.
+  const rest = (text: string) => linesOf(text).filter((l) => l && !/^(BEGIN|END|VERSION|PRODID|REV|UID|FN|N):/.test(l)).sort();
+  const edited = (stored: string, change: (c: ReturnType<typeof parseVCards>[number]) => void) => {
+    const c = parseVCards(stored)[0]!;
+    change(c);
+    return rest(serializeVCard(c, { preserveFrom: stored }));
+  };
+
+  it.each([
+    ["3.0", iphone],
+    ["4.0", [
+      "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+49-170-1", "item1.TEL;VALUE=uri:tel:+49-30-1", "item1.X-ABLabel:Büro",
+      "EMAIL;TYPE=work;ALTID=1:x@example.test", 'ADR;GEO="geo:1,2";LABEL="Hof 1":;;Hof 1;Berlin;;;', "NICKNAME;LANGUAGE=de:Ada,Adi",
+    ]],
+  ])("keeps every line of a %s card that didn't change", (version, lines) => {
+    expect(edited(card(version, ...lines), (c) => { c.notes = { n1: { note: "new" } }; })).toEqual([...lines, "NOTE:new"].sort());
+  });
+
+  it("keeps the label of a changed entry and takes that of a removed one along", () => {
+    const stored = card("3.0", ...iphone);
+    const without = (...gone: string[]) => iphone.filter((l) => !gone.some((g) => l.startsWith(g)));
+    expect(edited(stored, (c) => { c.phones!["p1"]!.number = "+49 30 2"; }))
+      .toEqual([...without("item1.TEL"), "item1.TEL;TYPE=pref:+49 30 2"].sort());
+    expect(edited(stored, (c) => { delete c.phones!["p1"]; })).toEqual(without("item1.").sort());
+    expect(edited(stored, (c) => { delete c.media; delete c.emails; })).toEqual(without("item4.", "item5.").sort());
+    expect(edited(stored, (c) => { c.phones = { p3: { number: "+49 30 3" } }; })).toEqual([...without("item1.", "TEL"), "TEL:+49 30 3"].sort());
+  });
+
+  it("tells two entries that say the same apart by their labels", () => {
+    const lines = ["item1.TEL:+49 30 1", "item1.X-ABLabel:Front", "item2.TEL:+49 30 1", "item2.X-ABLabel:Back"];
+    expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));
+  });
+
   it("writes a replaced photo in the form of the card's version", () => {
     const uri = `data:image/png;base64,${PIXEL}`;
     const replaced = (stored: string) => {

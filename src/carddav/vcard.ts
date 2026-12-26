@@ -764,23 +764,27 @@ export interface SerializeOpts {
   rev?: string;
 }
 
-/**
- * Serialise one JSContact as a vCard body (CRLF line endings). A card loaded
- * from a vCard 3.0 stays one, so the lines copied from it keep their meaning;
- * any other is written as 4.0.
- */
-export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
-  const stored = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
-  const v3 = stored === "3.0";
-  const lines: string[] = ["BEGIN:VCARD", `VERSION:${v3 ? "3.0" : "4.0"}`, `PRODID:${escapeValue(PRODID)}`];
-  const push = (name: string, params: Record<string, string[] | undefined>, value: string) => {
-    const line = v3 ? toVersion3({ name, params, value }) : { name, params, value };
-    let head = line.name;
-    for (const [k, vs] of Object.entries(line.params ?? {})) {
-      if (!vs || vs.length === 0) continue;
-      head += `;${k}=${vs.map(quoteParam).join(",")}`;
-    }
-    lines.push(`${head}:${line.value}`);
+interface Line {
+  /** What the line is about: "phones/p1" for an entry, else the name of the property. */
+  key: string;
+  text: string;
+}
+
+function lineText(l: OutLine, v3: boolean): string {
+  const { name, params, value } = v3 ? toVersion3(l) : l;
+  let head = name;
+  for (const [k, vs] of Object.entries(params ?? {})) {
+    if (!vs || vs.length === 0) continue;
+    head += `;${k}=${vs.map(quoteParam).join(",")}`;
+  }
+  return `${head}:${value}`;
+}
+
+/** The lines of MANAGED_PROPS for a card, without those about the vCard itself. */
+function managedLines(c: JsContact, v3: boolean): Line[] {
+  const lines: Line[] = [];
+  const push = (name: string, params: Record<string, string[] | undefined>, value: string, key = name) => {
+    lines.push({ key, text: lineText({ name, params, value }, v3) });
   };
 
   push("UID", {}, escapeValue(c.uid));
@@ -809,16 +813,16 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     push("N", {}, ";;;;");
   }
 
-  for (const nick of Object.values(c.nicknames ?? {})) {
-    if (nick?.name) push("NICKNAME", {}, escapeValue(nick.name));
+  for (const [id, nick] of Object.entries(c.nicknames ?? {})) {
+    if (nick?.name) push("NICKNAME", {}, escapeValue(nick.name), `nicknames/${id}`);
   }
 
-  for (const e of Object.values(c.emails ?? {})) {
+  for (const [id, e] of Object.entries(c.emails ?? {})) {
     if (!e?.address) continue;
-    push("EMAIL", { TYPE: contextTypes(e.contexts), PREF: prefParam(e.pref) }, escapeValue(e.address));
+    push("EMAIL", { TYPE: contextTypes(e.contexts), PREF: prefParam(e.pref) }, escapeValue(e.address), `emails/${id}`);
   }
 
-  for (const p of Object.values(c.phones ?? {})) {
+  for (const [id, p] of Object.entries(c.phones ?? {})) {
     if (!p?.number) continue;
     const types = contextTypes(p.contexts);
     const f = p.features ?? {};
@@ -827,51 +831,112 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     if (f["voice"]) types.push("voice");
     if (f["text"]) types.push("text");
     for (const same of ["pager", "video", "textphone", "main-number"]) if (f[same]) types.push(same);
-    push("TEL", { TYPE: types, PREF: prefParam(p.pref) }, escapeValue(p.number));
+    push("TEL", { TYPE: types, PREF: prefParam(p.pref) }, escapeValue(p.number), `phones/${id}`);
   }
 
-  for (const o of Object.values(c.organizations ?? {})) {
+  for (const [id, o] of Object.entries(c.organizations ?? {})) {
     if (!o) continue;
     const parts = [o.name ?? "", ...(o.units ?? []).map((u) => u.name)];
     if (parts.every((x) => !x)) continue;
-    push("ORG", {}, parts.map(escapeComponent).join(";"));
+    push("ORG", {}, parts.map(escapeComponent).join(";"), `organizations/${id}`);
   }
 
-  for (const t of Object.values(c.titles ?? {})) {
+  for (const [id, t] of Object.entries(c.titles ?? {})) {
     if (!t?.name) continue;
-    push(t.kind === "role" ? "ROLE" : "TITLE", {}, escapeValue(t.name));
+    push(t.kind === "role" ? "ROLE" : "TITLE", {}, escapeValue(t.name), `titles/${id}`);
   }
 
-  for (const a of Object.values(c.addresses ?? {})) {
+  for (const [id, a] of Object.entries(c.addresses ?? {})) {
     if (!a) continue;
     const fields = addressFields(a);
     if (fields.every((x) => !x)) continue;
     const params: Record<string, string[] | undefined> = { TYPE: contextTypes(a.contexts), PREF: prefParam(a.pref) };
     if (a.full) params["LABEL"] = [a.full];
-    push("ADR", params, fields.map(escapeComponent).join(";"));
+    push("ADR", params, fields.map(escapeComponent).join(";"), `addresses/${id}`);
   }
 
-  for (const n of Object.values(c.notes ?? {})) {
-    if (n?.note) push("NOTE", {}, escapeValue(n.note));
+  for (const [id, n] of Object.entries(c.notes ?? {})) {
+    if (n?.note) push("NOTE", {}, escapeValue(n.note), `notes/${id}`);
   }
 
-  for (const l of Object.values(c.links ?? {})) {
-    if (l?.uri) push("URL", {}, escapeValue(l.uri));
+  for (const [id, l] of Object.entries(c.links ?? {})) {
+    if (l?.uri) push("URL", {}, escapeValue(l.uri), `links/${id}`);
   }
 
-  for (const an of Object.values(c.anniversaries ?? {})) {
+  for (const [id, an] of Object.entries(c.anniversaries ?? {})) {
     if (!an) continue;
     const date = formatDate(an.date);
     if (!date) continue;
     const prop = an.kind === "birth" ? "BDAY" : an.kind === "death" ? "DEATHDATE" : "ANNIVERSARY";
-    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined }, date);
+    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined }, date, `anniversaries/${id}`);
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
     if (on && uri) push("MEMBER", {}, escapeValue(uri));
   }
 
-  push("REV", {}, opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z"));
+  return lines;
+}
+
+interface StoredLine extends Line {
+  raw: string;
+}
+
+/** The lines of a stored card that managedLines writes, each with what it would write for it. */
+function storedLines(text: string, v3: boolean): StoredLine[] {
+  const old = unmanagedLines(text, true).map((raw) => ({ raw, p: parseLine(raw, true)! }));
+  const keys = new Map<string, string[]>();
+  for (const l of managedLines(toJsContact(old.map((o) => o.p)), v3)) {
+    const same = keys.get(l.text);
+    if (same) same.push(l.key);
+    else keys.set(l.text, [l.key]);
+  }
+  return old.flatMap(({ raw, p }) => {
+    // UID, FN and N come out for any card, also for one of a single line.
+    const line = managedLines(toJsContact([p]), v3).find((l) => l.key === p.name || !["UID", "FN", "N"].includes(l.key));
+    return line ? [{ raw, text: line.text, key: keys.get(line.text)?.shift() ?? line.text }] : [];
+  });
+}
+
+/** The group a line is in, with its dot ("item1."), or "". */
+function groupOf(line: string): string {
+  return /^[^.;:]+\./.exec(line)?.[0] ?? "";
+}
+
+// What Apple says about the other line of a group.
+const GROUP_LABEL = /^[^.;:]+\.X-AB(?:LABEL|ADR)[;:]/i;
+
+/**
+ * Serialise one JSContact as a vCard body (CRLF line endings). A card loaded
+ * from a vCard 3.0 stays one, any other is written as 4.0. The line of an
+ * entry that still says the same is written as stored; that of a changed entry
+ * stays in its group, and the label of a removed one goes with it.
+ */
+export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
+  const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
+  const v3 = version === "3.0";
+  const sameVersion = v3 || version === "4.0";
+  const lines: string[] = ["BEGIN:VCARD", `VERSION:${v3 ? "3.0" : "4.0"}`, `PRODID:${escapeValue(PRODID)}`];
+
+  const stored = opts.preserveFrom ? storedLines(opts.preserveFrom, v3) : [];
+  const labelled = new Set(stored.map((s) => groupOf(s.raw).toLowerCase()));
+  const byText = new Map<string, StoredLine[]>();
+  for (const s of stored) {
+    const same = byText.get(s.text);
+    if (same) same.push(s);
+    else byText.set(s.text, [s]);
+  }
+  const managed = managedLines(c, v3).map((l) => {
+    const same = byText.get(l.text) ?? [];
+    return { ...l, same: same.splice(Math.max(0, same.findIndex((s) => s.key === l.key)), 1)[0] };
+  });
+  // The groups of the entries whose stored line isn't written again.
+  const groups = new Map([...byText.values()].flat().map((s) => [s.key, groupOf(s.raw)]));
+  for (const { key, text, same } of managed) {
+    lines.push(same && sameVersion ? same.raw : (same ? groupOf(same.raw) : groups.get(key) ?? "") + text);
+  }
+
+  lines.push(`REV:${opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`);
 
   const card = c as unknown as Record<string, unknown>;
   const left = new Map(Object.keys(EXTRAS).map((prop) => [prop, new Set(entriesOf(prop, card[prop]) ?? [])]));
@@ -897,6 +962,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     }
     for (const { raw, line } of old) {
       if (line?.entries.length) {
+        labelled.add(groupOf(raw).toLowerCase());
         if (line.prop === "keywords" && !sameKeywords) continue;
         const entries = left.get(line.prop)!;
         const kept = line.entries.map((o) => {
@@ -904,23 +970,32 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
           while (same.length && !entries.has(same[same.length - 1]!)) same.pop();
           return same[same.length - 1];
         });
-        if (kept.some((e) => !e)) continue;
+        if (kept.some((e) => !e)) {
+          for (const [key] of line.entries) groups.set(`${line.prop}/${key}`, groupOf(raw));
+          continue;
+        }
         for (const e of kept) entries.delete(e!);
       }
       // A 2.1 card becomes a 4.0 one, which has no ENCODING.
-      lines.push(v3 || stored === "4.0" ? raw : toDataUri(raw));
+      lines.push(sameVersion ? raw : toDataUri(raw));
     }
   }
   for (const [prop, entries] of left) {
-    for (const l of (entries.size && EXTRAS[prop]!.write([...entries])) || []) push(l.name, l.params ?? {}, l.value);
+    // The keywords share a line, any other entry has its own.
+    for (const some of prop === "keywords" ? [[...entries]] : [...entries].map((e) => [e])) {
+      const group = groups.get(`${prop}/${some[0]?.[0]}`) ?? "";
+      for (const l of EXTRAS[prop]!.write(some) ?? []) lines.push(group + lineText(l, v3));
+    }
   }
 
   lines.push("END:VCARD");
-  return lines.map(fold).join("\r\n") + "\r\n";
+  const inUse = new Set(lines.filter((l) => !GROUP_LABEL.test(l)).map((l) => groupOf(l).toLowerCase()));
+  const labelOfNone = (l: string) => GROUP_LABEL.test(l) && labelled.has(groupOf(l).toLowerCase()) && !inUse.has(groupOf(l).toLowerCase());
+  return lines.filter((l) => !labelOfNone(l)).map(fold).join("\r\n") + "\r\n";
 }
 
-/** Lines of an existing vCard whose property we don't model (first VCARD only). */
-export function unmanagedLines(text: string): string[] {
+/** Lines of an existing vCard whose property we don't model, or with `managed` those we do (first VCARD only). */
+export function unmanagedLines(text: string, managed = false): string[] {
   const out: string[] = [];
   let inCard = false;
   for (const raw of unfold(text).split(/\r?\n/)) {
@@ -936,7 +1011,7 @@ export function unmanagedLines(text: string): string[] {
     if (!inCard) continue;
     const parsed = parseLine(line);
     if (!parsed) continue;
-    if (MANAGED_PROPS.has(parsed.name)) continue;
+    if (MANAGED_PROPS.has(parsed.name) !== managed) continue;
     out.push(line);
   }
   return out;
