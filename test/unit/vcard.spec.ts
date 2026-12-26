@@ -392,4 +392,18 @@ describe("long lines", () => {
     const members = Array.from({ length: 5000 }, (_, i) => `"mailto:person${i}@example.org"`);
     expect(parseLine(`ATTENDEE;MEMBER=${members.join(",")}:mailto:a@example.org`, true)!.params["MEMBER"]).toHaveLength(5000);
   });
+
+  it("reads and writes a contact with thousands of categories, languages and relations without a pause", () => {
+    const lines = Array.from({ length: 8000 }, (_, i) => [`CATEGORIES:c${i}`, `LANG;PREF=${1 + (i % 100)}:l${i}`, `RELATED;TYPE=t${i}:urn:uuid:one`]).flat();
+    const text = card(lines.join("\r\n"));
+    const start = performance.now();
+    const c = parseVCards(text)[0]!;
+    const out = serializeVCard({ ...c, preferredLanguages: { ...c.preferredLanguages, l2: { language: "changed" } } }, { preserveFrom: text });
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(Object.keys((c.relatedTo!["urn:uuid:one"] as { relation: object }).relation)).toHaveLength(8000);
+    expect(out).toContain("\r\nCATEGORIES:c7999\r\n");
+    expect(out).toContain("\r\nLANG;PREF=1:l0\r\n");
+    expect(out).not.toMatch(/:l1\r\n/);
+    expect(out).toContain("\r\nLANG:changed\r\n");
+  });
 });
