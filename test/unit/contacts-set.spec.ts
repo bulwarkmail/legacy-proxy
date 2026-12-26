@@ -38,6 +38,12 @@ const PRINCIPAL = "/principals/u/";
 
 class FakeDav {
   books = new Map<string, Book>();
+  /** Reported on the home as the default book when set. */
+  defaultBook?: string;
+  /** The status it answers a new book with, when it makes none. */
+  noBooks = 0;
+  /** Paths in the home that something other than an address book has. */
+  taken = new Set<string>();
   calls: Array<{ method: string; path: string; headers: Record<string, string>; body: string }> = [];
   private etagSeq = 0;
 
@@ -115,7 +121,7 @@ class FakeDav {
       </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`);
     }
     if (path === HOME) {
-      const self = `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      const self = `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>${this.defaultBook ? `<C:default-addressbook-URL><D:href>${this.defaultBook}</D:href></C:default-addressbook-URL>` : ""}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
       if (depth === "0") return this.ms(self);
       return this.ms(self + Array.from(this.books.entries()).map(([h, b]) => this.bookResponse(h, b)).join(""));
     }
@@ -186,7 +192,8 @@ class FakeDav {
   }
 
   private mkcol(path: string, body: string): Response {
-    if (this.books.has(path)) return new Response("exists", { status: 405 });
+    if (this.noBooks) return new Response("no", { status: this.noBooks });
+    if (this.books.has(path) || this.taken.has(path)) return new Response("exists", { status: 405 });
     if (!path.startsWith(HOME)) return new Response("conflict", { status: 409 });
     if (!/<C:addressbook\/>/.test(body)) return new Response("not an addressbook", { status: 403 });
     const name = /<D:displayname>([^<]*)<\/D:displayname>/.exec(body)?.[1] ?? "";
@@ -535,7 +542,7 @@ describe("ContactCard/set", () => {
     expect(put.body).toContain("EMAIL;TYPE=work:alice+new@example.test");
     expect(put.body).toContain("NOTE:line one\\nline two");
     // Properties we don't model survive the round trip.
-    expect(put.body).toContain("PHOTO:data:image/jpeg;base64,/9j/4AAQSkZJRg==");
+    expect(put.body).toContain("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRg==");
     expect(put.body).toContain("X-CUSTOM-THING:keep me");
     expect(put.body).toContain("UID:alice-uid");
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);
@@ -710,6 +717,96 @@ describe("AddressBook/set", () => {
     const ok = await addressBookSet({ accountId: "7", destroy: [id], onDestroyRemoveContents: true }, ctx);
     expect(ok.destroyed).toEqual([id]);
     expect(dav.books.has(href)).toBe(false);
+  });
+});
+
+describe("the webmail's book of trusted senders", () => {
+  const NEW = { accountId: "7", create: { c: { name: { full: "Bob" } } } };
+  const books = async () => (await addressBookGet({ accountId: "7", ids: null }, ctx)).list.map((b) => [b.name, b.isDefault]);
+  const putIn = () => dav.calls.filter((c) => c.method === "PUT").map((c) => c.path.slice(0, c.path.lastIndexOf("/") + 1));
+
+  it.each([
+    ["first", ["Trusted Senders", "Contacts", "Family"]],
+    ["last", ["Contacts", "Family", "Trusted Senders"]],
+  ])("is not the default when the server lists it %s", async (_where, names) => {
+    for (const name of names) dav.addBook(name.toLowerCase().replace(" ", "-"), name);
+    expect(await books()).toEqual(names.map((n) => [n, n === "Contacts"]));
+    expect((await contactCardSet(NEW, ctx)).notCreated).toBeNull();
+    expect(putIn()).toEqual([`${HOME}contacts/`]);
+  });
+
+  it("leaves the default to the book the server names, when that one can be written to", async () => {
+    dav.addBook("contacts", "Contacts");
+    dav.defaultBook = dav.addBook("family", "Family");
+    expect(await books()).toEqual([["Contacts", false], ["Family", true]]);
+    resetCardDavCaches();
+    dav.books.get(dav.defaultBook)!.privileges = ["read"];
+    expect(await books()).toEqual([["Contacts", true], ["Family", false]]);
+  });
+
+  it("gets a book for contacts beside it when it is the only one", async () => {
+    const trusted = dav.addBook("trusted-senders", "Trusted Senders");
+    expect(await books()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    await contactCardSet(NEW, ctx);
+    // A trusted sender names the book and stays in it.
+    await contactCardSet({ accountId: "7", create: { t: { name: { full: "T" }, addressBookIds: { [Buffer.from(trusted).toString("base64url")]: true } } } }, ctx);
+    expect(putIn()).toEqual([`${HOME}contacts/`, trusted]);
+  });
+
+  it("gets that book from a new contact too, and once for requests that come in at once", async () => {
+    dav.addBook("trusted-senders", "Trusted Senders");
+    const [card, list, other] = await Promise.all([contactCardSet(NEW, ctx), books(), books()]);
+    expect(card.notCreated).toBeNull();
+    expect(putIn()).toEqual([`${HOME}contacts/`]);
+    for (const l of [list, other]) expect(l).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    expect(dav.calls.filter((c) => c.method === "MKCOL")).toHaveLength(1);
+  });
+
+  it("gets that book beside one that can only be read", async () => {
+    dav.books.get(dav.addBook("company", "Company"))!.privileges = ["read"];
+    dav.addBook("trusted-senders", "Trusted Senders");
+    expect(await books()).toEqual([["Company", false], ["Trusted Senders", false], ["Contacts", true]]);
+  });
+
+  it.each([
+    ["it is at contacts/ itself", "contacts", []],
+    ["a calendar has contacts/", "trusted-senders", [`${HOME}contacts/`]],
+  ])("gets that book at a free path when %s", async (_why, slug, taken) => {
+    dav.addBook(slug, "Trusted Senders");
+    dav.taken = new Set(taken);
+    expect(await books()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    expect([...dav.books.keys()]).toEqual([`${HOME}${slug}/`, `${HOME}contacts-2/`]);
+  });
+
+  it.each([
+    ["refuses another book", 71, 61, () => { dav.noBooks = 403; }],
+    ["has no free path for one", 72, 61, () => { dav.taken = new Set(["contacts/", "contacts-2/", "contacts-3/"].map((p) => HOME + p)); }],
+    ["is out of order", 73, 2, () => { dav.noBooks = 503; }],
+  ])("stays the default where the server %s, which is asked again later (%i: after %i minutes)", async (_what, id, minutes, prepare) => {
+    // An account of its own: the answer is remembered.
+    const own: ContactCtx = { ...ctx, account: { id, username: "u" } as AccountRow };
+    const list = async () => (await addressBookGet({ accountId: String(id), ids: null }, own)).list.map((b) => [b.name, b.isDefault]);
+    const asked = () => dav.calls.filter((c) => c.method === "MKCOL").length;
+    const trusted = dav.addBook("trusted-senders", "Trusted Senders");
+    prepare();
+    expect(await list()).toEqual([["Trusted Senders", true]]);
+    const once = asked();
+    expect(once).toBeGreaterThan(0);
+    const res = await contactCardSet({ accountId: String(id), create: { a: { name: { full: "A" } }, b: { name: { full: "B" } } } }, own);
+    expect(res.notCreated).toBeNull();
+    expect(putIn()).toEqual([trusted, trusted]);
+    expect(await list()).toEqual([["Trusted Senders", true]]);
+    expect(asked()).toBe(once);
+
+    const later = Date.now() + minutes * 60 * 1000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    dav.noBooks = 0;
+    dav.taken = new Set();
+    try {
+      expect(await list()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

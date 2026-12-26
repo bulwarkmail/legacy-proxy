@@ -234,10 +234,176 @@ describe("serializeVCard", () => {
     expect(c!.addresses!["a1"]).toMatchObject({ street: "Hof 1; Tor 2", locality: "Berlin" });
   });
 
-  it("writes a file inside a vCard 3.0 as a data: URI", () => {
+  const card = (version: string, ...lines: string[]) => ["BEGIN:VCARD", `VERSION:${version}`, "UID:p", "FN:P", "N:P;;;;", ...lines, "END:VCARD"].join("\r\n");
+  const linesOf = (text: string) => text.replace(/\r\n /g, "").split("\r\n");
+  // A long value, so that its line is folded.
+  const PIXEL = "iVBORw0K".repeat(20);
+
+  it.each([
+    ["3.0", [
+      `PHOTO;ENCODING=b;TYPE=JPEG:${PIXEL}`,
+      `item1.PHOTO;X-ABCROP-RECTANGLE=ABClipRect_1&0&0&9&9&x==;type=png;encoding=B:${PIXEL}`,
+      "item1.X-ABLabel:Portrait",
+      "PHOTO;VALUE=uri:https://example.test/a.jpg",
+      `LOGO;TYPE=PNG;ENCODING=BASE64:${PIXEL}`,
+      "item2.LOGO;VALUE=uri;TYPE=PNG:https://example.test/logo.png",
+      `SOUND;TYPE=BASIC;ENCODING=b:${PIXEL}`,
+      `KEY;ENCODING=b;TYPE=X509:${PIXEL}`,
+      "item3.KEY;TYPE=PGP;X-OWN=1:mQENBF+a/b=",
+    ]],
+    ["4.0", [
+      `PHOTO;PREF=1;ALTID=1:data:image/jpeg;base64,${PIXEL}`,
+      `item1.PHOTO;ENCODING=b;TYPE=JPEG:${PIXEL}`,
+      "LOGO;MEDIATYPE=image/png:https://example.test/logo.png",
+      "KEY;MEDIATYPE=application/pgp-keys:https://example.test/key.asc",
+    ]],
+  ])("keeps the version of a %s card and its files as they are when something else changes", (version, files) => {
+    const stored = card(version, ...files, "NOTE:old");
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, notes: { n1: { note: "new" } } }, { preserveFrom: stored });
+    const out = linesOf(text);
+    expect(out).toContain(`VERSION:${version}`);
+    expect(out).toContain("NOTE:new");
+    expect(out.filter((l) => /^(item\d\.)?(PHOTO|LOGO|SOUND|KEY|X-ABLabel)\b/.test(l))).toEqual(files);
+  });
+
+  const iphone = [
+    "item1.TEL;type=pref:+49 30 1", "item1.X-ABLabel:Büro",
+    "TEL;type=CELL;type=VOICE;X-OWN=1:+49 170 1",
+    "item2.ADR;type=HOME:;;Hof 1;Berlin;;10115;Germany", "item2.X-ABADR:de",
+    "item3.URL;type=pref:https://example.test/", "item3.X-ABLabel:_$!<HomePage>!$_",
+    "item4.EMAIL;type=INTERNET:x@example.test", "item4.X-ABLabel:Verein",
+    "BDAY;VALUE=date;X-APPLE-OMIT-YEAR=1604:1604-06-21",
+    `item5.PHOTO;ENCODING=b;TYPE=JPEG;X-ABCROP-RECTANGLE=ABClipRect_1&0&0&9&9&x==:${PIXEL}`, "item5.X-ABLabel:Porträt",
+    "item6.X-ABDATE;type=pref:2010-01-01", "item6.X-ABLabel:_$!<Anniversary>!$_",
+  ];
+  // Without what every save writes anew.
+  const rest = (text: string) => linesOf(text).filter((l) => l && !/^(BEGIN|END|VERSION|PRODID|REV|UID|FN|N):/.test(l)).sort();
+  const edited = (stored: string, change: (c: ReturnType<typeof parseVCards>[number]) => void) => {
+    const c = parseVCards(stored)[0]!;
+    change(c);
+    return rest(serializeVCard(c, { preserveFrom: stored }));
+  };
+
+  it.each([
+    ["3.0", iphone],
+    ["4.0", [
+      "TEL;VALUE=uri;TYPE=cell;PREF=1:tel:+49-170-1", "item1.TEL;VALUE=uri:tel:+49-30-1", "item1.X-ABLabel:Büro",
+      "EMAIL;TYPE=work;ALTID=1:x@example.test", 'ADR;GEO="geo:1,2";LABEL="Hof 1":;;Hof 1;Berlin;;;', "NICKNAME;LANGUAGE=de:Ada,Adi",
+    ]],
+  ])("keeps every line of a %s card that didn't change", (version, lines) => {
+    expect(edited(card(version, ...lines), (c) => { c.notes = { n1: { note: "new" } }; })).toEqual([...lines, "NOTE:new"].sort());
+  });
+
+  it("keeps the label of a changed entry and takes that of a removed one along", () => {
+    const stored = card("3.0", ...iphone);
+    const without = (...gone: string[]) => iphone.filter((l) => !gone.some((g) => l.startsWith(g)));
+    expect(edited(stored, (c) => { c.phones!["p1"]!.number = "+49 30 2"; }))
+      .toEqual([...without("item1.TEL"), "item1.TEL;TYPE=pref:+49 30 2"].sort());
+    expect(edited(stored, (c) => { delete c.phones!["p1"]; })).toEqual(without("item1.").sort());
+    expect(edited(stored, (c) => { delete c.media; delete c.emails; })).toEqual(without("item4.", "item5.").sort());
+    expect(edited(stored, (c) => { c.phones = { p3: { number: "+49 30 3" } }; })).toEqual([...without("item1.", "TEL"), "TEL:+49 30 3"].sort());
+  });
+
+  it("tells two entries that say the same apart by their labels", () => {
+    const lines = ["item1.TEL:+49 30 1", "item1.X-ABLabel:Front", "item2.TEL:+49 30 1", "item2.X-ABLabel:Back"];
+    expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));
+  });
+
+  it("keeps the label of a number with the number's id, whatever another one says", () => {
+    const front = "item1.X-ABLabel:Front", back = "item2.X-ABLabel:Back";
+    const stored = card("3.0", "item1.TEL;X-OWN=1:111", front, "item2.TEL;X-OWN=2:222", back);
+    const numbers = (p1: string, p2: string) => edited(stored, (c) => { c.phones!["p1"]!.number = p1; c.phones!["p2"]!.number = p2; });
+    expect(numbers("222", "222")).toEqual(["item1.TEL:222", front, "item2.TEL;X-OWN=2:222", back].sort());
+    expect(numbers("222", "333")).toEqual(["item1.TEL:222", front, "item2.TEL:333", back].sort());
+    expect(numbers("222", "111")).toEqual(["item1.TEL:222", front, "item2.TEL:111", back].sort());
+    // An id the card didn't have finds the line of a removed number.
+    expect(edited(stored, (c) => { c.phones = { new: { number: "222" }, p1: { number: "222" } }; }))
+      .toEqual(["item1.TEL:222", front, "item2.TEL;X-OWN=2:222", back].sort());
+  });
+
+  it("keeps a changed line of any kind in its group", () => {
+    const lines = (n: string) => [
+      `NICKNAME:a${n}`, `NICKNAME:b${n}`, `EMAIL:a${n}`, `EMAIL:b${n}`, `TEL:1${n}`, `TEL:2${n}`, `ORG:a${n}`, `ORG:b${n}`, `TITLE:a${n}`, `ROLE:b${n}`, `TITLE:c${n}`,
+      `ADR:;;a${n};;;;`, `ADR:;;b${n};;;;`, `NOTE:a${n}`, `NOTE:b${n}`, `URL:a${n}`, `URL:b${n}`, `BDAY:2001010${n}`, `ANNIVERSARY:2002010${n}`, `ANNIVERSARY:2003010${n}`, `DEATHDATE:2004010${n}`,
+    ].map((l, i) => `item${i}.${l}`);
+    const changed = parseVCards(card("4.0", ...lines("2")))[0]!;
+    expect(edited(card("4.0", ...lines("1")), (c) => { Object.assign(c, changed); })).toEqual(lines("2").sort());
+  });
+
+  it("keeps the label of a chat address with its id too", () => {
+    const lines = (a: string, b: string) => [`item1.IMPP:xmpp:${a}@example.test`, "item1.X-ABLabel:Front", `item2.IMPP:xmpp:${b}@example.test`, "item2.X-ABLabel:Back"];
+    expect(edited(card("3.0", ...lines("a", "a")), (c) => { delete c.onlineServices!["os1"]; })).toEqual(lines("a", "a").slice(2));
+    expect(edited(card("3.0", ...lines("a", "b")), (c) => { c.onlineServices!["os1"]!.uri = "xmpp:b@example.test"; })).toEqual(lines("b", "b").sort());
+  });
+
+  it("writes a replaced photo in the form of the card's version", () => {
+    const uri = `data:image/png;base64,${PIXEL}`;
+    const replaced = (stored: string) => {
+      const c = parseVCards(stored)[0]!;
+      c.media = { m1: { ...c.media!["m1"]!, uri, mediaType: "image/png" } };
+      const text = serializeVCard(c, { preserveFrom: stored });
+      expect(parseVCards(text)[0]!.media).toEqual(c.media);
+      return linesOf(text).filter((l) => l.includes("PHOTO"));
+    };
+    expect(replaced(card("3.0", "PHOTO;ENCODING=b;TYPE=JPEG:QUJD"))).toEqual([`PHOTO;ENCODING=b;TYPE=PNG:${PIXEL}`]);
+    expect(replaced(card("4.0", "PHOTO:data:image/jpeg;base64,QUJD"))).toEqual([`PHOTO:${uri}`]);
+  });
+
+  it("writes new entries of a 3.0 card the way vCard 3.0 has them, and reads them back the same", () => {
+    const stored = card("3.0");
+    const added = {
+      kind: "group" as const,
+      members: { "urn:uuid:a": true },
+      emails: { e1: { address: "x@example.test", contexts: { work: true }, pref: 1 }, e2: { address: "y@example.test", pref: 2 } },
+      media: {
+        m1: { kind: "photo", uri: "https://example.test/a.png", mediaType: "image/png" },
+        m2: { kind: "photo", uri: "data:image/svg+xml,%3Csvg/%3E", mediaType: "image/svg+xml" },
+        m3: { kind: "logo", uri: "data:image/svg+xml;base64,QUJD", mediaType: "image/svg+xml", contexts: { work: true }, pref: 1 },
+        m4: { kind: "sound", uri: "data:audio/ogg;base64,QUJD", mediaType: "audio/ogg" },
+      },
+      onlineServices: { os1: { uri: "https://social.test/@x", service: "Mastodon" } },
+      cryptoKeys: {
+        k1: { uri: "data:application/pgp-keys;base64,QUJD", mediaType: "application/pgp-keys" },
+        k2: { uri: "data:application/pkcs7-mime;base64,QUJD", mediaType: "application/pkcs7-mime" },
+        k3: { uri: "mQENBF+a/b=" },
+      },
+    };
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, ...added }, { preserveFrom: stored });
+    const out = linesOf(text);
+    for (const line of [
+      "X-ADDRESSBOOKSERVER-KIND:group", "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:a",
+      "EMAIL;TYPE=work,pref:x@example.test", "EMAIL;PREF=2:y@example.test",
+      "PHOTO;VALUE=uri;MEDIATYPE=image/png:https://example.test/a.png",
+      "PHOTO;VALUE=uri:data:image/svg+xml,%3Csvg/%3E",
+      "LOGO;ENCODING=b;TYPE=SVG+XML,work,pref:QUJD",
+      "SOUND;ENCODING=b;TYPE=OGG:QUJD", "X-SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://social.test/@x",
+      "KEY;ENCODING=b;TYPE=PGP:QUJD", "KEY;ENCODING=b;TYPE=application/pkcs7-mime:QUJD", "KEY;VALUE=text:mQENBF+a/b=",
+    ]) expect(out).toContain(line);
+    expect(parseVCards(text)[0]).toMatchObject(added);
+  });
+
+  it.each([
+    ["PGP", "application/pgp-keys"],
+    ["PGP-KEYS", "application/pgp-keys"],
+    ["X509", "application/x-x509-ca-cert"],
+    ["X-X509-CA-CERT", "application/x-x509-ca-cert"],
+  ])("reads a key of TYPE=%s as %s and keeps its type", (type, mediaType) => {
+    const line = `item1.KEY;ENCODING=B;TYPE=${type};X-OWN=1:QUJD`;
+    const [c] = parseVCards(card("3.0", line));
+    expect(c!.cryptoKeys).toEqual({ k1: { uri: `data:${mediaType};base64,QUJD`, mediaType } });
+    expect(linesOf(serializeVCard(c!, { preserveFrom: card("3.0", line) }))).toContain(line);
+    expect(linesOf(serializeVCard(c!, { preserveFrom: card("2.1", line) }))).toContain(`item1.KEY;X-OWN=1:data:${mediaType};base64,QUJD`);
+    // One that is changed has the name RFC 2426 gives the type.
+    c!.cryptoKeys = { k1: { ...c!.cryptoKeys!["k1"]!, contexts: { work: true } } };
+    const changed = serializeVCard(c!, { preserveFrom: card("3.0", line) });
+    expect(changed).toMatch(/KEY;ENCODING=b;TYPE=(PGP|X509),work:QUJD\r\n/);
+    expect(parseVCards(changed)[0]!.cryptoKeys).toEqual(c!.cryptoKeys);
+  });
+
+  it("writes a file inside a vCard 2.1 as a data: URI", () => {
     const stored = [
       "BEGIN:VCARD",
-      "VERSION:3.0",
+      "VERSION:2.1",
       "UID:p",
       "FN:P",
       "item1.PHOTO;X-CROP=1;TYPE=PNG;ENCODING=b:iVBO",
