@@ -160,7 +160,8 @@ async function syncMailboxScan(
           msg.uid == null ||
           msg.uid < range.start ||
           (range.end != null && msg.uid > range.end) ||
-          !msg.envelope
+          // An envelope can be missing where the headers are there (fetchPlainly).
+          !(msg.envelope || msg.headers)
         ) {
           continue;
         }
@@ -213,7 +214,7 @@ async function syncMailboxScan(
         gaps,
         { uid: true, envelope: true, internalDate: true, headers: THREAD_HEADER_FIELDS },
       )) {
-        if (msg.uid == null || !msg.envelope) continue;
+        if (msg.uid == null || !(msg.envelope || msg.headers)) continue;
         const hb =
           typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
         const headers = parseHeaderBlock(hb);

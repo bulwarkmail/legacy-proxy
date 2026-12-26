@@ -686,6 +686,7 @@ async function postFilterByHasAttachment(
     try {
       await withMailbox(ctx.client, row.name, async () => {
         const upserts: EmailCacheUpsert[] = [];
+        const judged = new Set<number>();
         for await (const msg of fetchByUid(ctx.client, missingUids, { uid: true, bodyStructure: true })) {
           const uid = Number(msg.uid);
           const eid = uidByEid.get(uid);
@@ -693,6 +694,7 @@ async function postFilterByHasAttachment(
           if (!eid || !msg.bodyStructure) continue;
           const has = bodyStructureHasAttachment(msg.bodyStructure);
           if (has === want) keep.add(eid);
+          judged.add(uid);
           upserts.push({
             accountId: ctx.account.id,
             mailboxId: mailboxIdx,
@@ -702,6 +704,8 @@ async function postFilterByHasAttachment(
           });
         }
         ctx.store.upsertEmailCacheRows(upserts);
+        // Email/get lists one whose structure can't be read as a message without attachments.
+        if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
       });
     } catch {
       // Skip folders we can't open; their candidates fall out of the filter.

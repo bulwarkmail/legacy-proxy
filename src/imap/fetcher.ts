@@ -3,7 +3,7 @@ import { decode as decodeQuotedPrintable } from "libqp";
 import { selectBodies, structureToBodyParts, type EmailBodyPart } from "../mapping/structure.js";
 import { flagsToKeywords } from "../mapping/flags.js";
 import { encodeBlobId, encodeEmailId, encodeMailboxId } from "../mapping/ids.js";
-import { parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
+import { asAddresses, asDate, asRaw, asText, parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
 import { imapErrorDetails } from "./client.js";
 import { fetchByUid } from "./uids.js";
 import type { AccountRow, MailboxRow, Store, EmailCacheUpsert } from "../state/store.js";
@@ -244,6 +244,67 @@ function rawFromFetch(msg: FetchMessageObject, headersFull: boolean): RawMeta {
     preview: null,
     fromCache: false,
   };
+}
+
+// What is read of a message whose envelope or structure could not be: these
+// fields whole, and the people named in the first bytes of its header.
+const PLAIN_FIELDS = [...THREAD_HEADER_FIELDS, "date", "subject", "content-type", "content-transfer-encoding"];
+const PLAIN_HEADER_BYTES = 64 * 1024;
+
+/**
+ * The messages the server has but imapflow could not read whole: an envelope
+ * with too many addresses, parts nested too deep, an answer that breaks the
+ * grammar. They are listed with what their header says, as a message of one
+ * part.
+ */
+async function fetchPlainly(client: ImapFlow, uids: number[], readWhole: (uids: number[]) => Promise<number[]>): Promise<RawMeta[]> {
+  let found: FetchMessageObject[] = [];
+  for await (const m of fetchByUid(client, uids, { uid: true, flags: true, size: true, internalDate: true, headers: PLAIN_FIELDS })) {
+    if (m.uid != null && m.headers) found.push(m);
+  }
+  // The rest were deleted, or this connection doesn't know them yet. One it
+  // learned of just now can be read like any other.
+  if (!found.length) return [];
+  const unread = new Set(await readWhole(found.map((m) => m.uid)));
+  found = found.filter((m) => unread.has(m.uid));
+  if (!found.length) return [];
+  const people = new Map<number, ParsedHeader[]>();
+  const start = { uid: true, bodyParts: [{ key: "HEADER", start: 0, maxLength: PLAIN_HEADER_BYTES }] };
+  for await (const m of fetchByUid(client, found.map((m) => m.uid), start)) {
+    // imapflow hands the start of the header on as the headers.
+    const read = headersToBuffer(m.headers);
+    const fields = parseHeaderBlock(read);
+    // A field that was cut off says something else than the whole.
+    if (read.length >= PLAIN_HEADER_BYTES) fields.pop();
+    if (m.uid != null) people.set(m.uid, fields);
+  }
+  return found.map((m) => {
+    const headers = parseHeaderBlock(headersToBuffer(m.headers));
+    const named = (field: string) => asAddresses(people.get(m.uid) ?? [], field)?.map((a) => ({ name: a.name, address: a.email })) ?? [];
+    const type = asRaw(headers, "Content-Type") ?? "";
+    const charset = /;\s*charset="?([\w.:+-]+)/i.exec(type)?.[1];
+    return {
+      ...rawFromFetch(m, false),
+      envelope: {
+        date: asDate(headers, "Date") ?? undefined,
+        subject: asText(headers, "Subject") ?? undefined,
+        messageId: asMessageIds(headers, "Message-ID")?.[0],
+        inReplyTo: asMessageIds(headers, "In-Reply-To")?.[0],
+        from: named("From"),
+        sender: named("Sender"),
+        replyTo: named("Reply-To"),
+        to: named("To"),
+        cc: named("Cc"),
+      },
+      bodystructure: {
+        part: "1",
+        type: /^\s*(text\/[\w.+-]+)/i.exec(type)?.[1] ?? "text/plain",
+        parameters: charset ? { charset } : {},
+        encoding: asText(headers, "Content-Transfer-Encoding"),
+        size: m.size ?? 0,
+      },
+    };
+  });
 }
 
 function processMeta(account: AccountRow, mailbox: MailboxRow, raw: RawMeta): ProcessedMeta {
@@ -510,8 +571,9 @@ export async function fetchEmailsBatch(
     missing.push(uid);
   }
 
-  if (missing.length > 0) {
-    for await (const m of fetchByUid(client, missing, metaQuery(needsFull))) {
+  /** Reads the messages into `raws`; the ones that are still missing. */
+  const readWhole = async (wanted: number[]): Promise<number[]> => {
+    for await (const m of fetchByUid(client, wanted, metaQuery(needsFull))) {
       // imapflow hands back every untagged FETCH that arrives during the
       // command, including the FLAGS-only ones a server pushes when another
       // session changes flags. Those carry no structure; keep the real answer.
@@ -521,6 +583,14 @@ export async function fetchEmailsBatch(
       } catch (e) {
         logUnmappable(mailbox, m.uid, e);
       }
+    }
+    return wanted.filter((uid) => !raws.has(uid));
+  };
+  const unread = missing.length > 0 ? await readWhole(missing) : [];
+  if (unread.length > 0) {
+    for (const raw of await fetchPlainly(client, unread, readWhole)) {
+      log.warn({ mailboxId: mailbox.id, uid: raw.uid, size: raw.size }, "message could not be read whole; listed with the start of its header");
+      raws.set(raw.uid, raw);
     }
   }
 

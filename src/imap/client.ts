@@ -6,6 +6,7 @@ import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
 import "./encodedWords.js";
+import { trimAnswer, type Answer } from "./trimAnswer.js";
 
 export interface ImapConnOpts {
   provider: ProviderConfig;
@@ -68,8 +69,11 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   });
   await client.connect();
   // imapflow has the limits in one place for the whole connection, its reader.
-  const { streamer } = client as unknown as { streamer?: object };
-  if (streamer) Object.assign(streamer, MAIL_LIMITS);
+  const { streamer } = client as unknown as { streamer?: { push(answer: Answer | null, ...rest: unknown[]): boolean } };
+  if (streamer) {
+    const push = streamer.push.bind(streamer);
+    Object.assign(streamer, MAIL_LIMITS, { push: (answer: Answer | null, ...rest: unknown[]) => push(answer && trimAnswer(answer), ...rest) });
+  }
   log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
   return client;
 }
