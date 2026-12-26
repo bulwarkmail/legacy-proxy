@@ -320,6 +320,22 @@ it("parses uploaded .ics files and invitation parts, reporting unknown or event-
   await expect(calendarEventParse({ accountId: "2", blobIds: [] }, ctx)).rejects.toThrow();
 });
 
+it("reads an invitation of any size, but a whole calendar only from an upload", async () => {
+  const events = (n: number, extra = "") => Buffer.from(`BEGIN:VCALENDAR\r\n${Array.from({ length: n }, (_, i) => `BEGIN:VEVENT\r\nUID:u${i}\r\nDTSTART:20261007T120000Z\r\n${extra}END:VEVENT\r\n`).join("")}END:VCALENDAR`);
+  const part = (partId: string) => encodeBlobId(encodeEmailId({ accountIdx: 1, mailboxIdx: 7, uidvalidity: 1, uid: 42 }), partId);
+  const file = "QUJD".repeat(1_000_000).replace(/(.{72})/g, "$1\r\n ");
+  const dates = `EXDATE:${"20261008T120000Z, ".repeat(30_000)}\r\n`;
+  const parts = new Map([[part("1"), events(1, `ATTACH;ENCODING=BASE64;VALUE=BINARY:${file}\r\n`)], [part("2"), events(6000)], [part("3"), events(1, dates)]]);
+  const store = {
+    getUpload: () => ({ ctype: "text/calendar", body: events(6000) }),
+    getCachedBlob: (id: string) => ({ ctype: "text/calendar", body: parts.get(id)! }),
+  } as unknown as Store;
+  const res = await calendarEventParse({ accountId: "1", blobIds: ["Ucalendar", ...parts.keys()] }, { account: { id: 1 } as AccountRow, store, pool: {} as ImapPool });
+  expect(res.parsed["Ucalendar"]).toHaveLength(6000);
+  expect(res.parsed[part("1")]).toHaveLength(1);
+  expect(res.notParsable).toEqual([part("2"), part("3")]);
+});
+
 it("evaluates a range and calendars sent as nested AND / OR", async () => {
   const provider = { caldav: { host: "dav.example", port: 443, secure: true, username: "dav-user", password: "dav-pw", forUser: "mail" } } as ProviderConfig;
   const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };

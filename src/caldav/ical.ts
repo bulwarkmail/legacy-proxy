@@ -18,6 +18,7 @@ export type JsEvent = Record<string, unknown>;
 
 /** Parse an iCalendar body into its component tree (top level: VCALENDARs). */
 export function parseComponents(text: string): Component[] {
+  unknownZones.clear();
   const root: Component = { type: "", props: [], children: [] };
   const stack = [root];
   for (const raw of unfold(text).split(/\r?\n/)) {
@@ -71,6 +72,13 @@ export function icalToEvents(ics: string): JsEvent[] {
   return out;
 }
 
+/** Whether a calendar file has more than `limit` lines and listed dates. Counts no further than that. */
+export function hasMoreEntriesThan(ics: string, limit: number): boolean {
+  let n = 0;
+  for (const _ of unfold(ics).matchAll(/\n|,\s*\d{8}/g)) if (++n > limit) return true;
+  return false;
+}
+
 /**
  * Highest SEQUENCE across a resource's VEVENTs. Overrides can be ahead of the
  * master - mailbox.org bumps an edited override's SEQUENCE but leaves the
@@ -117,6 +125,7 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
       if (d) overrides[inZone(d, tz)] = { excluded: true };
     }
   }
+  const usual = Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, JSON.stringify(ev[k])]));
   for (const o of vevents) {
     const rid = o === master ? undefined : prop(o, "RECURRENCE-ID");
     const d = rid && parseDate(rid);
@@ -126,7 +135,7 @@ function veventsToEvent(vevents: Component[], id: string | null, calendarId: str
     const patch: Record<string, unknown> = {};
     for (const k of OVERRIDE_KEYS) {
       // An occurrence starts at its own slot unless it was moved.
-      const unchanged = k === "start" ? full.start === key : JSON.stringify(full[k]) === JSON.stringify(ev[k]);
+      const unchanged = k === "start" ? full.start === key : JSON.stringify(full[k]) === usual[k];
       if (!unchanged) patch[k] = full[k];
     }
     // Bulwark derives an occurrence's utcStart / utcEnd from its original slot
@@ -494,14 +503,25 @@ function parseDate(p: ParsedLine | undefined): IcalDate | null {
   if (Number.isNaN(Date.parse(local + "Z"))) return null;
   if (!m[4]) return { local, tz: null, date: true };
   if (m[7]) return { local, tz: "Etc/UTC", date: false };
-  const tzid = p.params.TZID?.[0];
-  // Outlook and Exchange write Windows zone names ("W. Europe Standard
-  // Time"). Read as floating time, an accepted invitation was written back
-  // without a zone and the server's reply put it an hour off. Any other
-  // unknown TZID is still floating: resolving it would mean evaluating the
-  // resource's VTIMEZONE, which we don't do.
-  const zone = tzid && (validZone(tzid) ? tzid : WINDOWS_ZONES[tzid] ?? prefixedZone(tzid));
-  return { local, tz: zone || null, date: false };
+  return { local, tz: zoneOf(p.params), date: false };
+}
+
+const lineZones = new WeakMap<ParsedLine["params"], string | null>();
+
+/** The IANA zone a line's TZID names, null for none. A line can hold any number of dates, all in this zone. */
+function zoneOf(params: ParsedLine["params"]): string | null {
+  let zone = lineZones.get(params);
+  if (zone === undefined) {
+    const tzid = params.TZID?.[0];
+    // Outlook and Exchange write Windows zone names ("W. Europe Standard
+    // Time"). Read as floating time, an accepted invitation was written back
+    // without a zone and the server's reply put it an hour off. Any other
+    // unknown TZID is still floating: resolving it would mean evaluating the
+    // resource's VTIMEZONE, which we don't do.
+    zone = (tzid && (validZone(tzid) ? tzid : WINDOWS_ZONES[tzid] ?? prefixedZone(tzid))) || null;
+    lineZones.set(params, zone);
+  }
+  return zone;
 }
 
 // Older Thunderbird, Evolution and Citadel write an IANA name behind a
@@ -521,19 +541,38 @@ function utcMs(d: IcalDate): number {
   return localToUtc(d.local, d.tz ?? "Etc/UTC");
 }
 
+// The zones Intl has accepted, in lower case: it ignores case, so there are
+// never more of them than the zone database has names.
+const knownZones = new Set<string>();
+// The names Intl refused while the present file or event is worked on, as each
+// costs time. A file names a handful of zones; past the limit a zone not seen
+// before counts as unknown.
+const unknownZones = new Set<string>();
+const MAX_UNKNOWN_ZONES = 1000;
+
 function validZone(tz: string): boolean {
+  // Every zone name is short and ASCII.
+  if (!/^[!-~]{1,100}$/.test(tz)) return false;
+  const name = tz.toLowerCase();
+  if (knownZones.has(name)) return true;
+  if (unknownZones.has(name) || unknownZones.size >= MAX_UNKNOWN_ZONES) return false;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    knownZones.add(name);
     return true;
   } catch {
+    unknownZones.add(name);
     return false;
   }
 }
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-/** The wall clock in `tz` at an instant, as the time at which UTC reads the same. */
-function wallClock(ms: number, tz: string): number {
+/** The wall clock in `zone` at an instant, as the time at which UTC reads the same. */
+function wallClock(ms: number, zone: string): number {
+  // One formatter per zone, not per spelling: Intl ignores the case of a name,
+  // and refuses one that isn't ASCII.
+  const tz = /^[!-~]+$/.test(zone) ? zone.toLowerCase() : zone;
   let f = formatters.get(tz);
   if (!f) {
     f = new Intl.DateTimeFormat("en-CA", {
@@ -653,6 +692,7 @@ function sameText(c: Component | undefined, name: string, value: unknown): strin
  * are kept.
  */
 export function eventToIcal(ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): string {
+  unknownZones.clear();
   const tz = typeof ev.timeZone === "string" && validZone(ev.timeZone) ? ev.timeZone : null;
   const allDay = ev.showWithoutTime === true;
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bulwark//legacy-proxy//EN", "CALSCALE:GREGORIAN"];

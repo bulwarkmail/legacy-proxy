@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { eventToIcal, icalToEvent, icalToEvents, localToUtc, utcToLocal } from "../../src/caldav/ical.js";
 
 const series = [
@@ -631,5 +631,61 @@ describe("long lines", () => {
       expect(performance.now() - start).toBeLessThan(1000);
       expect(Object.values(ev!.participants as object)).toMatchObject([{ email: "bob@example.org", participationStatus: "accepted" }]);
     }
+  });
+
+  // One date an hour from 1990 on, in basic format.
+  const hour = (i: number) => new Date(Date.UTC(1990, 0, 1, i)).toISOString().replace(/[-:]|\.\d+Z/g, "");
+  const read = (lines: string[]) => {
+    const start = performance.now();
+    const events = icalToEvents(["BEGIN:VCALENDAR", ...lines, "END:VCALENDAR"].join("\r\n"));
+    return { events, ms: performance.now() - start };
+  };
+
+  it("reads a series with 30,000 days left out without a pause", () => {
+    const dates = Array.from({ length: 30_000 }, (_, i) => hour(i));
+    const { events, ms } = read(["BEGIN:VEVENT", "UID:1", "DTSTART;TZID=Europe/Berlin:19900101T000000", "RRULE:FREQ=HOURLY", `EXDATE;TZID=Europe/Berlin:${dates.join(",")}`, "END:VEVENT"]);
+    expect(ms).toBeLessThan(1500);
+    const overrides = events[0]!.recurrenceOverrides as Record<string, unknown>;
+    expect(Object.keys(overrides)).toHaveLength(30_000);
+    expect(overrides["1990-01-01T01:00:00"]).toEqual({ excluded: true });
+  });
+
+  it("reads a series with a long description and many changed days without a pause", () => {
+    const days = Array.from({ length: 6000 }, (_, i) => ["BEGIN:VEVENT", "UID:1", `RECURRENCE-ID:${hour(i)}Z`, `DTSTART:${hour(i)}Z`, `SUMMARY:Day ${i}`, "END:VEVENT"]).flat();
+    const { events, ms } = read(["BEGIN:VEVENT", "UID:1", "DTSTART:19900101T000000Z", "RRULE:FREQ=HOURLY", "SUMMARY:Day 0", `DESCRIPTION:${"x".repeat(1_000_000)}`, "END:VEVENT", ...days]);
+    expect(ms).toBeLessThan(1500);
+    const overrides = events[0]!.recurrenceOverrides as Record<string, Record<string, unknown>>;
+    expect(overrides["1990-01-01T00:00:00"]).toEqual({ description: "" });
+    expect(overrides["1990-01-01T01:00:00"]).toEqual({ title: "Day 1", description: "" });
+  });
+
+  // The n-th way to write the zone in capital and small letters.
+  const spelling = (n: number) => [..."america/argentina/buenos_aires"].map((c, i) => ((n >> i) & 1 ? c.toUpperCase() : c)).join("");
+
+  it("keeps one formatter for a zone however it is written", () => {
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    const { events } = read(["BEGIN:VEVENT", "UID:1", "DTSTART;TZID=Europe/Berlin:19900101T000000", "RRULE:FREQ=HOURLY",
+      ...Array.from({ length: 5000 }, (_, i) => `EXDATE;TZID=${spelling(i)}:${hour(i)}`), "END:VEVENT"]);
+    const count = made.mock.calls.length;
+    made.mockRestore();
+    expect(Object.keys(events[0]!.recurrenceOverrides as object)).toHaveLength(5000);
+    expect(count).toBeLessThan(10);
+  });
+
+  it("takes only the ASCII spelling of a zone's name", () => {
+    expect(utcToLocal(0, "ASIA/BANGKOK")).toBe("1970-01-01T07:00:00");
+    // U+212A, the Kelvin sign, is a "k" in lower case.
+    expect(() => utcToLocal(0, "Asia/Bang\u212Aok")).toThrow(RangeError);
+  });
+
+  it("knows a zone again after a file full of unknown ones", () => {
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    read(["BEGIN:VEVENT", "UID:1", "DTSTART:19900101T000000Z", "RRULE:FREQ=HOURLY",
+      ...Array.from({ length: 5000 }, (_, i) => `EXDATE;TZID=Nowhere/Zone${i}:${hour(i)}`), "END:VEVENT"]);
+    const count = made.mock.calls.length;
+    made.mockRestore();
+    expect(count).toBeLessThan(1100);
+    expect(eventToIcal({ uid: "2", title: "x", start: "2026-06-01T09:00:00", duration: "PT1H", timeZone: "Pacific/Chatham" })).toContain("DTSTART;TZID=Pacific/Chatham:");
+    expect(icalToEvent("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:3\r\nDTSTART;TZID=Pacific/Norfolk:20260601T090000\r\nEND:VEVENT\r\nEND:VCALENDAR", "3", "c")!.timeZone).toBe("Pacific/Norfolk");
   });
 });
