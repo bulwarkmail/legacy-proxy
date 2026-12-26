@@ -311,6 +311,24 @@ describe("serializeVCard", () => {
     expect(parseVCards(text)[0]).toMatchObject(added);
   });
 
+  it.each([
+    ["PGP", "application/pgp-keys"],
+    ["PGP-KEYS", "application/pgp-keys"],
+    ["X509", "application/x-x509-ca-cert"],
+    ["X-X509-CA-CERT", "application/x-x509-ca-cert"],
+  ])("reads a key of TYPE=%s as %s and keeps its type", (type, mediaType) => {
+    const line = `item1.KEY;ENCODING=B;TYPE=${type};X-OWN=1:QUJD`;
+    const [c] = parseVCards(card("3.0", line));
+    expect(c!.cryptoKeys).toEqual({ k1: { uri: `data:${mediaType};base64,QUJD`, mediaType } });
+    expect(linesOf(serializeVCard(c!, { preserveFrom: card("3.0", line) }))).toContain(line);
+    expect(linesOf(serializeVCard(c!, { preserveFrom: card("2.1", line) }))).toContain(`item1.KEY;X-OWN=1:data:${mediaType};base64,QUJD`);
+    // One that is changed has the name RFC 2426 gives the type.
+    c!.cryptoKeys = { k1: { ...c!.cryptoKeys!["k1"]!, contexts: { work: true } } };
+    const changed = serializeVCard(c!, { preserveFrom: card("3.0", line) });
+    expect(changed).toMatch(/KEY;ENCODING=b;TYPE=(PGP|X509),work:QUJD\r\n/);
+    expect(parseVCards(changed)[0]!.cryptoKeys).toEqual(c!.cryptoKeys);
+  });
+
   it("writes a file inside a vCard 2.1 as a data: URI", () => {
     const stored = [
       "BEGIN:VCARD",

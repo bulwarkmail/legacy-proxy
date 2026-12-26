@@ -949,6 +949,7 @@ const INLINE_PROPS: Record<string, { family: string; fallback: string }> = {
   SOUND: { family: "audio", fallback: "audio/ogg" },
   KEY: { family: "application", fallback: "application/octet-stream" },
 };
+// The names vCard 3.0 has for keys. The media type's own ("PGP-KEYS") is read too.
 const KEY_TYPES: Record<string, string> = { pgp: "application/pgp-keys", x509: "application/x-x509-ca-cert" };
 
 /**
@@ -967,7 +968,7 @@ function inlineFile(p: ParsedLine): { mediaType: string; uri: string } | null {
     : type.includes("/")
       ? type
       : p.name === "KEY"
-        ? (Object.hasOwn(KEY_TYPES, type) ? KEY_TYPES[type]! : inline.fallback)
+        ? (Object.hasOwn(KEY_TYPES, type) ? KEY_TYPES[type]! : Object.values(KEY_TYPES).find((t) => t === `application/${type}`) ?? inline.fallback)
         : `${inline.family}/${type === "jpg" ? "jpeg" : type}`;
   return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/\s+/g, "")}` };
 }
