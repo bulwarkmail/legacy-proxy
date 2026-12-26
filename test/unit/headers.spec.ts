@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../src/imap/headers.js";
 
 describe("projectHeaderProp", () => {
@@ -85,6 +85,30 @@ describe("header forms", () => {
     expect(projectHeaderProp(parsed, "header:References:asURLs")).toBeNull();
     expect(projectHeaderProp(parsed, "header:From:asAddresses")).toEqual([]);
   });
+});
+
+it("looks up no more than a hundred unknown character sets for a field", () => {
+  const words = Array.from({ length: 5000 }, (_, i) => `=?x${i}?q?a?= <a${i}@example.org>`);
+  const block = parseHeaderBlock(`Subject: ${words.join(" ")} =?utf-8?q?J=C3=BCrgen?=\r\nFrom: =?utf-8?q?J=C3=BCrgen?= <j@example.org>, ${words.join(", ")}, =?UTF-8?q?J=C3=BCrgen?= <k@example.org>\r\n\r\n`);
+  const real = globalThis.TextDecoder;
+  let made = 0;
+  vi.stubGlobal("TextDecoder", class extends real {
+    constructor(...args: ConstructorParameters<typeof real>) {
+      made++;
+      super(...args);
+    }
+  });
+  const subject = projectHeaderProp(block, "header:Subject:asText") as string;
+  const from = projectHeaderProp(block, "header:From:asAddresses") as { name: string; email: string }[];
+  vi.unstubAllGlobals();
+  expect(made).toBeLessThan(210);
+  expect(subject.startsWith("=?x0?q?a?= <a0@example.org>")).toBe(true);
+  expect(from).toHaveLength(5002);
+  expect([from[0], from[5000], from[5001]]).toEqual([
+    { name: "Jürgen", email: "j@example.org" },
+    { name: "=?x4999?q?a?=", email: "a4999@example.org" },
+    { name: "Jürgen", email: "k@example.org" },
+  ]);
 });
 
 describe("headersToEmailHeaders", () => {

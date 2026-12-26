@@ -41,10 +41,38 @@ export function findHeaders(headers: ParsedHeader[], name: string): ParsedHeader
   return headers.filter((h) => h.name.toLowerCase() === lc);
 }
 
+// Looking up a character set nobody knows costs far more than decoding a
+// word. A field uses one or two; after this many unknown ones, any further
+// one it names counts as unknown too.
+const MAX_UNKNOWN_CHARSETS = 100;
+
+/** The character sets one field names, looked up once each. */
+class Charsets {
+  private readonly decoders = new Map<string, TextDecoder | null>();
+  private unknown = 0;
+
+  /** The decoder for `charset`, null when there is none. */
+  decoder(charset: string): TextDecoder | null {
+    const name = charset.toLowerCase();
+    let found = this.decoders.get(name);
+    if (found === undefined) {
+      if (this.unknown >= MAX_UNKNOWN_CHARSETS) return null;
+      try {
+        found = new TextDecoder(charset, { fatal: false });
+      } catch {
+        found = null;
+        this.unknown++;
+      }
+      this.decoders.set(name, found);
+    }
+    return found;
+  }
+}
+
 // Decode RFC 2047 encoded-words (`=?charset?B?...?=` / `=?charset?Q?...?=`).
 // Whitespace BETWEEN consecutive encoded-words is preserved if textual but
 // elided when it separates two encoded-words, per §6.2.
-export function decodeWords(s: string): string {
+export function decodeWords(s: string, charsets = new Charsets()): string {
   const ENCODED = /=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g;
   const RUN = /(?:=\?[^?]+\?[BbQq]\?[^?]*\?=)+/g;
   // First pass: collapse whitespace between back-to-back encoded words.
@@ -64,13 +92,7 @@ export function decodeWords(s: string): string {
       }
     }
     return parts
-      .map((p) => {
-        try {
-          return new TextDecoder(p.charset, { fatal: false }).decode(Buffer.concat(p.bytes));
-        } catch {
-          return p.raw;
-        }
-      })
+      .map((p) => charsets.decoder(p.charset)?.decode(Buffer.concat(p.bytes)) ?? p.raw)
       .join("");
   });
 }
@@ -119,6 +141,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
   // Tokenize: walk the string honoring quoted strings, comments, angle-brackets.
   let i = 0;
   let token = "";
+  const charsets = new Charsets();
   const finishAddress = () => {
     const t = token.trim();
     token = "";
@@ -126,7 +149,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
     // Match `Display Name <foo@bar>` or just `foo@bar`.
     const angle = /^(.*)<([^<>]+)>\s*$/.exec(t);
     if (angle) {
-      const name = decodeWords(angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1")).trim();
+      const name = decodeWords(angle[1]!.trim().replace(/^"|"$/g, "").replace(/\\(.)/g, "$1"), charsets).trim();
       buf.addresses.push({ name: name || null, email: angle[2]!.trim() });
       return;
     }
@@ -159,7 +182,7 @@ export function parseAddressList(value: string): { groups: { name: string | null
     }
     if (c === ":") {
       // group prefix: token so far is the group name
-      const name = decodeWords(token).trim();
+      const name = decodeWords(token, charsets).trim();
       if (buf.addresses.length || buf.name) groups.push(buf);
       buf = { name: name || null, addresses: [] };
       token = "";
