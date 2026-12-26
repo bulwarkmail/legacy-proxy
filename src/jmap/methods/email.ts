@@ -1533,7 +1533,9 @@ async function applyEmailUpdatesBatched(
       const forAll = err instanceof JmapError && err.type !== "serverFail";
       // Without the MOVE extension a move is a copy and then a delete. When
       // the delete was refused the copies are there, and a retry would add more.
-      const copied = destMbox !== null && !forAll && !ctx.client.capabilities.has("MOVE");
+      // A connection lost during a move leaves open whether it was done.
+      const lost = ctx.client.usable === false;
+      const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
       if (forAll || copied || ops.length === 1) {
         for (const op of ops) out.notUpdated[op.id] = toSetError(err);
         if (copied) {
@@ -1657,7 +1659,12 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
     if (destMbox) {
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
       if (!moved) {
-        throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
+        throw new JmapError(
+          "serverFail",
+          ctx.client.usable === false
+            ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
+            : `MOVE to "${destMbox.name}" failed`,
+        );
       }
       for (const [uid, newUid] of moved.uidMap ?? []) {
         newIds.set(
