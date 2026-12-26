@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
 import { canWriteContent, davOptions } from "../../carddav/client.js";
-import { eventToIcal, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { eventToIcal, hasMoreEntriesThan, highestSequence, icalToEvent, icalToEvents, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
@@ -849,6 +849,11 @@ export function calendarEventNotificationGet(args: { accountId: string; ids?: st
 // anything larger is not read whole.
 const MAX_PARSE_BYTES = 10 * 1024 * 1024;
 
+// An invitation in a mail holds one event or a few, each with its people and
+// changed days, next to attachments of any size. Whole calendars are imported
+// from a file.
+const MAX_INVITATION_ENTRIES = 20_000;
+
 // Bulwark parses .ics files here in two places: its calendar import uploads
 // the file first, and the invitation banner passes the blobId of the mail's
 // text/calendar part. Parsing needs no CalDAV, only the blob's bytes.
@@ -870,9 +875,14 @@ export async function calendarEventParse(
       notParsable.push(blobId);
       continue;
     }
+    const ics = blob.body.toString("utf8");
+    if (!blobId.startsWith("U") && hasMoreEntriesThan(ics, MAX_INVITATION_ENTRIES)) {
+      notParsable.push(blobId);
+      continue;
+    }
     let events: JsEvent[] = [];
     try {
-      events = icalToEvents(blob.body.toString("utf8"));
+      events = icalToEvents(ics);
     } catch (e) {
       log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
     }
