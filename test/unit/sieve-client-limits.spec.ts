@@ -99,4 +99,18 @@ describe("ManageSieve answers the client will not wait for or hold", () => {
     await c.setActive("vacation");
     await c.logout();
   }, 3000);
+
+  it("sends a name with a line break as one string", async () => {
+    let wire = "";
+    const port = await server((line, sock) => {
+      if (line === "LOGOUT") return void sock.end("OK\r\n");
+      wire += line + "\r\n";
+      if (line.endsWith('"b"')) sock.write("OK\r\n");
+    });
+    const c = client(port);
+    await c.connect();
+    await c.deleteScript('a\r\nDELETESCRIPT "b"');
+    expect(wire).toBe('DELETESCRIPT {19+}\r\na\r\nDELETESCRIPT "b"\r\n');
+    await c.logout();
+  }, 3000);
 });

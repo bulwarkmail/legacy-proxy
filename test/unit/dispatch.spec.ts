@@ -190,3 +190,14 @@ describe("dispatch", () => {
     expect(out.createdIds).toEqual({ tmp: "real-id" });
   });
 });
+
+it("answers any method with an error of its own when its arguments are nested too deeply", async () => {
+  const deep = () => JSON.parse('{"conditions":['.repeat(3000) + "]}".repeat(3000)) as Record<string, unknown>;
+  const names = ["Core/echo", "Email/query", "Mailbox/query", "ContactCard/query", "CalendarEvent/query", "Email/get", "Email/set", "Nothing/there"];
+  const out = await dispatch(
+    { using: [CORE, MAIL], methodCalls: [...names.map((name, i): MethodCall => [name, { filter: deep() }, `c${i}`]), echo("last", { a: 1 })] },
+    ctx,
+  );
+  expect(out.methodResponses.slice(0, -1).map(([name, r]) => [name, r.type])).toEqual(names.map(() => ["error", "invalidArguments"]));
+  expect(out.methodResponses.at(-1)).toEqual(["Core/echo", { a: 1 }, "last"]);
+});

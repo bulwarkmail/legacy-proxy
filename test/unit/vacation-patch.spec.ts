@@ -122,6 +122,13 @@ describe("VacationResponse/set as a patch", () => {
     return (await vacationGet({ accountId }, ctx)).list[0];
   };
 
+  it("refuses a value of the wrong type, and writes a subject on several lines as one", async () => {
+    const res = await set({ ...AWAY, subject: 12345, isEnabled: "yes" });
+    expect(res.notUpdated).toMatchObject({ singleton: { type: "invalidProperties", properties: ["isEnabled", "subject"] } });
+    await set({ ...AWAY, subject: "Away\r\nuntil Monday" });
+    expect([...server.scripts.values()].join("\n")).toContain(':subject "Away until Monday"');
+  });
+
   it("switches the responder off and keeps the message and its dates", async () => {
     await set(AWAY);
     const res = await set({ isEnabled: false });

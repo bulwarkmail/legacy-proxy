@@ -440,7 +440,8 @@ function isActiveFlag(rest: string): boolean {
   return rest.trim().toUpperCase() === "ACTIVE";
 }
 
-/** Quote a script name as a ManageSieve string (RFC 5804 §4, `quoted`). */
+/** A script name as a ManageSieve string (RFC 5804 §4): quoted, or a literal when it holds what quotes can't. */
 function quote(s: string): string {
+  if (/[\0\r\n]/.test(s)) return `{${Buffer.byteLength(s)}+}\r\n${s}`;
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
