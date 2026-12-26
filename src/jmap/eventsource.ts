@@ -19,6 +19,8 @@ export interface StreamSession {
   tag?: string;
   /** SHA-256 of the Bearer token, for a stream opened with one. */
   tokenHash?: string;
+  /** Whether the access token the stream was opened with still signs in. */
+  stillSignedIn?: () => boolean;
 }
 
 interface Subscriber {

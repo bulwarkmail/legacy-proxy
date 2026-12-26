@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import Fastify from "fastify";
 import { afterEach, it, expect, vi } from "vitest";
-import { GmailStore } from "../../src/gmail/store.js";
+import { GmailStore, type IssuedTokens } from "../../src/gmail/store.js";
 import { GmailMail } from "../../src/gmail/mail.js";
 import { GmailPush } from "../../src/gmail/push.js";
 import { GMAIL_MODIFY } from "../../src/gmail/config.js";
@@ -393,4 +393,26 @@ it("advertises the event source and serves it only when push is configured", asy
     }
     await app.close();
   }
+});
+
+it("ends the streams of an access token that is revoked, copied, run out or whose account is removed", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { store, push } = await setup();
+  const open = (accessToken: string) => {
+    let ended = false;
+    const raw = { setHeader() {}, write: () => true, on() {}, end: () => void (ended = true) };
+    push.addStream(email, { raw } as never, null, { pingSec: 300, stillSignedIn: () => store.authenticateToken(accessToken) === email });
+    return () => ended;
+  };
+  const [kept, revoked, copied] = [1, 2, 3].map(() => store.issueTokens(email, "c")) as [IssuedTokens, IssuedTokens, IssuedTokens];
+  const streams = [kept, revoked, copied].map((t) => open(t.accessToken));
+  const ended = () => streams.map((s) => s());
+
+  store.revokeToken(revoked.refreshToken, "c");
+  expect(ended()).toEqual([false, true, false]);
+  store.refreshTokens(copied.refreshToken, "c");
+  store.refreshTokens(copied.refreshToken, "c", Date.now() + 10 * 60_000);
+  expect(ended()).toEqual([false, true, true]);
+  store.disconnect(email);
+  expect(ended()).toEqual([true, true, true]);
 });

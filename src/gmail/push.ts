@@ -56,12 +56,14 @@ export class GmailPush {
 
   /**
    * Ends the account's streams opened before its current bridge password was
-   * issued: a new password signs every device out. One issued by another
-   * process (the gmail:password command) is caught by the recovery poll.
+   * issued, as a new password signs every device out, and those whose access
+   * token was revoked or has run out. A password issued by another process
+   * (the gmail:password command) and a token that ran out are caught by the
+   * recovery poll.
    */
   private endSignedOutStreams(email: string): void {
     const issuedAt = this.store.hasConnection(email) ? this.store.passwordIssuedAt(email) : Infinity;
-    this.hub.closeWhere(this.row(email).id, (s) => s.gen < issuedAt);
+    this.hub.closeWhere(this.row(email).id, (s) => s.gen < issuedAt || s.stillSignedIn?.() === false);
   }
 
   /** SSE stream for one Gmail account. Wire format identical to the legacy hub (RFC 8620 §7.3). */
@@ -69,7 +71,7 @@ export class GmailPush {
     email: string,
     reply: FastifyReply,
     origin: string | null,
-    opts: { types?: string[] | null; closeAfter?: boolean; pingSec?: number },
+    opts: { types?: string[] | null; closeAfter?: boolean; pingSec?: number; stillSignedIn?: () => boolean },
   ): void {
     this.streams.set(email, (this.streams.get(email) ?? 0) + 1);
     reply.raw.on("close", () => {
@@ -78,7 +80,8 @@ export class GmailPush {
       else this.streams.set(email, n);
     });
     // The stream belongs to the password issued last and ends when another is.
-    this.hub.add(this.row(email), reply, origin, { ...opts, session: { gen: this.store.passwordIssuedAt(email) } });
+    const { stillSignedIn, ...stream } = opts;
+    this.hub.add(this.row(email), reply, origin, { ...stream, session: { gen: this.store.passwordIssuedAt(email), ...(stillSignedIn ? { stillSignedIn } : {}) } });
   }
 
   /** Pub/Sub push endpoint. Requests are authenticated before anything is read; the hint is persisted before the 204 acknowledgement. */

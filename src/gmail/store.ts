@@ -379,7 +379,7 @@ export class GmailStore {
       this.db.prepare("DELETE FROM gmail_token WHERE email=?").run(email);
       this.db.prepare("DELETE FROM gmail_push_sub WHERE email=?").run(email);
     })();
-    for (const listener of this.signOutListeners) listener(email);
+    this.signedOut(email);
     return password;
   }
   /**
@@ -397,7 +397,10 @@ export class GmailStore {
     );
   }
   private readonly signOutListeners = new Set<(email: string) => void>();
-  /** Told after a new bridge password signed every device of an account out. Returns a function that stops telling it. */
+  private signedOut(email: string): void {
+    for (const listener of this.signOutListeners) listener(email);
+  }
+  /** Told after devices of an account were signed out: by a new bridge password, a revoked sign-in or its removal. Returns a function that stops telling it. */
   onSignOut(listener: (email: string) => void): () => void {
     this.signOutListeners.add(listener);
     return () => {
@@ -448,13 +451,15 @@ export class GmailStore {
    */
   refreshTokens(refreshToken: string, client: string, now = Date.now()): IssuedTokens | null {
     if (!TOKEN_RE.refresh.test(refreshToken)) return null;
-    return this.db.transaction((): IssuedTokens | null => {
+    let ended: string | null = null;
+    const issued = this.db.transaction((): IssuedTokens | null => {
       const row = this.tokenRow(refreshToken, "refresh");
       if (!row || row.client !== client || row.expires <= now) return null;
       const hash = row.hash;
       const family = row.family ?? hash;
       const endSignIn = () => {
         this.db.prepare("DELETE FROM gmail_token WHERE family=?").run(family);
+        ended = row.email;
         return null;
       };
       if (row.used_at !== null && now - row.used_at > REFRESH_REUSE_GRACE) return endSignIn();
@@ -468,6 +473,8 @@ export class GmailStore {
       if (row.used_at === null) this.db.prepare("UPDATE gmail_token SET used_at=? WHERE hash=?").run(now, hash);
       return this.tokensFor({ email: row.email, client, family, since, parent: hash }, now);
     })();
+    if (ended) this.signedOut(ended);
+    return issued;
   }
   /**
    * A new refresh token and an access token under it, in sign-in `family` (a new one when null) made at
@@ -500,14 +507,16 @@ export class GmailStore {
   }
   /** Revokes a token issued to this client; revoking a refresh token ends its whole sign-in. */
   revokeToken(token: string, client: string): void {
-    this.db.transaction(() => {
+    const email = this.db.transaction((): string | null => {
       const row = this.tokenRow(token, "refresh") ?? this.tokenRow(token, "access");
-      if (!row || row.client !== client) return;
+      if (!row || row.client !== client) return null;
       const hash = row.hash;
       if (row.kind === "refresh")
         this.db.prepare("DELETE FROM gmail_token WHERE hash=? OR parent=? OR family=?").run(hash, hash, row.family ?? hash);
       else this.db.prepare("DELETE FROM gmail_token WHERE hash=?").run(hash);
+      return row.email;
     })();
+    if (email) this.signedOut(email);
   }
   async updateCredentials(
     email: string,
@@ -1116,6 +1125,7 @@ export class GmailStore {
       for (const table of tables)
         this.db.prepare(`DELETE FROM ${table} WHERE email=?`).run(email);
     })();
+    this.signedOut(email);
   }
   beginSubmission(
     email: string,
