@@ -9,6 +9,7 @@ import type { ImapPool } from "../imap/pool.js";
 import { decodeBlobId, decodeEmailId } from "../mapping/ids.js";
 import { currentEmailId } from "./movedEmails.js";
 import type { AccountRow, Store } from "../state/store.js";
+import { inTurn } from "../util/slices.js";
 import { log } from "../util/log.js";
 
 // Blob cache bounds, shared with the download route and set from the config
@@ -117,7 +118,10 @@ export async function readBlob(
       ? await fetch(ctx.client)
       : null;
   // A read cut off at the limit holds only the start of the part.
-  if (blob && (limit === undefined || blob.body.length <= limit)) keepBlob(blobId, blob, ctx);
+  if (blob && (limit === undefined || blob.body.length <= limit)) {
+    // Writing a large part holds everybody up: of several that come in at once each gets a turn.
+    await inTurn(() => keepBlob(blobId, blob, ctx));
+  }
   return blob;
 }
 
