@@ -17,7 +17,7 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
 import { CardDavClient, davOptions, CardDavConflict, canWriteContent, withoutTrailingSlashes, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
 import { normalizeHref } from "../../caldav/client.js";
-import { parseVCards, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
+import { parseVCards, settleAddresses, settleDates, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
@@ -146,8 +146,11 @@ function bookState(b: AddressBookInfo): string {
   return crypto.createHash("sha1").update(seed).digest("base64url").slice(0, 12);
 }
 
+/** Goes up when cards are handed out in another form, so that clients that keep them ask again. 2: dates and types (#157). */
+const CARD_FORM = 2;
+
 function combinedState(books: AddressBookInfo[]): string {
-  const h = crypto.createHash("sha1");
+  const h = crypto.createHash("sha1").update(`${CARD_FORM}\0`);
   for (const b of books) h.update(b.href + "\0" + (b.ctag ?? "") + "\0");
   return h.digest("base64url").slice(0, 16);
 }
@@ -368,10 +371,15 @@ export async function contactCardGet(
 
   const list: ContactCardJson[] = [];
   const seenIds = new Set<string>();
+  // They are there: a client that keeps contacts deletes what is notFound.
+  const tooLarge = new Set<string>();
   for (const { job, resources } of await fetchCards(client, jobs.values())) {
+    // Cards with photos take a while to convert: other requests get their turn in between.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     for (const r of resources) {
       const cards = parseVCards(r.data);
       const id = job.idByHref.get(r.href) ?? cardId(job.book.href, r.href);
+      if (!r.data) tooLarge.add(id);
       for (const card of cards) {
         // One vCard resource = one ContactCard. If a server packs more than
         // one VCARD per resource, only the first is exposed under the id.
@@ -392,7 +400,7 @@ export async function contactCardGet(
 
   const notFound = requestedAll
     ? []
-    : requested.filter((id) => !seenIds.has(id));
+    : requested.filter((id) => !seenIds.has(id) && !tooLarge.has(id));
   return { accountId: args.accountId, state: combinedState(books), list, notFound };
 }
 
@@ -526,6 +534,7 @@ export async function contactCardSet(
         (out.notCreated ??= {})[tempId] = createUnstored;
         continue;
       }
+      settleAddresses(input, null);
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
       const card: JsContact = { ...(input as Partial<JsContact>), uid };
       const vcard = serializeVCard(card);
@@ -561,6 +570,10 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
       }
+      if (!existing.data) {
+        (out.notUpdated ??= {})[id] = setError("tooLarge", "the contact is too large to be changed");
+        continue;
+      }
       const [current] = parseVCards(existing.data);
       if (!current) {
         (out.notUpdated ??= {})[id] = setError("serverFail", "resource is not a vCard");
@@ -586,8 +599,11 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = setError("invalidProperties", `immutable: ${bad.join(", ")}`, bad);
         continue;
       }
+      const before = structuredClone(current);
       const draft = current as unknown as Record<string, unknown>;
       applyPatch(draft, cleaned);
+      settleAddresses(draft, before, cleaned);
+      settleDates(draft, existing.data);
       const updateUnstored = unstored(draft);
       if (updateUnstored) {
         (out.notUpdated ??= {})[id] = updateUnstored;

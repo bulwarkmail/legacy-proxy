@@ -6,7 +6,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { addressBookGet, contactCardSet, type ContactCtx } from "../../src/jmap/methods/contacts.js";
+import { addressBookGet, contactCardGet, contactCardSet, type ContactCtx } from "../../src/jmap/methods/contacts.js";
 import { cardDavLimits, resetCardDavCaches } from "../../src/carddav/client.js";
 import type { AccountRow } from "../../src/state/store.js";
 import type { ProviderConfig } from "../../src/util/config.js";
@@ -32,8 +32,9 @@ const answer = (res: http.ServerResponse, body: string) =>
 
 beforeAll(async () => {
   server = http.createServer((req, res) => {
-    req.resume();
-    req.on("end", () => behave(req, res));
+    let text = "";
+    req.on("data", (chunk) => (text += chunk));
+    req.on("end", () => behave(Object.assign(req, { text }), res));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;
@@ -69,6 +70,43 @@ describe("the contacts server gets a deadline and a size bound", () => {
     behave = (_req, res) => answer(res, BOOK_LIST);
     const res = await addressBookGet({ accountId: "7", ids: null }, ctx);
     expect(res.list.map((b) => b.name)).toEqual(["Contacts"]);
+  });
+
+  it("asks for cards with large photos in smaller lots when the answer is too large", async () => {
+    const card = (i: number) => `BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c${i}\r\nFN:C ${i}\r\nPHOTO;ENCODING=b;TYPE=JPEG:${"QUJD".repeat(i === huge ? 50_000 : 5000)}\r\nEND:VCARD\r\n`;
+    const lots: number[] = [];
+    let huge: number | null = null;
+    let fails: number | null = null;
+    behave = (req, res) => {
+      if (req.method !== "REPORT") return answer(res, req.url === BOOK ? BOOK_LIST.replace("</D:multistatus>", Array.from({ length: 9 }, (_, i) => ok(`${BOOK}${i}.vcf`, `<D:resourcetype/><D:getetag>"${i}"</D:getetag>`)).join("") + "</D:multistatus>") : BOOK_LIST);
+      const wanted = [...(req as http.IncomingMessage & { text: string }).text.matchAll(/(\d)\.vcf/g)].map((m) => Number(m[1]));
+      lots.push(wanted.length);
+      if (fails) return void res.writeHead(fails).end();
+      answer(res, `<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${wanted.map((i) => ok(`${BOOK}${i}.vcf`, `<D:getetag>"${i}"</D:getetag><C:address-data>${card(i)}</C:address-data>`)).join("")}</D:multistatus>`);
+    };
+    const { list } = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    expect(list.map((c) => c.name?.full)).toEqual(Array.from({ length: 9 }, (_, i) => `C ${i}`));
+    expect(lots).toEqual([9, 4, 2, 2, 5, 2, 3]);
+    // One that is too large alone is left out, and not asked for again.
+    resetCardDavCaches();
+    lots.length = 0;
+    const get = () => contactCardGet({ accountId: "7", ids: null }, ctx);
+    huge = 6;
+    expect((await get()).list).toHaveLength(8);
+    const n = lots.length;
+    expect((await get()).list).toHaveLength(8);
+    expect(lots).toHaveLength(n);
+    const large = Buffer.from(`${BOOK}\n${BOOK}6.vcf`).toString("base64url");
+    expect((await contactCardSet({ accountId: "7", update: { [large]: { "name/full": "x" } } }, ctx)).notUpdated).toMatchObject({ [large]: { type: "tooLarge" } });
+    // It is there: a client that keeps contacts would delete it.
+    expect(await contactCardGet({ accountId: "7", ids: [large] }, ctx)).toMatchObject({ list: [], notFound: [] });
+    // Any other failure isn't the size.
+    huge = null;
+    resetCardDavCaches();
+    lots.length = 0;
+    fails = 500;
+    await expect(get()).rejects.toThrow("500");
+    expect(lots).toEqual([9]);
   });
 
   it("answers serverUnavailable when the server does not answer in time", async () => {
