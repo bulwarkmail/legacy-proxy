@@ -19,8 +19,8 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-function setup(kind = "generic") {
-  const f = fakeFolders(["Drafts", "Sent"]);
+function setup(kind = "generic", ...capabilities: [string[]?]) {
+  const f = fakeFolders(["Drafts", "Sent"], ...capabilities);
   const account = { ...f.ctx.account, kind, username: "u@x.test" };
   const ctx = { ...f.ctx, account };
   const draft = f.add("Drafts");
@@ -86,6 +86,20 @@ describe("a proxy that ends while it sends", () => {
     store.putSending(f.account.id, f.emailId("Drafts", 99), true, { mailboxIds: f.in("Sent") });
     await f.start();
     expect([f.where(), f.sending().length]).toEqual([["Sent"], 0]);
+  });
+
+  it("copies a mail once at most on a server without MOVE that refuses to delete the draft", async () => {
+    const f = setup("generic", ["UIDPLUS"]);
+    f.ctx.store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") });
+    f.setDown(true);
+    f.server.refuseDelete = true;
+    await f.start();
+    // Not reached yet: that counts for nothing.
+    expect(f.sending()).toHaveLength(1);
+    f.setDown(false);
+    for (let i = 0; i < 6; i++) await later(60_000);
+    expect(f.folders.Sent!.messages).toHaveLength(1);
+    expect(f.sending()).toEqual([]);
   });
 
   it("leaves a mail alone that is being sent now, and everything once the proxy stops", async () => {

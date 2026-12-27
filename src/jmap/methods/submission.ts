@@ -412,8 +412,11 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
       store.dropSending(accountId, emailId);
       continue;
     }
+    let mayCopy = false;
     try {
       await pool.withConnection(account, "interactive", async (client) => {
+        // Without MOVE a move is a copy and then a delete: each try after a refused delete would add a copy.
+        mayCopy = !client.capabilities.has("MOVE");
         const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store });
         await refreshMailboxCounts(client, account, store, touched);
       });
@@ -422,7 +425,8 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
       // For later, unless there is nothing left to do.
       if (!(e instanceof JmapError && e.type === "notFound")) {
         log.warn({ accountId, emailId, err: (e as Error).message }, "submission: a sent mail couldn't be moved from the drafts yet");
-        left.push(note);
+        if (mayCopy) store.dropSending(accountId, emailId);
+        else left.push(note);
         continue;
       }
       log.info({ accountId, emailId, err: e.message }, "submission: a mail sent before the proxy ended is no longer in the drafts");
