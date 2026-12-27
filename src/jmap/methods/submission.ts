@@ -379,6 +379,7 @@ export async function emailSubmissionSet(
   const { creds } = login;
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  const oldEmailState = reportedEmailState(ctx);
   const gmail = ctx.account.kind === "gmail";
   const identities = allIdentities(ctx.account, ctx.store);
 
@@ -555,11 +556,10 @@ export async function emailSubmissionSet(
     implicitDestroyed.length > 0 ||
     Object.keys(implicitNotDestroyed).length > 0;
   if (hasImplicit) {
-    const emailModseq = reportedEmailState(ctx);
     const implicitEmailSet: Record<string, unknown> = {
       accountId: args.accountId,
-      oldState: encodeEmailState({ uidvalidity: 0, modseq: Math.max(0, emailModseq - 1) }),
-      newState: encodeEmailState({ uidvalidity: 0, modseq: emailModseq }),
+      oldState: encodeEmailState({ uidvalidity: 0, modseq: oldEmailState }),
+      newState: encodeEmailState({ uidvalidity: 0, modseq: reportedEmailState(ctx) }),
       created: null,
       notCreated: null,
       updated: Object.keys(implicitUpdated).length ? implicitUpdated : null,

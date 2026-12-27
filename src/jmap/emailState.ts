@@ -42,6 +42,42 @@ export class EmailStateView {
   }
 }
 
+/** JMAP requests whose answer hasn't left yet, by account. */
+const underWay = new Map<number, Set<Promise<void>>>();
+
+/** Notes a request that is being answered. Call what it returns once the answer has left. */
+export function requestBegins(accountId: number): () => void {
+  const requests = underWay.get(accountId) ?? new Set();
+  underWay.set(accountId, requests);
+  let ends!: () => void;
+  const answer = new Promise<void>((resolve) => (ends = resolve));
+  requests.add(answer);
+  return () => {
+    ends();
+    requests.delete(answer);
+    if (requests.size === 0 && underWay.get(accountId) === requests) underWay.delete(accountId);
+  };
+}
+
+export const requestsUnderWay = (accountId: number): number => underWay.get(accountId)?.size ?? 0;
+
+/** How long a change waits for the requests before it. One that takes longer isn't a list anybody waits for. */
+const LONGEST_MS = 30_000;
+/** For the way of the answer to the client: the push takes another connection. */
+const ARRIVES_MS = 200;
+
+/**
+ * Resolves when the requests under way now are answered. What was given out in
+ * order of UID has to be there before the push that it isn't the order: the
+ * client's reload would otherwise be overtaken by the list it replaces.
+ */
+export async function requestsAnswered(accountId: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([Promise.all(underWay.get(accountId) ?? []), new Promise((resolve) => (timer = setTimeout(resolve, LONGEST_MS).unref()))]);
+  clearTimeout(timer);
+  await new Promise((resolve) => setTimeout(resolve, ARRIVES_MS).unref());
+}
+
 interface StateCtx {
   account: { id: number };
   store: Store;

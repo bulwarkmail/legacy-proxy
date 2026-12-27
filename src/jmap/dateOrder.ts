@@ -21,6 +21,7 @@ import type { ImapSearch } from "../imap/search.js";
 import { fetchByUid } from "../imap/uids.js";
 import type { AccountRow, EmailCacheUpsert, Store } from "../state/store.js";
 import { log } from "../util/log.js";
+import { requestsAnswered } from "./emailState.js";
 import { FolderOrders, isAscending, merge, sortByDate, split, type Dated } from "./folderOrders.js";
 
 export interface Folder {
@@ -54,6 +55,8 @@ const MAX_PAUSE_MS = 60 * 60_000;
 const REFUSES = 3;
 /** How often reading a folder's dates in the background is tried. */
 const TRIES = 5;
+/** Folders looked at in the background at the same time, of all accounts. */
+const AT_ONCE = 4;
 
 const orders = new FolderOrders();
 /** Refusals of SORT in a row, by account. */
@@ -117,9 +120,12 @@ export async function uidsByDate(
   // The server sorted this folder before and will again: what it said then holds.
   const isOnce = canSort(client) && known.sorted && (refusals.get(ctx.account.id)?.count ?? 0) < REFUSES;
   if (isOnce) {
-    if (!known.mixed) return uids;
     const last = orders.get(folder);
-    if (last) return lastOrder(last, uids);
+    if (!known.mixed || last) {
+      // What came since may be old mail that was moved in: that shows when the server sorts again.
+      learnLater(folder, ctx, Math.max(0, (refusals.get(ctx.account.id)?.until ?? 0) - Date.now()));
+      return known.mixed && last ? lastOrder(last, uids) : uids;
+    }
   }
   return byKeptDates(client, folder, uids, { isWhole, waits: isOnce }, ctx);
 }
@@ -296,6 +302,9 @@ const learning = new Map<string, Job>();
 /** What waits for its turn, by account: one folder at a time, the one asked for last first. */
 const waiting = new Map<number, Job[]>();
 const running = new Set<number>();
+let atWork = 0;
+/** Who waits until fewer than AT_ONCE folders are looked at. */
+const turns: (() => void)[] = [];
 const retries = new Set<NodeJS.Timeout>();
 
 const keyOf = (folder: Folder) => `${folder.id}|${folder.uidvalidity}`;
@@ -308,23 +317,34 @@ export function resetDateOrder(): void {
   waiting.clear();
   running.clear();
   swept.clear();
+  atWork = turns.length = 0;
   for (const timer of retries) clearTimeout(timer);
   retries.clear();
 }
 
 /**
- * Has a large folder's dates looked at on another connection. False when there
- * is none to do it on: the list then has to wait.
+ * Has a large folder's dates looked at on another connection, `ms` from now at
+ * the earliest. False when there is none to do it on: the list then has to wait.
  */
-function learnLater(folder: Folder, ctx: Ctx): boolean {
+function learnLater(folder: Folder, ctx: Ctx, ms = 0): boolean {
   const { pool } = ctx;
   if (!pool) return false;
   const key = keyOf(folder);
   if (learning.has(key)) return true;
   const job: Job = { folder, ctx: { account: ctx.account, store: ctx.store, pool }, failures: 0 };
   learning.set(key, job);
-  enqueue(job);
+  if (ms > 0) enqueueIn(ms, job);
+  else enqueue(job);
   return true;
+}
+
+function enqueueIn(ms: number, job: Job): void {
+  const timer = setTimeout(() => {
+    retries.delete(timer);
+    enqueue(job);
+  }, ms);
+  timer.unref();
+  retries.add(timer);
 }
 
 function enqueue(job: Job): void {
@@ -338,7 +358,17 @@ function enqueue(job: Job): void {
     // The request that asked for the list has its mails still to read.
     await later(START_MS);
     // Between two folders the connection goes back to who waits for one.
-    for (let next = queue.pop(); next; next = queue.pop()) await work(next);
+    while (queue.length > 0) {
+      if (atWork >= AT_ONCE) await new Promise<void>((resolve) => turns.push(resolve));
+      else atWork++;
+      try {
+        await work(queue.pop()!);
+      } finally {
+        const next = turns.shift();
+        if (next) next();
+        else atWork--;
+      }
+    }
     waiting.delete(id);
     running.delete(id);
   })();
@@ -351,19 +381,23 @@ async function work(job: Job): Promise<void> {
     const isOrder = await learn(folder, ctx);
     learning.delete(key);
     // The lists given out so far weren't by date: clients have to ask again.
-    if (!isOrder) ctx.store.bumpState(ctx.account.id, "email");
+    if (!isOrder) void moveState(ctx);
   } catch (e) {
     job.failures++;
     const again = job.failures < TRIES;
     log.warn({ err: (e as Error).message, again }, "the dates of a folder couldn't be read");
     if (!again) return void learning.delete(key);
     // No client asks again by itself for a list whose state hasn't moved.
-    const timer = setTimeout(() => {
-      retries.delete(timer);
-      enqueue(job);
-    }, PAUSE_MS * 2 ** (job.failures - 1));
-    timer.unref();
-    retries.add(timer);
+    enqueueIn(PAUSE_MS * 2 ** (job.failures - 1), job);
+  }
+}
+
+async function moveState({ account, store }: Ctx): Promise<void> {
+  await requestsAnswered(account.id);
+  try {
+    store.bumpState(account.id, "email");
+  } catch (e) {
+    log.warn({ err: (e as Error).message }, "the state of an account couldn't be moved");
   }
 }
 

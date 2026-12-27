@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ImapPool } from "../../src/imap/pool.js";
 import { sortByArrival } from "../../src/imap/arrivalSort.js";
 import { INLINE_DATES, resetDateOrder } from "../../src/jmap/dateOrder.js";
+import { requestBegins } from "../../src/jmap/emailState.js";
 import { emailQuery, emailSet, resetFolderSearchCache } from "../../src/jmap/methods/email.js";
 import { resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
+import { encodeMailboxId } from "../../src/mapping/ids.js";
 import { fakeFolders } from "./fake-folders.js";
 
 const HOUR = 3_600_000;
@@ -191,6 +193,24 @@ describe("a server that sorts", () => {
     expect(sorts()).toBe(before + 2);
   });
 
+  it("is asked again by itself when it refused right after old mail was moved back, and the state moves then", async () => {
+    vi.useFakeTimers();
+    const f = inbox(20, SERVERS[0]![1]);
+    expect(await f.list({}, f.pooled)).toEqual(down(20));
+    f.server.refuseSort = true;
+    f.add("INBOX", "<101@test>", at(-1));
+    f.bump();
+    const { ids, queryState } = await f.query({}, f.pooled);
+    expect(f.numbers(ids)).toEqual([101, ...down(20)]);
+    f.server.refuseSort = false;
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect((await f.query({}, f.pooled)).queryState).toBe(queryState);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const again = await f.query({}, f.pooled);
+    expect(again.queryState).not.toBe(queryState);
+    expect(f.numbers(again.ids)).toEqual([...down(20), 101]);
+  });
+
   it("is asked for the dates when it refuses after a restart and the folder was out of order", async () => {
     const f = inbox(INLINE_DATES + 1, SERVERS[0]![1]);
     f.add("INBOX", "<9999@test>", at(-1));
@@ -234,6 +254,16 @@ describe("a server that sorts", () => {
     const f = inbox(5, SERVERS[0]![1]);
     answers(f, null);
     expect(await f.list({ filter: { inMailbox: f.box, notKeyword: "$seen" } })).toEqual([3, 0]);
+  });
+
+  it("counts as one that sorts when nothing matches", async () => {
+    const f = inbox(5, SERVERS[0]![1]);
+    f.folders.INBOX!.messages.forEach((m) => m.flags.add("\\Seen"));
+    for (let i = 0; i < 2; i++) {
+      f.bump();
+      expect(await f.list({ filter: { inMailbox: f.box, notKeyword: "$seen" } })).toEqual([]);
+    }
+    expect(f.calls).toEqual(["UID SORT RETURN", "UID SORT RETURN"]);
   });
 
   it("stops reading an answer at the first part that can't be right", async () => {
@@ -309,6 +339,65 @@ describe("reading a large folder in the background", () => {
     const again = await f.query({ limit: 1 }, { ...f.ctx, pool });
     expect(again.queryState).not.toBe(queryState);
     expect(f.numbers(again.ids)).toEqual([INLINE_DATES]);
+  });
+
+  it("moves the state when the requests from before are answered, or after half a minute", async () => {
+    vi.useFakeTimers();
+    for (const [ends, held] of [[true, 5000], [false, 29_000]] as const) {
+      resetDateOrder();
+      resetFolderSearchCache();
+      const f = large();
+      const answered = requestBegins(f.ctx.account.id);
+      const other = requestBegins(f.ctx.account.id + 1);
+      const state = () => f.ctx.store.getState(f.ctx.account.id, "email");
+      const before = state();
+      await f.query({ limit: 1 }, f.pooled);
+      await vi.advanceTimersByTimeAsync(held);
+      expect(f.calls).toContain("UID SORT RETURN");
+      expect(state()).toBe(before);
+      if (ends) answered();
+      // One that begins now has the right list.
+      const later = requestBegins(f.ctx.account.id);
+      await vi.advanceTimersByTimeAsync(ends ? 500 : 2000);
+      expect(state()).toBe(before + 1);
+      for (const done of [answered, other, later]) done();
+    }
+  });
+
+  it("looks at a session that had the folder open before as it is now", async () => {
+    const f = large();
+    // Opened before the old mail came in, and told of it with the NOOP only.
+    const old = f.folders.INBOX!.messages.pop()!;
+    await f.ctx.client.getMailboxLock("INBOX");
+    const client = Object.create(f.ctx.client, { noop: { value: async () => void f.folders.INBOX!.messages.push(old) } });
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(client) };
+    const { queryState } = await f.query({ limit: 1 }, { ...f.ctx, pool });
+    await soon(async () => expect((await f.query({ limit: 0 }, f.ctx)).queryState).not.toBe(queryState));
+  });
+
+  it("takes four folders at a time, whatever accounts they are of", async () => {
+    const f = large();
+    const { store, client } = f.ctx;
+    const next: (() => void)[] = [];
+    const seen: number[] = [];
+    const pool = { withConnection: async (a: { id: number }, _r: unknown, fn: (c: unknown) => unknown) => {
+      seen.push(a.id);
+      await new Promise<void>((resolve) => next.push(resolve));
+      return fn(client);
+    } };
+    for (let i = 0; i < 6; i++) {
+      const account = store.upsertAccount({ slug: `a${i}`, kind: "generic", host: "h", username: `u${i}`, vault: Buffer.from("v") });
+      const { id } = store.prep(`INSERT INTO mailbox(account_id, name, uidvalidity) VALUES(?, 'INBOX', 100) RETURNING id`).get(account.id) as { id: number };
+      await emailQuery({ accountId: String(account.id), filter: { inMailbox: encodeMailboxId({ accountIdx: account.id, mailboxIdx: id }) }, limit: 1 } as never, { account, store, client, pool } as never);
+    }
+    await soon(() => expect(seen).toHaveLength(4));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(seen).toHaveLength(4);
+    next[0]!();
+    await soon(() => expect(seen).toHaveLength(5));
+    next[1]!();
+    await soon(() => expect(seen).toHaveLength(6));
+    next.slice(2).forEach((go) => go());
   });
 
   it("takes one folder of an account at a time, the one asked for last first", async () => {
