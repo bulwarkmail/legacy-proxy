@@ -94,6 +94,8 @@ export interface Reason {
   code: ReasonCode;
   emails?: string[];
   limit?: number;
+  /** How many of `emails` count towards `limit`: those who never got an invitation to the event. */
+  counted?: number;
   /** Who has the message already. */
   told?: string[];
   /** For a client that doesn't know the code. In the middle of a sentence, as above. */
@@ -110,6 +112,8 @@ export function mergeReasons(reasons: Reason[]): Reason[] {
       continue;
     }
     const more = (r.emails ?? []).filter((e) => !same.emails?.includes(e));
+    // Somebody can count in both.
+    delete same.counted;
     if (more.length) same.emails = [...(same.emails ?? []), ...new Set(more)];
     if ((more.length || !r.emails) && !same.description.includes(r.description)) same.description += `; ${r.description}`;
   }
@@ -238,7 +242,7 @@ function takeShare(ctx: SchedulingCtx, emails: string[], to = emails): () => voi
   for (const [id, times] of accounts) if (!times.some((t) => now - t.at < HOUR_MS)) accounts.delete(id);
   const recent = (accounts.get(ctx.account.id) ?? []).filter((t) => now - t.at < HOUR_MS);
   const limit = ctx.invitationsPerHour ?? MAX_PER_HOUR;
-  if (recent.reduce((sum, t) => sum + t.n, n) > limit) throw refuse(`invitations go to at most ${limit} people in an hour; try again later`, "tooMany", { limit, emails: to });
+  if (recent.reduce((sum, t) => sum + t.n, n) > limit) throw refuse(`invitations go to at most ${limit} people in an hour; try again later`, "tooMany", { limit, emails: to, counted: n });
   const share = { at: now, n };
   accounts.set(ctx.account.id, [...recent, share]);
   return () => void accounts.set(ctx.account.id, (accounts.get(ctx.account.id) ?? []).filter((t) => t !== share));
@@ -285,8 +289,8 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
       }
       const { told } = delivery;
       if (told.length === 0 || !(e instanceof JmapError)) throw e;
-      const { code, emails, limit } = reasonOf(e);
-      throw refuse(`${e.message}; ${listed([...new Set(told)])} already got the message`, code, { ...(emails ? { emails } : {}), ...(limit ? { limit } : {}), told: [...new Set(told)] });
+      const { code, emails, limit, counted } = reasonOf(e);
+      throw refuse(`${e.message}; ${listed([...new Set(told)])} already got the message`, code, { ...(emails ? { emails } : {}), ...(limit ? { limit, counted } : {}), told: [...new Set(told)] });
     }
     if (delivery.raws.reduce((sum, r) => sum + r.length, 0) > MAX_HELD_BYTES) await fileInSent(delivery.raws.splice(0), ctx);
   }
