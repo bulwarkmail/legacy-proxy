@@ -1277,12 +1277,11 @@ export async function calendarEventParse(
  * - `notAnUpdate`: the part is no invitation to one meeting, or can't be
  *   compared, or the meeting is the user's own.
  */
-/** How long working out one copy may take, without what others had of that time. Nothing is stored then. */
-const MAX_TAKE_OVER_MS = 5000;
-
 type TakeOverOutcome = "updated" | "newer" | "current" | "otherDays" | "notFound" | "notFromOrganizer" | "notAnUpdate";
 // Of several copies with one UID, the answer that says most.
 const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current", "notAnUpdate", "notFromOrganizer", "notFound"];
+/** How long working out one copy may take, without what others had of that time. Nothing is stored then. */
+const MAX_TAKE_OVER_MS = 5000;
 
 interface TakeOverResponse {
   accountId: string;

@@ -249,6 +249,15 @@ describe("a series, where the calendar holds days of it", () => {
       expect(days()).not.toHaveProperty([WED]);
     });
 
+    it("one the organizer cancelled before doesn't come back with the next version", async () => {
+      const cancelled = [id("13"), ...day("13", "09", ...people("NEEDS-ACTION"), "STATUS:CANCELLED")];
+      expect(await open(file("REQUEST", cancelled))).toBe("updated");
+      expect(await open(next(4, [exdate]))).toBe("updated");
+      expect(kept()).toEqual([MON, EXCLUDED]);
+      expect(days()).not.toHaveProperty([WED]);
+      expect(stored("m1")!.match(/^RDATE.*/gm)).toHaveLength(1);
+    });
+
     it("they go when the series moves", async () => {
       expect(await open(next(2).replace("20270104T100000", "20270104T110000"))).toBe("updated");
       expect(days()).toEqual({});

@@ -162,8 +162,9 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
   if (takesMaster) {
     const days = sameTimes ? yield* keptDays(master!, zone) : new Map<string, boolean>();
     for (const [key, wasExcluded] of days) {
-      // Taken out by the guest, or by the organizer since.
-      const isOff = removed.has(key) || (gone.has(key) && !wasExcluded) || (out.has(key) && isCancelled(out.get(key)!));
+      // Taken out by the guest, or by the organizer since, with this version or one before it.
+      const day = out.get(key) ?? byKey.get(key);
+      const isOff = removed.has(key) || (gone.has(key) && !wasExcluded) || (!!day && isCancelled(day));
       if (isOff) days.delete(key);
     }
     for (const [key, v] of byKey) {
