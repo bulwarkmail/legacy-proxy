@@ -54,8 +54,8 @@ export interface ResponseEnvelope {
   sessionState: string;
 }
 
-/** Handlers are bound by the server; dispatch does not know their transport. */
-export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>) => Promise<unknown>>>;
+/** Handlers are bound by the server; dispatch does not know their transport. `using` is what the client says it understands. */
+export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>, using?: ReadonlySet<string>) => Promise<unknown>>>;
 
 export interface DispatchContext {
   methods: MethodTable;
@@ -260,7 +260,7 @@ async function runCall(
       throw unknownMethod(name);
     }
     checkObjectLimits(name, args, ctx);
-    const result = await runTraced(trace, () => handler(args));
+    const result = await runTraced(trace, () => handler(args, using));
     const ms = Date.now() - t0;
     // What was asked and where the time went, so a slow call names its cause.
     if (ms >= 250)

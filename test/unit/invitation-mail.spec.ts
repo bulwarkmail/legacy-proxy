@@ -252,6 +252,15 @@ describe("a mail that can't be sent", () => {
     expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(CARA));
   });
 
+  it("doesn't claim that a message went out when the server took it for nobody", async () => {
+    await create(meeting([BEN]));
+    servers.refuse.set(BEN, "550 Unrouteable address");
+    servers.putFails = 503;
+    expect((await update(withGuests([]))).notUpdated![idOf("m1")]!.description).not.toContain("went out");
+    servers.putFails = null;
+    expect((await update(withGuests([]))).notTold![idOf("m1")]).toContain(BEN);
+  });
+
   it("says so for an answer, which stays as it was", async () => {
     keep("m1", invited());
     servers.refuse.set("olga@other.example", "554 5.7.1 rejected");

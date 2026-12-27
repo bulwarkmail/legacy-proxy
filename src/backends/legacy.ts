@@ -68,6 +68,7 @@ import { threadGet, threadChanges } from "../jmap/methods/threads.js";
 import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.js";
 import { resolveProvider } from "../auth/providers.js";
 import { storedLogin } from "../auth/storedLogin.js";
+import { INVITATION_UPDATES_CAPABILITY } from "../jmap/capabilities.js";
 import type { MethodTable } from "../jmap/router.js";
 
 export interface LegacyContext {
@@ -76,6 +77,8 @@ export interface LegacyContext {
   store: Store;
   account: AccountRow;
   dispatcher: PushDispatcher;
+  /** The capabilities the client names in the request. */
+  using?: ReadonlySet<string>;
 }
 
 type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<unknown>;
@@ -208,7 +211,8 @@ function makeMethodTable(): Record<string, Handler> {
     "CalendarEvent/get": async (a, c) => calendarEventGet(a as never, await calendarCtx(c)),
     "Calendar/set": async (a, c) => calendarSet(a as never, await calendarCtx(c)),
     "CalendarEvent/changes": async (a, c) => calendarEventChanges(a as never, await calendarCtx(c)),
-    "CalendarEvent/set": async (a, c) => calendarEventSet(a as never, await calendarCtx(c)),
+    "CalendarEvent/set": async (a, c) =>
+      calendarEventSet(a as never, { ...(await calendarCtx(c)), explainsRefusals: c.using?.has(INVITATION_UPDATES_CAPABILITY) }),
     "CalendarEvent/parse": async (a, c) =>
       calendarEventParse(a as never, { account: c.account, store: c.store, pool: c.pool }),
     "CalendarEvent/takeOver": async (a, c) => calendarEventTakeOver(a as never, { ...(await calendarCtx(c)), store: c.store, pool: c.pool }),
@@ -327,6 +331,6 @@ const TABLE = makeMethodTable();
 /** Bind the legacy transports to the authenticated account for one request. */
 export function makeLegacyMethods(ctx: LegacyContext): MethodTable {
   return Object.fromEntries(
-    Object.entries(TABLE).map(([name, handler]) => [name, (args: Record<string, unknown>) => handler(args, ctx)]),
+    Object.entries(TABLE).map(([name, handler]) => [name, (args: Record<string, unknown>, using?: ReadonlySet<string>) => handler(args, { ...ctx, using })]),
   );
 }

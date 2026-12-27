@@ -361,6 +361,8 @@ CREATE TABLE IF NOT EXISTS invitation_mail (
   -- isn't saved. saved: both. past: something newer was sent since.
   state       TEXT    NOT NULL,
   at          INTEGER NOT NULL,
+  -- Hashes of the addresses the server didn't take it for.
+  missed      TEXT,
   PRIMARY KEY (account_id, key)
 );
 
@@ -403,6 +405,7 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "identity_settings", column: "bcc", definition: "TEXT" },
   { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
+  { table: "invitation_mail", column: "missed", definition: "TEXT" },
 ];
 
 /** Logged once by a start that rewrote values an earlier version stored, with their counts. */
@@ -461,6 +464,13 @@ export class Store {
   private stmts = new Map<string, Statement>();
 
   /**
+   * A random id of this data folder, made once. It goes with the accounts in a
+   * backup, and a new folder, which numbers its accounts from 1 again, gets
+   * another one.
+   */
+  readonly installationId: string;
+
+  /**
    * Opens `proxy.db` in `dataDir`. With `vaultKey` (the server passes it) the
    * sealed credentials are checked against the key first: a key that doesn't
    * open them throws {@link VaultKeyMismatch} before any row is changed, and
@@ -486,6 +496,9 @@ export class Store {
         }
       }
       if (vaultKey) this.prepareSealedValues(vaultKey, file);
+      // Of two proxies that start on a new folder at once, the second takes the first one's.
+      this.db.prepare(`INSERT OR IGNORE INTO meta(key, value) VALUES('installation_id', ?)`).run(crypto.randomUUID());
+      this.installationId = this.meta("installation_id")!;
     } catch (e) {
       this.db.close();
       throw e;
@@ -1415,9 +1428,17 @@ export class Store {
     return again ? null : this.invitationMail(accountId, key) ?? null;
   }
 
-  /** The server took the message. */
-  invitationSent(accountId: number, key: string, now = Date.now()): void {
-    this.prep(`UPDATE invitation_mail SET state = 'sent', at = ? WHERE account_id = ? AND key = ?`).run(now, accountId, key);
+  /** The server took the message, but not for `missed`. */
+  invitationSent(accountId: number, key: string, missed: string[] = [], now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'sent', missed = ?, at = ? WHERE account_id = ? AND key = ?`)
+      .run(missed.length ? missed.map((e) => Store.shortHash(e.toLowerCase())).join(" ") : null, now, accountId, key);
+  }
+
+  /** Whom of `emails` the server didn't take the message for. */
+  missedInvitation(accountId: number, key: string, emails: string[]): string[] {
+    const row = this.prep(`SELECT missed FROM invitation_mail WHERE account_id = ? AND key = ?`).get(accountId, key) as { missed: string | null } | undefined;
+    const missed = new Set(row?.missed?.split(" "));
+    return emails.filter((e) => missed.has(Store.shortHash(e.toLowerCase())));
   }
 
   /** The change the event's messages were about is saved, or was saved without them. */
@@ -1435,7 +1456,8 @@ export class Store {
     const kept = new Set(keep);
     const rows = this.prep(`SELECT key, method FROM invitation_mail WHERE account_id = ? AND uid = ? AND state <> 'past'`).all(accountId, uid) as { key: string; method: string }[];
     for (const { key, method } of rows) {
-      if (kept.has(key)) continue;
+      // What went to those an earlier try missed belongs to the same message.
+      if (kept.has(key.replace(/^(?:rest )+/, ""))) continue;
       if (method !== "CANCEL") this.dropInvitationMail(accountId, key);
       else this.prep(`UPDATE OR REPLACE invitation_mail SET state = 'past', key = ? WHERE account_id = ? AND key = ?`).run(`past ${key}`, accountId, key);
     }
