@@ -279,6 +279,19 @@ describe("the admin API", () => {
     expect((await raw(JSON.stringify({ domains: ["x".repeat(70_000)] }))).json().error.code).toBe("too_large");
   });
 
+  it("keeps who sends invitations when a program that doesn't know the setting saves the server", async () => {
+    const caldav = { host: "127.0.0.1", port: 5232, security: "none" };
+    const saved = async (id: string, cal: object) => (await api("PUT", `/servers/${id}`, { ...server(["invitations.test"]), caldav: cal })).json().caldav.invitations;
+    const { id } = (await api("POST", "/servers", { ...server(["invitations.test"]), caldav: { ...caldav, invitations: "server" } })).json();
+    expect(await saved(id, { ...caldav, port: 5233 })).toBe("server");
+    const listed = (await api("GET", "/servers")).json().servers as { id: string; caldav: { invitations?: string } }[];
+    expect(listed.find((s) => s.id === id)?.caldav.invitations).toBe("server");
+    expect(await saved(id, { ...caldav, host: "127.0.0.2" })).toBeUndefined();
+    expect(await saved(id, { ...caldav, invitations: "proxy" })).toBe("proxy");
+    expect(await saved(id, { ...caldav, invitations: "auto" })).toBeUndefined();
+    expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
+  });
+
   it("saves without an admin password in between, and can't touch that password", async () => {
     const saved = await api("POST", "/servers", server(["test.local"]));
     expect(saved.statusCode).toBe(201);

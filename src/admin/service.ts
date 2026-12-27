@@ -198,9 +198,13 @@ export class AdminService {
   async replace(id: string, raw: unknown): Promise<MailServer & { signedOut: number }> {
     this.saved(id);
     const server = await this.checked(raw);
+    // A program that doesn't know the setting leaves it out, and mustn't reset it that way.
+    const saysWho = !server.caldav || "invitations" in (raw as { caldav: object }).caldav;
     const signedOut = this.save((servers) => {
       if (!Object.hasOwn(servers, id)) throw new ApiError(404, "not_found");
       this.assertFree(server, servers, id);
+      const before = fromProvider(id, servers[id]!, []).caldav;
+      if (!saysWho && before?.invitations && before.host === server.caldav!.host) server.caldav!.invitations = before.invitations;
       return { ...servers, [id]: toProvider(server) };
     }).get(id);
     log.info({ server: id, signedOut: signedOut ?? 0 }, "mail server changed");
