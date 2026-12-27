@@ -14,7 +14,7 @@ import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeEmailId } from "../../mapping/ids.js";
 import { decodeEmailState, encodeEmailState } from "../../state/states.js";
 import { accountNotFound, cannotCalculateChanges } from "../errors.js";
-import { withMailbox } from "../../imap/client.js";
+import { FolderReader } from "../../imap/readFolder.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { listMailboxes, liveMailboxStatus, mailboxesListedAt, type LiveMailboxStatus } from "./mailbox.js";
 import { parseHeaderBlock, computeThreadIdFromHeaders } from "../../imap/headers.js";
@@ -65,6 +65,8 @@ interface CachedIndex {
 
 const indexCache = new Map<number, CachedIndex>();
 const INDEX_TTL_MS = 5_000;
+/** How many folders in a row may fail before a build does. */
+const MAX_UNREAD_FOLDERS = 3;
 // A build that follows another caller's LIST this closely takes its answer.
 const LIST_REUSE_MS = 2_000;
 const inflight = new Map<number, Promise<ThreadIndex>>();
@@ -337,8 +339,8 @@ async function rebuildThreadIndex(
   // Long scans ride the bulk connection so they don't queue behind (or hold
   // up) interactive method calls sharing the request-path connection. The
   // lease is held for the whole scan and returned however this exits.
-  const lease = ctx.pool ? await ctx.pool.acquire(ctx.account, "bulk") : null;
-  const client = lease ? lease.client : ctx.client;
+  const reader = new FolderReader(ctx, ctx.pool ? null : ctx.client);
+  let unread = 0;
   try {
 
     // A fresh LIST reports every folder's UIDVALIDITY, UIDNEXT and count in one
@@ -346,7 +348,7 @@ async function rebuildThreadIndex(
     // Before, each build SELECTed every non-empty folder, and on Gmail, where
     // every label is a folder, that alone took tens of seconds.
     const reuse = sinceList && Date.now() - mailboxesListedAt(ctx.account.id) < LIST_REUSE_MS;
-    const all = await listMailboxes(client, ctx.account, ctx.store, reuse ? { matchEmailState: true } : { force: true });
+    const all = await listMailboxes(await reader.client(), ctx.account, ctx.store, reuse ? { matchEmailState: true } : { force: true });
     const builtAt = Date.now();
     const rows = ctx.store
       .prep(`SELECT id, name, uidvalidity FROM mailbox WHERE account_id = ?`)
@@ -362,36 +364,45 @@ async function rebuildThreadIndex(
       if (m.totalEmails === 0 && (scan?.messages ?? 0) === 0) continue;
       // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
-      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) continue;
-      try {
-        await withMailbox(client, row.name, async () => {
-          await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
-          if (wantFlags) {
-            const mb = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
-            const uidvalidity = Number(
-              (mb as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
-            );
-            const exists = Number((mb as { exists?: number } | null)?.exists ?? 0);
-            if (exists > 0) {
-              for await (const msg of client.fetch("1:*", { uid: true, flags: true }, { uid: true })) {
-                if (msg.uid == null) continue;
-                const eid = encodeEmailId({
-                  accountIdx: ctx.account.id,
-                  mailboxIdx,
-                  uidvalidity,
-                  uid: msg.uid,
-                });
-                flagsByEmail.set(eid, msg.flags ? new Set(msg.flags) : new Set());
-              }
+      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) {
+        // The server has just told its status, so it's there.
+        unread = 0;
+        continue;
+      }
+      const scanFolder = async (client: ImapFlow): Promise<true> => {
+        await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
+        if (wantFlags) {
+          const mb = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+          const uidvalidity = Number(
+            (mb as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
+          );
+          const exists = Number((mb as { exists?: number } | null)?.exists ?? 0);
+          if (exists > 0) {
+            for await (const msg of client.fetch("1:*", { uid: true, flags: true }, { uid: true })) {
+              if (msg.uid == null) continue;
+              const eid = encodeEmailId({
+                accountIdx: ctx.account.id,
+                mailboxIdx,
+                uidvalidity,
+                uid: msg.uid,
+              });
+              flagsByEmail.set(eid, msg.flags ? new Set(msg.flags) : new Set());
             }
           }
-        });
+        }
+        return true;
+      };
+      try {
+        // Not done for a folder the server won't open, which is left out.
+        if (await reader.read(row.name, scanFolder)) unread = 0;
       } catch (e) {
-        // Skip folders we can't open; the index just won't include them.
-        log.warn(
-          { mailbox: row.name, err: (e as Error).message },
-          "thread scan: skipping mailbox",
-        );
+        // A filter by the flags of a conversation would take the missing ones
+        // for unset. The index does without this folder's new mail: it has
+        // what was read before, and as the scan isn't noted as done, the next
+        // build reads the folder again. Several folders in a row are the
+        // server's trouble, not theirs.
+        if (wantFlags || ++unread >= MAX_UNREAD_FOLDERS) throw e;
+        log.warn({ mailbox: row.name }, "thread scan: a folder couldn't be read; its new mail is missing");
       }
     }
 
@@ -425,7 +436,7 @@ async function rebuildThreadIndex(
     });
     return index;
   } finally {
-    lease?.release();
+    reader.release();
   }
 }
 

@@ -102,6 +102,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
 
   const client = {
     capabilities: caps,
+    enabled: new Set<string>(),
     get mailbox() {
       return mailbox;
     },

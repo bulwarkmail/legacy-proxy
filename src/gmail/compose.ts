@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { simpleParser } from "mailparser";
 import { buildRfc822, isDraftText, isReservedHeader, type JmapEmailCreate, type BodyStructurePart } from "../mapping/buildMime.js";
+import { withMailLineEnds } from "../mapping/lineEnds.js";
 import { JmapError } from "../jmap/errors.js";
 import { SIDE_RESPONSES, type MethodTable } from "../jmap/router.js";
 import { GmailNotSent, type GmailApi } from "./api.js";
@@ -1018,15 +1019,15 @@ export class GmailCompose {
         // receivedAt is accepted for compatibility; Gmail orders imported mail by its Date header.
         const labelIds = await this.importLabels(p, tag);
         if (typeof p.blobId !== "string") fail("blobNotFound", "Missing MIME blob");
-        const data = await this.c.download(p.blobId as string);
-        if (!data.body.length || data.body.length > MAX_RAW) fail("tooLarge", "MIME import exceeds limit");
+        const raw = withMailLineEnds((await this.c.download(p.blobId as string)).body);
+        if (!raw.length || raw.length > MAX_RAW) fail("tooLarge", "MIME import exceeds limit");
         if (labelIds) {
-          created[key] = await this.importRaw(data.body, labelIds, tag);
+          created[key] = await this.importRaw(raw, labelIds, tag);
           continue;
         }
         if (!(await this.c.enabled())) fail("accountReadOnly", "Composition disabled");
-        await this.recipients(data.body, await this.senders());
-        created[key] = await this.createRaw(data.body);
+        await this.recipients(raw, await this.senders());
+        created[key] = await this.createRaw(raw);
       } catch (e) {
         notCreated[key] = e instanceof JmapError ? e.toMethodError() : { type: "invalidEmail" };
       }

@@ -51,7 +51,7 @@ export function useSubmitHarness(): void {
           buf = buf.subarray(nl + 2);
           smtpLines.push(line);
           const cmd = line.split(" ")[0]!.toUpperCase();
-          if (cmd === "EHLO") sock.write("250-test\r\n250-SMTPUTF8\r\n250 AUTH PLAIN LOGIN\r\n");
+          if (cmd === "EHLO") sock.write("250-test\r\n250-SMTPUTF8\r\n250-8BITMIME\r\n250 AUTH PLAIN LOGIN\r\n");
           else if (cmd === "AUTH") sock.write("235 ok\r\n");
           else if (cmd === "DATA") {
             data = true;

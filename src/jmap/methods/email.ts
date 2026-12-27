@@ -12,6 +12,8 @@ import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailbo
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
 import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
+import { withMailLineEnds } from "../../mapping/lineEnds.js";
+import { readFolder } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -691,11 +693,14 @@ async function postFilterByHasAttachment(
       missingUids.push(uid);
     }
     if (missingUids.length === 0) continue;
-    try {
-      await withMailbox(ctx.client, row.name, async () => {
+    // The candidates of a folder the server won't open fall out of the filter.
+    await readFolder(
+      ctx,
+      row.name,
+      async (client) => {
         const upserts: EmailCacheUpsert[] = [];
         const judged = new Set<number>();
-        for await (const msg of fetchByUid(ctx.client, missingUids, { uid: true, bodyStructure: true })) {
+        for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
           const uid = Number(msg.uid);
           const eid = uidByEid.get(uid);
           // A FLAGS-only FETCH pushed mid-command has no structure to judge by.
@@ -714,10 +719,9 @@ async function postFilterByHasAttachment(
         ctx.store.upsertEmailCacheRows(upserts);
         // Email/get lists one whose structure can't be read as a message without attachments.
         if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
-      });
-    } catch {
-      // Skip folders we can't open; their candidates fall out of the filter.
-    }
+      },
+      ctx.client,
+    );
   }
   return ids.filter((id) => keep.has(id));
 }
@@ -940,13 +944,11 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
-  const scanFolder = async (idx: number, row: MboxRow, client: ImapFlow): Promise<SortableHit[]> => {
-    const found: SortableHit[] = [];
-    const wasOpen = isOpen(client, row.name);
+  const scanFolder = async (idx: number, row: MboxRow): Promise<SortableHit[]> => {
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
-    await withMailbox(client, row.name, async () => {
+    const scan = async (client: ImapFlow, wasOpen: boolean): Promise<SortableHit[]> => {
       const status =
         client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
       const uidvalidity = Number(
@@ -959,7 +961,7 @@ async function emailQueryAccountWideFull(
       const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, () => searchUids(client, imapFilter), wasOpen, (found) => {
         if (liveBefore && liveBefore.uidValidity === uidvalidity) rememberFolderSearch(cacheKey, liveBefore, found);
       });
-      if (uids.length === 0) return;
+      if (uids.length === 0) return [];
 
       // Cross-folder merge needs receivedAt for every hit. Prefer the
       // cached internaldate (populated by the thread scan and Email/get) —
@@ -999,45 +1001,28 @@ async function emailQueryAccountWideFull(
           ctx.store.upsertEmailCacheRows(upserts);
         }
       }
-      for (const uid of uids) {
-        const m2 = meta.get(uid);
-        found.push({ mailboxIdx: idx, uidvalidity, uid, ...m2 });
-      }
-    });
-    return found;
+      return uids.map((uid) => ({ mailboxIdx: idx, uidvalidity, uid, ...meta.get(uid) }));
+    };
+    // Unit-test contexts are built without a pool; fall back to the
+    // request's own connection, which reproduces the old serial walk.
+    return (await readFolder(ctx, row.name, scan, ctx.pool ? null : ctx.client)) ?? [];
   };
 
-  let answered = 0;
-  let refused: JmapError | null = null;
+  // A folder that can't be read fails the query: without it the answer would
+  // look complete. Only one the server won't open is left out, such as one
+  // deleted since the LIST or one whose files are broken.
+  let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
+    if (failed) return [];
     const cached = fromCache(t.idx, t.row);
-    if (cached) {
-      answered++;
-      return cached;
-    }
+    if (cached) return cached;
     try {
-      // Unit-test contexts are built without a pool; fall back to the
-      // request's own connection, which reproduces the old serial walk.
-      const found = ctx.pool
-        ? await ctx.pool.withConnection(ctx.account, "bulk", (client) => scanFolder(t.idx, t.row, client))
-        : await scanFolder(t.idx, t.row, ctx.client);
-      answered++;
-      return found;
+      return await scanFolder(t.idx, t.row);
     } catch (e) {
-      if (e instanceof JmapError && e.type === "serverUnavailable") refused = e;
-      // A folder can disappear between LIST and SELECT (concurrent mutation),
-      // and the DB may carry rows for folders the server no longer reports.
-      // Skip rather than fail the whole query - pinned-mailbox queries still
-      // surface mailbox errors loudly.
-      log.warn(
-        { mailbox: t.row.name, err: (e as Error).message },
-        "account-wide Email/query: skipping mailbox",
-      );
-      return [] as SortableHit[];
+      failed = true;
+      throw e;
     }
   });
-  // With no folder searched there is no result, not an empty one.
-  if (refused && answered === 0) throw refused;
   const hits: SortableHit[] = perFolder.flat();
 
   const effectiveSort: SortSpec[] = sort.length
@@ -1912,7 +1897,15 @@ async function appendMessage(
   flags: string[],
   idate: Date | undefined,
 ): Promise<string> {
-  const res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  let res;
+  try {
+    res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  } catch (e) {
+    // Why it was refused says what to do about it: a quota, a size, a mail with NUL bytes.
+    const { responseStatus, responseText } = e as { responseStatus?: string; responseText?: string };
+    if (responseStatus !== "NO" || !responseText) throw e;
+    throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
+  }
   if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
@@ -2344,12 +2337,13 @@ async function applyEmailImport(
     }
   }
   const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
-  const emailId = await appendMessage(ctx, target, upload.body, flags, idate);
+  const raw = withMailLineEnds(upload.body);
+  const emailId = await appendMessage(ctx, target, raw, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
     threadId: emailId,
-    size: upload.body.length,
+    size: raw.length,
   };
 }
 

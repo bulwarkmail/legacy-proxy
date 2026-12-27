@@ -6,6 +6,7 @@ import { connectHost } from "../auth/discovery.js";
 import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
+import { has8bit } from "../mapping/lineEnds.js";
 
 export interface SubmitResult {
   messageId: string;
@@ -28,7 +29,9 @@ export async function submit(opts: {
   const transport = await smtpTransport(provider, creds);
   const info = await transport.sendMail({
     raw,
-    envelope: { from: envelopeFrom, to: rcptTo },
+    // Bytes above 127 only go to a server that takes them (RFC 6152) when the
+    // envelope announces them. nodemailer does where the server offers it.
+    envelope: { from: envelopeFrom, to: rcptTo, ...(has8bit(raw) ? { use8BitMime: true } : {}) },
   });
   // Missing in the type package.
   const { rejectedErrors } = info as { rejectedErrors?: { response?: string }[] };
