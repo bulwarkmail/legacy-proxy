@@ -258,14 +258,15 @@ async function resolveEnvelope(
 
 /** The same mailbox, matching local part and domain case-insensitively and across IDN forms. */
 export function sameMailbox(a: string, b: string): boolean {
-  const split = (s: string): [string, string] => {
-    const at = s.lastIndexOf("@");
-    return [s.slice(0, at), s.slice(at + 1)];
-  };
-  const domain = (d: string) => domainToASCII(d.toLowerCase()) || d.toLowerCase();
-  const [la, da] = split(a);
-  const [lb, db] = split(b);
-  return la.toLowerCase() === lb.toLowerCase() && domain(da) === domain(db);
+  return mailboxKey(a) === mailboxKey(b);
+}
+
+/** The same text for all ways to write one mailbox. */
+export function mailboxKey(email: string): string {
+  const lower = email.toLowerCase();
+  const at = lower.lastIndexOf("@");
+  const domain = lower.slice(at + 1);
+  return `${lower.slice(0, at)}@${/^[a-z0-9.-]*$/.test(domain) ? domain : domainToASCII(domain) || domain}`;
 }
 
 /**

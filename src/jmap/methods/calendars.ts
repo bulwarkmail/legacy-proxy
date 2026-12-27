@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
-import { inSlices, TookTooLong } from "../../util/slices.js";
+import { inSlices, inTurn, TookTooLong, type Steps } from "../../util/slices.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
@@ -20,11 +20,11 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, type Person, type StoredEvent } from "../../caldav/itip.js";
 import { accountTurns } from "../../sieve/turns.js";
-import { deliver, earlierTry, fileInSent, isMine, listed, mergeReasons, planFor, reasonOf, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
-import { sameMailbox } from "./submission.js";
+import { deliver, earlierTry, fileInSent, listed, mergeReasons, planFor, reasonOf, senderTest, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
+import { mailboxKey, sameMailbox } from "./submission.js";
 import { mailHeadersOf, readBlob } from "../blobs.js";
 import { isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
-import { isUsable, MAX_SEQUENCE, takeOver } from "../../caldav/takeOver.js";
+import { isUsable, MAX_SEQUENCE, takeOver, takeOverLimits } from "../../caldav/takeOver.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 
 export interface CalendarCtx {
@@ -707,19 +707,28 @@ const hash = (...parts: unknown[]) => crypto.createHash("sha256").update(JSON.st
  * user's own addresses are left out: one who was invited through a list, or
  * got it forwarded, is added as a guest on the way.
  */
-function saysOf(ev: JsEvent, ctx: { account: AccountRow; store: Store }): string {
-  const others = everybody(ev).map((p) => p.email.toLowerCase()).filter((email) => !isMine(ctx, email));
+const saysOf = (ev: JsEvent, ctx: { account: AccountRow; store: Store }): Promise<string> => inSlices(saysSteps(ev, ctx));
+
+function* saysSteps(ev: JsEvent, ctx: { account: AccountRow; store: Store }): Steps<string> {
+  const isMine = senderTest(ctx);
+  const others: string[] = [];
+  for (const [i, p] of everybody(ev).entries()) {
+    if (i % 200 === 199) yield;
+    if (!isMine(p.email)) others.push(p.email.toLowerCase());
+  }
+  yield;
   return hash(organizerOf(ev)?.email.toLowerCase(), String(ev.title ?? ""), String(ev.start ?? "").slice(0, 19), [...new Set(others)].sort());
 }
 
-function rememberInvitation(ev: JsEvent, ctx: { account: AccountRow; store: Store }): void {
-  if (ev.method !== "request" || !organizerOf(ev) || typeof ev.uid !== "string" || typeof ev.recurrenceId === "string") return;
+async function rememberInvitation(ev: JsEvent, ctx: { account: AccountRow; store: Store }): Promise<void> {
+  if (ev.method !== "request" || typeof ev.uid !== "string" || typeof ev.recurrenceId === "string" || !(await inTurn(() => organizerOf(ev)))) return;
   const sequence = Number(ev.sequence) || 0;
   if (sequence < 0 || sequence > MAX_SEQUENCE) return;
   const key = hash(ctx.account.id, ev.uid);
+  const says = await saysOf(ev, ctx);
   const versions = readInvitations.get(key) ?? [];
   readInvitations.delete(key);
-  readInvitations.set(key, [...versions, { says: saysOf(ev, ctx), sequence, updated: (ev.updated as string | null) ?? null }].slice(-MAX_READ_VERSIONS));
+  readInvitations.set(key, [...versions, { says, sequence, updated: (ev.updated as string | null) ?? null }].slice(-MAX_READ_VERSIONS));
   for (const k of readInvitations.keys()) {
     if (readInvitations.size <= MAX_READ_INVITATIONS) break;
     readInvitations.delete(k);
@@ -731,8 +740,8 @@ function rememberInvitation(ev: JsEvent, ctx: { account: AccountRow; store: Stor
  * from. When several mails say the same, the lowest, so that none of them can
  * make the organizer's next version look old.
  */
-function versionRead(ev: JsEvent, ctx: { account: AccountRow; store: Store }): { sequence: number; updated: string | null } | null {
-  const says = saysOf(ev, ctx);
+async function versionRead(ev: JsEvent, ctx: { account: AccountRow; store: Store }): Promise<{ sequence: number; updated: string | null } | null> {
+  const says = await saysOf(ev, ctx);
   const versions = (readInvitations.get(hash(ctx.account.id, ev.uid)) ?? []).filter((v) => v.says === says);
   versions.sort((a, b) => a.sequence - b.sequence || (a.updated ?? "").localeCompare(b.updated ?? ""));
   const lowest = versions[0];
@@ -783,12 +792,26 @@ class Scheduling {
   }
 
   private isSender(email: string): boolean {
-    return !!this.ctx.store && isMine({ account: this.ctx.account, store: this.ctx.store }, email);
+    return !!this.ctx.store && senderTest({ account: this.ctx.account, store: this.ctx.store })(email);
   }
 
   /** Whether `email` is one of the user's, for sending or on the calendar server. */
   async isOwn(email: string): Promise<boolean> {
     return this.isSender(email) || this.isAlias(email);
+  }
+
+  /** Those of `people` who are the user, in lower case. */
+  async ownAmong(people: Person[]): Promise<Set<string>> {
+    const aliases = new Set(((await this.addresses()) ?? []).map(mailboxKey));
+    const isSender = this.ctx.store ? senderTest({ account: this.ctx.account, store: this.ctx.store }) : () => false;
+    return inSlices((function* () {
+      const own = new Set<string>();
+      for (const [i, p] of people.entries()) {
+        if (i % 200 === 199) yield;
+        if (isSender(p.email) || aliases.has(mailboxKey(p.email))) own.add(p.email.toLowerCase());
+      }
+      return own;
+    })());
   }
 
   async isAlias(email: string): Promise<boolean> {
@@ -1006,7 +1029,7 @@ export async function calendarEventSet(
         endedSeries.delete(ctx.account.id);
       }
       const guestCopy = await scheduling.isGuestCopy(event);
-      if (guestCopy && ev.sequence === undefined && ctx.store) Object.assign(event, versionRead(event, { account: ctx.account, store: ctx.store }));
+      if (guestCopy && ev.sequence === undefined && ctx.store) Object.assign(event, await versionRead(event, { account: ctx.account, store: ctx.store }));
       // Guests who were told that a meeting is off take an invitation with its UID only when it is newer.
       const off = guestCopy ? null : ctx.store?.cancelledSequence(ctx.account.id, String(event.uid)) ?? null;
       if (off !== null && off >= Number(event.sequence)) event.sequence = off + 1;
@@ -1246,7 +1269,7 @@ export async function calendarEventParse(
       continue;
     }
     const ics = blob.body.toString("utf8");
-    if (!blobId.startsWith("U") && hasMoreEntriesThan(ics, MAX_INVITATION_ENTRIES)) {
+    if (!blobId.startsWith("U") && (await inTurn(() => hasMoreEntriesThan(ics, MAX_INVITATION_ENTRIES)))) {
       notParsable.push(blobId);
       continue;
     }
@@ -1256,7 +1279,7 @@ export async function calendarEventParse(
     } catch (e) {
       log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
     }
-    if (!blobId.startsWith("U")) for (const ev of events.slice(0, 50)) rememberInvitation(ev, ctx);
+    if (!blobId.startsWith("U")) for (const ev of events.slice(0, 50)) await rememberInvitation(ev, ctx);
     if (events.length) parsed[blobId] = events;
     else notParsable.push(blobId);
   }
@@ -1280,8 +1303,6 @@ export async function calendarEventParse(
 type TakeOverOutcome = "updated" | "newer" | "current" | "otherDays" | "notFound" | "notFromOrganizer" | "notAnUpdate";
 // Of several copies with one UID, the answer that says most.
 const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current", "notAnUpdate", "notFromOrganizer", "notFound"];
-/** How long working out one copy may take, without what others had of that time. Nothing is stored then. */
-const MAX_TAKE_OVER_MS = 5000;
 
 interface TakeOverResponse {
   accountId: string;
@@ -1330,12 +1351,13 @@ export async function calendarEventTakeOver(
   });
 
   const text = blob.body.toString("utf8");
-  if (blob.body.length > MAX_PARSE_BYTES || hasMoreEntriesThan(text, MAX_INVITATION_ENTRIES)) return answer("notAnUpdate");
+  if (blob.body.length > MAX_PARSE_BYTES || (await inTurn(() => hasMoreEntriesThan(text, MAX_INVITATION_ENTRIES)))) return answer("notAnUpdate");
   const sent = await icalToEventsInSlices(text);
   const sentTree = await componentsInSlices(text);
   const uid = sent[0]?.uid;
-  const named = sent[0] && organizerOf(sent[0]);
-  if (!uid || !named || !isUsable(sentTree) || sent.some((e) => e.method !== "request" || e.uid !== uid || !sameMailbox(organizerOf(e)?.email ?? "", named.email))) {
+  const named = sent[0] && (await inTurn(() => organizerOf(sent[0]!)));
+  if (!uid || !named || !(await inTurn(() => isUsable(sentTree)))) return answer("notAnUpdate");
+  if (await inTurn(() => sent.some((e) => e.method !== "request" || e.uid !== uid || !sameMailbox(organizerOf(e)?.email ?? "", named.email)))) {
     return answer("notAnUpdate");
   }
   if (!sender) return answer("notFromOrganizer");
@@ -1350,15 +1372,14 @@ export async function calendarEventTakeOver(
     const run = async (): Promise<TakeOverOutcome> => {
       const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
       const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
-      const organizer = event && organizerOf(event);
+      const organizer = event && (await inTurn(() => organizerOf(event)));
       if (!res || !event || !organizer) return "notFromOrganizer";
       const sentBy = Object.values((event.participants ?? {}) as Record<string, { roles?: { owner?: boolean }; sentBy?: string }>).find((p) => p.roles?.owner)?.sentBy;
       if (!sameMailbox(organizer.email, named.email) || ![organizer.email, ...(sentBy ? [sentBy] : [])].some((a) => sameMailbox(a, sender))) return "notFromOrganizer";
       if (await scheduling.isOwn(organizer.email)) return "notAnUpdate";
-      const mine = new Set<string>();
-      for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
+      const mine = await scheduling.ownAmong(await inTurn(() => everybody(event)));
       const tree = await componentsInSlices(res.data);
-      const result = await inSlices(takeOver(tree, sentTree, mine, args.addDays === true), MAX_TAKE_OVER_MS).catch((e: unknown) => {
+      const result = await inSlices(takeOver(tree, sentTree, mine, args.addDays === true), takeOverLimits.maxMs).catch((e: unknown) => {
         throw e instanceof TookTooLong ? new JmapError("serverFail", "the series has too many days and rules to be worked out") : e;
       });
       if (typeof result === "string") return result;
@@ -1375,7 +1396,7 @@ export async function calendarEventTakeOver(
       failed ??= { error: e };
     }
   }
-  if (failed && !found.has("updated")) throw failed.error;
+  if (failed && !found.has("updated") && !found.has("newer")) throw failed.error;
   const outcome = OUTCOMES.find((o) => found.has(o)) ?? "notFound";
   return answer(outcome, found.get(outcome));
 }

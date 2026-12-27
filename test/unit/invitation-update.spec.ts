@@ -2,7 +2,8 @@
 // mail, over the copy in a guest's calendar. Only the organizer of the stored
 // event can change it, and what is the guest's own stays.
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { takeOverLimits } from "../../src/caldav/takeOver.js";
 import { icalToEvents } from "../../src/caldav/ical.js";
 import { calendarEventParse, calendarEventSet, calendarEventTakeOver } from "../../src/jmap/methods/calendars.js";
 import { account, ctx, guest, idOf, inbox, keep, mailPart, mails, ME, puts, read, servers, set, store, stored, useInvitationHarness } from "./invitation-harness.js";
@@ -64,6 +65,14 @@ describe("from the organizer", () => {
     expect(stored("m1")).toContain("PARTSTAT=TENTATIVE:mailto:ben");
     await open(moved(4));
     expect(stored("m1")).toContain("PARTSTAT=NEEDS-ACTION:mailto:ben");
+  });
+
+  it("keeps the answer of a guest the calendar server knows as the user", async () => {
+    servers.aliases = ["anna@bücher.example"];
+    const alias = (text: string) => text.replace(`mailto:${ME}`, "mailto:Anna@XN--BCHER-KVA.example");
+    keep("m1", alias(copy()));
+    expect(await open(alias(file("REQUEST", [...version(2), ...at("09"), "SUMMARY:Review", ...people("DECLINED")])))).toBe("updated");
+    expect(stored("m1")).toMatch(/PARTSTAT=ACCEPTED[^\r]*:mailto:Anna/);
   });
 
   it("keeps the user in it when they joined and the organizer doesn't name them", async () => {
@@ -371,6 +380,43 @@ it("hands back what the mail says of its sender, without judging it", async () =
     ],
   });
   inbox.more = "";
+});
+
+describe("a copy that is too much to work out", () => {
+  const limits = { ...takeOverLimits };
+  afterEach(() => void Object.assign(takeOverLimits, limits));
+  const weekly = "RRULE:FREQ=WEEKLY;COUNT=400";
+  const next = (sequence = 2) => moved(sequence).replace("20270104T140000Z", "20270104T090000Z").replace("20270104T143000Z", "20270104T093000Z").replace("SUMMARY", `${weekly}\r\nSUMMARY`);
+  const mondays = (n: number) => Array.from({ length: n }, (_, i) => new Date(Date.UTC(2027, 0, 11 + 7 * i, 9)).toISOString().replace(/[-:]|\.000/g, ""));
+  /** With an answer of its own on that many days. */
+  const answered = (n: number) => copy([weekly]).replace("END:VCALENDAR", [
+    ...mondays(n).flatMap((d) => ["BEGIN:VEVENT", "UID:m1", ...version(1), `RECURRENCE-ID:${d}`, `DTSTART:${d}`, "DURATION:PT30M", "SUMMARY:Review", "DESCRIPTION:Agenda\\nDial in: 555-0100", ...people("DECLINED"), "END:VEVENT"]), "END:VCALENDAR"].join("\r\n"));
+
+  it.each<[string, () => void, string, string]>([
+    ["has too many days and people", () => (takeOverLimits.maxLines = 60), answered(20), "too many days and people"],
+    ["takes too long", () => (takeOverLimits.maxMs = 30), copy([weekly, `EXDATE;TZID=America/New_York:${mondays(6000).map((d) => d.slice(0, 15)).join()}`]), "too many days and rules"],
+  ])("stays as it was when it %s, and the others get the new version", async (_what, lower, large, why) => {
+    keep("m1", large);
+    lower();
+    const before = stored("m1");
+    for (const onlyCheck of [true, false]) await expect(result(next(), undefined, onlyCheck)).rejects.toMatchObject({ type: "serverFail", message: expect.stringContaining(why) });
+    keep("m1-copy", copy([weekly]));
+    expect(await result(next(), undefined, true)).toMatchObject({ outcome: "newer", ids: [idOf("m1-copy")] });
+    expect(puts).toHaveLength(0);
+    expect(await result(next())).toMatchObject({ outcome: "updated", ids: [idOf("m1-copy")] });
+    expect(stored("m1")).toBe(before);
+    expect(stored("m1-copy")).toContain("SEQUENCE:2");
+    Object.assign(takeOverLimits, limits);
+    expect(await open(next())).toBe("updated");
+  }, 20_000);
+
+  it("stays as it was when the mail itself is what makes it too large", async () => {
+    keep("m1", copy([weekly]));
+    takeOverLimits.maxLines = 10;
+    const before = stored("m1");
+    await expect(result(next())).rejects.toMatchObject({ type: "serverFail" });
+    expect(stored("m1")).toBe(before);
+  });
 });
 
 describe("a file that can't be compared", () => {

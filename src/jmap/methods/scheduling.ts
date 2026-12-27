@@ -24,7 +24,7 @@ import { log } from "../../util/log.js";
 import { JmapError } from "../errors.js";
 import { allIdentities } from "./identity.js";
 import { listMailboxes } from "./mailbox.js";
-import { sameMailbox, verifySubmissionIdentity } from "./submission.js";
+import { mailboxKey, sameMailbox, verifySubmissionIdentity } from "./submission.js";
 
 export interface SchedulingCtx {
   account: AccountRow;
@@ -123,8 +123,10 @@ export const reasonOf = (e: Error): Reason => ({
   description: e.message,
 });
 
-export function isMine(ctx: Pick<SchedulingCtx, "account" | "store">, email: string): boolean {
-  return allIdentities(ctx.account, ctx.store).some((i) => sameMailbox(i.email, email));
+/** Tells the user's sender addresses from others. For any number of addresses: the identities are read once. */
+export function senderTest(ctx: Pick<SchedulingCtx, "account" | "store">): (email: string) => boolean {
+  const own = new Set(allIdentities(ctx.account, ctx.store).map((i) => mailboxKey(i.email)));
+  return (email) => own.has(mailboxKey(email));
 }
 
 export interface Plan extends ItipPlan {
@@ -144,7 +146,7 @@ export async function planFor(
   opts: { ours: Reach["ours"]; isAlias: (email: string) => Promise<boolean> },
 ): Promise<Plan> {
   const nothing: Plan = { messages: [], untold: [], unreachable: [], over: false };
-  const mine = (email: string) => isMine(ctx, email);
+  const mine = senderTest(ctx);
   const src = (after ?? before)!.event;
   const people = everybody(src).length;
   const had = before ? everybody(before.event).length : 0;
