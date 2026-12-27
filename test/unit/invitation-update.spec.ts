@@ -233,7 +233,19 @@ describe("a series, where the calendar holds days of it", () => {
       expect(await add(single("18", "09"))).toBe("otherDays");
       expect(await open(single("11", "15"))).toBe("updated");
       expect(stored("m1")!.match(/BEGIN:VEVENT/g)).toHaveLength(1);
-      expect(stored("m1")).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*DTSTART:20270111T150000Z/);
+      // Not as a day without its series, which Radicale doesn't store.
+      expect(stored("m1")).toContain("DTSTART:20270111T150000Z");
+      expect(stored("m1")).not.toMatch(/^RECURRENCE-ID/m);
+      // Moved once more, it is still known, and so it is when the series comes.
+      expect(await open(single("11", "16").replace("SEQUENCE:4", "SEQUENCE:5"))).toBe("updated");
+      expect(await open(single("18", "16").replace("SEQUENCE:4", "SEQUENCE:6"))).toBe("otherDays");
+      const before = stored("m1")!;
+      expect(await open(series())).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { start: "2027-01-11T16:00:00", title: "Review" } });
+      keep("m1", before);
+      expect(await open(series([], [id("11"), ...day("11", "17", ...people("NEEDS-ACTION")).map((l) => l.replace("SEQUENCE:3", "SEQUENCE:6"))]))).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { start: "2027-01-11T17:00:00" } });
+      expect(stored("m1")).not.toContain("X-BULWARK");
     });
   });
 });

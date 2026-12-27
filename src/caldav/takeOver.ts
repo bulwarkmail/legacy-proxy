@@ -160,20 +160,37 @@ const onlyPeople = (v: Component, mine: Set<string>): Component => ({
   children: [],
 });
 
-/** The one of the days `came` that an event without RECURRENCE-ID is: at the same time, or in the same place of the series. */
-const dayLike = (plain: Component, came: Component[], zone: string | null) =>
-  came.find((v) => startKey(v, zone) === startKey(plain, zone)) ?? came.find((v) => occurrenceKey(v, zone) === startKey(plain, zone));
+/** The RECURRENCE-ID of a day that is stored as an event of its own, once a mail told it. */
+const DAY = "X-BULWARK-RECURRENCE-ID";
+const withDay = (v: Component, day: ParsedLine | undefined): Component => ({ ...v, props: [...v.props.filter((p) => p.name !== DAY), ...(day ? [day] : [])] });
+
+/** Which day of the series an event of its own is by its DAY, null when it has none. */
+const keptKey = (plain: Component, zone: string | null) => {
+  const line = prop(plain, DAY);
+  return line ? occurrenceKey({ ...plain, props: [{ ...line, name: "RECURRENCE-ID" }] }, zone) : null;
+};
+
+/** The one of the days `came` that an event without RECURRENCE-ID is: known from before, at the same time, or in the same place of the series. */
+const dayLike = (plain: Component, came: Component[], zone: string | null) => {
+  const kept = keptKey(plain, zone);
+  if (kept !== null) return came.find((v) => occurrenceKey(v, zone) === kept);
+  const start = startKey(plain, zone);
+  return came.find((v) => startKey(v, zone) === start) ?? came.find((v) => occurrenceKey(v, zone) === start);
+};
 
 /**
  * What was sent is about single days, and the calendar holds an event that
  * doesn't repeat: a day of the series as webmails up to 1.26.1 stored it,
- * without its RECURRENCE-ID.
+ * without its RECURRENCE-ID. It stays one: some servers (Radicale) store no
+ * day without its series.
  */
 function takeDay(stored: Component[], sent: Component[], plain: Component, mine: Set<string>): { ics: string } | "current" | "otherDays" {
   const day = dayLike(plain, eventsOf(sent), zoneOfStart(plain));
   if (!day) return "otherDays";
   if (!isNewer(day, plain)) return "current";
-  return { ics: fileOf(stored, sent, [merge(day, plain, mine, whenOf(day) !== whenOf(plain))]) };
+  const merged = merge(day, plain, mine, whenOf(day) !== whenOf(plain));
+  const id = prop(merged, "RECURRENCE-ID")!;
+  return { ics: fileOf(stored, sent, [withDay({ ...merged, props: merged.props.filter((p) => p !== id) }, { ...id, name: DAY })]) };
 }
 
 /**
@@ -191,15 +208,19 @@ function addSeries(stored: Component[], sent: Component[], newMaster: Component,
   const came = eventsOf(sent).filter((v) => v !== newMaster);
   const days = new Map<string, Component>();
   let isDay = false;
+  /** Taken for a day by its time only: then the mail says what the day is. */
+  let isGuess = false;
   if (plain) {
+    const known = keptKey(plain, zone);
     // The meeting was a series once and isn't any more: the mail is an old one.
     const [is, was] = [versionOf(plain), versionOf(newMaster)];
-    if (is.sequence > was.sequence && is.stamp > was.stamp) return "current";
+    if (known === null && is.sequence > was.sequence && is.stamp > was.stamp) return "current";
     const like = dayLike(plain, came, zone);
-    const key = (like && keyOf(like)) ?? startKey(plain, zone);
+    const key = (like && keyOf(like)) ?? known ?? startKey(plain, zone);
     if (key === null) return "otherDays";
-    isDay = !!like || isSlot(newMaster, key);
-    days.set(key, { ...plain, props: [lineOfSlot("RECURRENCE-ID", newMaster, key), ...plain.props] });
+    isDay = known !== null || !!like || isSlot(newMaster, key);
+    isGuess = isDay && known === null;
+    days.set(key, withDay({ ...plain, props: [lineOfSlot("RECURRENCE-ID", newMaster, key), ...plain.props] }, undefined));
   } else for (const v of have) if (keyOf(v) !== null) days.set(keyOf(v)!, v);
   if (!isDay && !addDays) return "otherDays";
 
@@ -210,13 +231,13 @@ function addSeries(stored: Component[], sent: Component[], newMaster: Component,
     if (key === null) continue;
     const kept = days.get(key);
     if (!kept) out.set(key, merge(v, onlyPeople(have[0]!, mine), mine, true));
-    else if (isDay || isNewer(v, kept)) out.set(key, merge(v, kept, mine, whenOf(v) !== whenOf(kept)));
+    else if (isGuess || isNewer(v, kept)) out.set(key, merge(v, kept, mine, whenOf(v) !== whenOf(kept)));
   }
   const answerIn = (v: Component) => mineIn(v, mine)?.params.PARTSTAT?.[0]?.toUpperCase();
   const isOwn = (p: ParsedLine) => (OWN.has(p.name) || p.name.startsWith("X-")) && !["OPAQUE", "PUBLIC"].includes(p.value.toUpperCase());
   for (const [key, kept] of days) {
     if (out.has(key)) continue;
-    if (!isDay) {
+    if (!isGuess) {
       out.set(key, { ...kept, props: [lineOfSlot("RECURRENCE-ID", newMaster, key), ...kept.props.filter((p) => p.name !== "RECURRENCE-ID")] });
       continue;
     }
