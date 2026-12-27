@@ -71,6 +71,16 @@ export async function inSlices<T>(steps: Steps<T>, maxMs = Infinity): Promise<T>
   }
 }
 
+/**
+ * One piece of work that isn't worth steps of its own, in a slice: of several
+ * requests that come to it at the same moment each gets a turn.
+ */
+export const inTurn = <T>(work: () => T): Promise<T> =>
+  // eslint-disable-next-line require-yield
+  inSlices((function* () {
+    return work();
+  })());
+
 /** The work itself, without the time others had in between, took longer than it may. */
 export class TookTooLong extends Error {
   constructor() {

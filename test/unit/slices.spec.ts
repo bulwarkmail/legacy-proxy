@@ -2,7 +2,7 @@
 
 import { expect, it } from "vitest";
 import { icalToEvents, icalToEventsInSlices, eventToIcalInSlices } from "../../src/caldav/ical.js";
-import { finish, inSlices, type Steps } from "../../src/util/slices.js";
+import { finish, inSlices, inTurn, TookTooLong, type Steps } from "../../src/util/slices.js";
 
 const busy = (ms: number) => {
   for (const until = performance.now() + ms; performance.now() < until; );
@@ -74,4 +74,16 @@ it("refuses to write an event that would grow past what can be read back", async
     recurrenceOverrides: Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [day(i), { title: `Day ${i}` }])),
   };
   await expect(eventToIcalInSlices(event)).rejects.toMatchObject({ type: "tooLarge" });
+});
+
+it("ends work that takes too long, counting only its own time", async () => {
+  await expect(inSlices(work(Infinity, 1), 30)).rejects.toBeInstanceOf(TookTooLong);
+  // Others work for longer than that in between.
+  const [n] = await Promise.all([inSlices(work(50, 1), 150), ...Array.from({ length: 6 }, () => inSlices(work(50, 2)))]);
+  expect(n).toBe(50);
+});
+
+it("gives each of several single pieces its own turn", async () => {
+  const pieces = Array.from({ length: 5 }, () => () => inTurn(() => busy(20)));
+  expect(await turnsDuring(() => Promise.all(pieces.map((p) => p())))).toBeGreaterThanOrEqual(4);
 });

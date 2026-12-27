@@ -83,9 +83,28 @@ function merge(sent: Component, kept: Component, mine: Set<string>, asked: boole
   };
 }
 
-/** Lines a file may have. A day only the guest changed has all the people of the series. */
-const MAX_LINES = 200_000;
-const tooLarge = () => new JmapError("serverFail", "the series has too many days and people to be stored");
+/**
+ * `maxLines`: what a file may have, as a day only the guest changed has all
+ * the people of the series. `maxMs`: how long working out one copy may take,
+ * without what others had of that time. Past either, nothing is stored. Tests
+ * lower them.
+ */
+export const takeOverLimits = { maxLines: 200_000, maxMs: 5000 };
+
+/** The days of a new file by their key. Throws once they and the series have more lines than a file may have. */
+class Days extends Map<string, Component> {
+  private lines = 0;
+
+  count(v: Component): Component {
+    this.lines += v.props.length;
+    if (this.lines > takeOverLimits.maxLines) throw new JmapError("serverFail", "the series has too many days and people to be stored");
+    return v;
+  }
+
+  override set(key: string, v: Component): this {
+    return super.set(key, this.count(v));
+  }
+}
 
 type Result = { ics: string } | "current" | "otherDays";
 
@@ -139,12 +158,11 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
   const removed = new Set(master && sameTimes ? yield* dateKeys(master, "EXDATE", zone) : []);
   const gone = new Set(takesMaster ? yield* dateKeys(newMaster, "EXDATE", zone) : []);
 
-  const out = new Map<string, Component>();
-  let lines = 0;
+  const out = new Days();
   let series = master;
   let changed = takesMaster;
   if (takesMaster) {
-    series = merge(newMaster, master!, mine, !sameTimes);
+    series = out.count(merge(newMaster, master!, mine, !sameTimes));
     if (sameTimes && [...removed].some((k) => !gone.has(k))) series.props.push(...master!.props.filter((p) => p.name === "EXDATE"));
   }
   for (const [key, v] of cameDays) {
@@ -179,7 +197,6 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
         if (!sameTimes || !isUsual || gone.has(key) || !["SUMMARY", "DESCRIPTION", "LOCATION", "STATUS"].every(same)) continue;
       }
       out.set(key, isUsual ? merge(dayOf(newMaster, whenLines(v)), v, mine, false) : v);
-      if ((lines += out.get(key)!.props.length) > MAX_LINES) throw tooLarge();
     }
     series = yield* withDays(series!, newMaster, days, zone, out);
   } else for (const [key, v] of byKey) if (!out.has(key)) out.set(key, v);
@@ -256,8 +273,8 @@ function* addSeries(stored: Component[], sent: Component[], newMaster: Component
   if (!isDay && !addDays) return "otherDays";
 
   const nobody = onlyPeople(have[0]!, mine);
-  const series = merge(newMaster, nobody, mine, true);
-  const out = new Map<string, Component>();
+  const out = new Days();
+  const series = out.count(merge(newMaster, nobody, mine, true));
   for (const [key, v] of yield* keyed(came, (v) => occurrenceKey(v, zone))) {
     yield;
     const kept = days.get(key);
@@ -325,7 +342,6 @@ function* withDays(series: Component, newMaster: Component, days: Map<string, bo
 
 /** The calendar file with these events, and the zones and calendar lines of both. */
 function* fileOf(stored: Component[], sent: Component[], events: Component[]): Steps<string> {
-  if (events.reduce((n, v) => n + v.props.length, 0) > MAX_LINES) throw tooLarge();
   const children = (tree: Component[], type: string) => tree.flatMap((c) => c.children).filter((c) => c.type === type);
   const nameOf = (z: Component) => prop(z, "TZID")?.value.trim();
   const zones = new Map([...children(stored, "VTIMEZONE"), ...children(sent, "VTIMEZONE")].map((z) => [nameOf(z), z]));
