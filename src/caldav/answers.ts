@@ -6,11 +6,9 @@
 import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
-import { COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { ANSWERED, COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 import { addressOf, dayOf, eventsOf, isCancelled, MAX_SEQUENCE, spanOf, takeOverLimits, repeats } from "./takeOver.js";
 
-/** On a guest's line: SEQUENCE and DTSTAMP of the answer it holds, so that an older mail opened later doesn't replace it. */
-const ANSWERED = "X-BULWARK-ANSWERED";
 const MAX_COMMENT = 2000;
 /**
  * An answer dated further ahead than this was written by a clock that is
@@ -86,7 +84,7 @@ export function* readAnswer(sent: Component[], sender: string, same: (a: string,
 
 const stampText = (ms: number) => new Date(ms).toISOString().replace(/[-:]|\.\d{3}/g, "");
 
-/** Which answer a guest's line holds, null when no mail gave it. */
+/** Which answer a guest's line holds, or with which version they were asked again; null when it says neither. */
 function answeredOn(p: ParsedLine): { sequence: number; stamp: number } | null {
   const m = /^(\d{1,10})\/(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(p.params[ANSWERED]?.[0] ?? "");
   return m && { sequence: Number(m[1]), stamp: Date.parse(`${m[2]}-${m[3]}-${m[4]}T${m[5]}:${m[6]}:${m[7]}Z`) || 0 };
@@ -186,8 +184,12 @@ export function* takeAnswer(
       if (said.status === "DELEGATED") return "delegated";
       if (statusOn(line) === said.status && commentOn(line) === said.comment) return "current";
       // A day without an answer of its own has the one to the series.
-      const last = answeredOn(line) ?? (day && master && lineIn(master) ? answeredOn(lineIn(master)!) : null);
-      if (last && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
+      const holder = answeredOn(line) || !day || !master ? line : lineIn(master) ?? line;
+      const last = answeredOn(holder);
+      if (last && statusOn(holder) === "NEEDS-ACTION") {
+        // Asked again since: also when the meeting is back at the time this answer is to.
+        if (said.sequence < last.sequence && said.stamp <= last.stamp) return "olderVersion";
+      } else if (last && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
       return isToThisTime(said, target, key !== null && !day ? whenOfSlot(target, key) : whenOf(target)) ? "newer" : "olderVersion";
     })();
     answers.push({ recurrenceId: key, status: said.status.toLowerCase(), oldStatus: line ? statusOn(line).toLowerCase() : null, comment: said.comment, outcome });
@@ -202,10 +204,15 @@ export function* takeAnswer(
     if (key === null) {
       // Changed days where the guest answered as for the series go along, unless they were moved after the version the answer is to.
       const before = statusOn(line!);
+      /** The day has an answer of its own, or the guest was asked again for it after this one. */
+      const isOwn = (p: ParsedLine) => {
+        const last = answeredOn(p);
+        return !!last && (statusOn(p) !== "NEEDS-ACTION" || (said.sequence < last.sequence && said.stamp <= last.stamp));
+      };
       for (const [k, v] of days) {
         const other = lineIn(v);
         const isMoved = said.sequence < versionOf(v).sequence && whenOf(v) !== whenOfSlot(target!, k);
-        if (other && !answeredOn(other) && statusOn(other) === before && !isMoved) put(v, said, null);
+        if (other && !isOwn(other) && statusOn(other) === before && !isMoved) put(v, said, null);
       }
     }
     put(target!, said, note);
