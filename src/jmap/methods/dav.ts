@@ -10,7 +10,7 @@ export interface SetError {
   description?: string;
   properties?: string[];
   /** Why the people of an event couldn't be told, see ReasonCode. */
-  reason?: { code: string; emails?: string[]; limit?: number; told?: string[] };
+  reason?: { code: string; emails?: string[]; limit?: number; counted?: number; told?: string[] };
 }
 
 export function setError(type: string, description?: string, properties?: string[]): SetError {
