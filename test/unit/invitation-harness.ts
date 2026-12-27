@@ -45,6 +45,8 @@ const usual = {
   putFailsFor: null as string | null,
   /** The user's addresses on the calendar server. */
   aliases: [] as string[],
+  /** The client is a webmail from before the proxy sent invitations. */
+  oldClient: false,
 };
 export const servers = { ...usual };
 export const files = new Map<string, { data: string; etag: string }>();
@@ -70,7 +72,7 @@ const client = {
 };
 const pool = { withConnection: (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(client) } as unknown as ImapPool;
 export const ctx = () => ({
-  account, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool, invitationsPerHour: servers.perHour,
+  account, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool, invitationsPerHour: servers.perHour, explainsRefusals: !servers.oldClient,
   provider: { ...provider, ...(servers.noSmtp ? { smtp: null as never } : {}), caldav: { ...provider.caldav!, invitations: servers.sender } },
 });
 

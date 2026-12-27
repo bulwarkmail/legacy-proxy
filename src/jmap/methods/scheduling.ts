@@ -47,6 +47,8 @@ const UNSAVED_MS = 7 * 24 * 60 * 60_000;
 const REMEMBER_MS = 365 * 24 * 60 * 60_000;
 /** Recipients of invitations for one account in an hour, unless the operator sets another number. */
 export const MAX_PER_HOUR = 1000;
+/** After this long no further message is tried for a change that is saved anyway: clients give up after 30 s. */
+const MAX_WAIT_MS = 5000;
 /** Copies for Sent that are held until the event is saved; more are filed at once. */
 const MAX_HELD_BYTES = 10 * 1024 * 1024;
 
@@ -142,6 +144,8 @@ export interface Delivery {
   told: boolean;
   /** Who didn't hear of a change that is saved all the same, and why. */
   notTold: string[];
+  /** The change is saved whoever can't be told: nothing is refused. */
+  savesAnyway?: boolean;
 }
 
 /**
@@ -190,9 +194,11 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
     } catch (e) {
       // Later it can be sent, and once the meeting is gone nobody can cancel it any more.
       const canWait = m.method === "CANCEL" && !delivery.told && e instanceof Unreachable;
-      if (m.courtesy && !canWait) {
+      if (delivery.savesAnyway || (m.courtesy && !canWait)) {
         delivery.notTold.push((e as Error).message);
-        log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event was taken out of the calendar without telling everybody");
+        log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event is changed without telling everybody");
+        // The other messages would wait for the same server, and the client for the change.
+        if (delivery.savesAnyway && (e instanceof Unreachable || Date.now() - now > MAX_WAIT_MS)) return;
         continue;
       }
       if (!toldBefore.length || !(e instanceof JmapError)) throw e;
@@ -240,8 +246,9 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
   }
 
   let takeBack = () => {};
-  const invited = () => {
-    if (m.method === "REQUEST") store.putInvitedGuests(account.id, uid, m.to.map((p) => p.email), m.ends);
+  const invited = (missed: { email: string }[] = []) => {
+    const without = new Set(missed.map((p) => p.email));
+    if (m.method === "REQUEST") store.putInvitedGuests(account.id, uid, m.to.map((p) => p.email).filter((email) => !without.has(email)), m.ends);
   };
   try {
     const raw = await mailOf(m, await m.build(), { name: identity.name === identity.email ? "" : identity.name, email: identity.email }, id, domain);
@@ -257,10 +264,12 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
       raw,
       // Somebody who can't get mail is no reason to keep a guest in a meeting,
       // nor to leave the others without word when it is deleted.
-      ...(m.method === "CANCEL" ? { mayMiss: m.courtesy ? () => true : isFinal } : {}),
+      // And when the change is saved anyway, one mistyped address isn't one to
+      // leave out all the others.
+      ...(delivery.savesAnyway && m.to.length > 1 ? { mayMiss: () => true } : m.method === "CANCEL" ? { mayMiss: m.courtesy ? () => true : isFinal } : {}),
     });
     store.invitationSent(account.id, key);
-    invited();
+    invited(missed);
     if (missed.length) delivery.notTold.push(`the mail server refused ${refusedList(missed)}`);
     log.info({ method: m.method, accepted: sentTo, messageId: `<${id}>` }, "invitation mail sent");
     if (sentTo > 0) delivery.raws.push(raw);

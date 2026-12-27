@@ -35,6 +35,8 @@ export interface CalendarCtx {
   pool?: ImapPool;
   /** Recipients of invitations in an hour. */
   invitationsPerHour?: number;
+  /** False for a client from before the proxy sent invitations, see isEditorCreate. */
+  explainsRefusals?: boolean;
 }
 
 // Events and calendars can be created, changed and deleted, unless the server
@@ -735,6 +737,28 @@ function versionRead(ev: JsEvent, ctx: { account: AccountRow; store: Store }): {
   return lowest ? { sequence: lowest.sequence, updated: lowest.updated } : null;
 }
 
+// Webmail releases up to 1.26.1, from before the proxy sent invitations, say
+// why a change is refused and offer to save it without them in one place: the
+// event editor, for a new event and for one that doesn't repeat. For a drag,
+// an answer, a series or a deletion they show a general error and no way on,
+// so there the change is saved whoever can't be told, as it was before.
+//
+// What tells the editor apart is what it sends: a new event as "new-event"
+// (one that is added from a mail is "new-0"), and a change with all the fields
+// it shows, where a drag sends only the times.
+const isEditorCreate = (cid: string) => cid === "new-event";
+const isEditorPatch = (patch: object) => ["title", "start", "duration", "calendarIds"].every((key) => key in patch);
+
+const ruleOf = (ev: Record<string, unknown>) => (ev.recurrenceRule ?? null) as { until?: unknown } | null;
+
+/**
+ * "This and all following" is two requests: the series is ended, and the rest
+ * created as a new event. Refused, the second would have the first undone. By
+ * account, until when a new series is taken for that rest.
+ */
+const endedSeries = new Map<number, number>();
+const REST_FOLLOWS_MS = 60_000;
+
 /** Sending for one CalendarEvent/set, against the calendar server's own scheduling. */
 class Scheduling {
   private readonly servers = new Map<string, Promise<boolean | null>>();
@@ -803,9 +827,10 @@ class Scheduling {
    *   sends all the same, only the organizer is, since such servers send
    *   invitations but no answers.
    * - It doesn't answer: a change is refused, or with `proxy`, where new
-   *   people are stored as CLIENT, goes on without them.
+   *   people are stored as CLIENT, or when it `mayNotRefuse`, goes on without
+   *   them.
    */
-  async plan(calHref: string, before: StoredEvent | null, after: StoredEvent | null, sequence: number): Promise<Plan & { unknown: boolean }> {
+  async plan(calHref: string, before: StoredEvent | null, after: StoredEvent | null, sequence: number, mayNotRefuse = false): Promise<Plan & { unknown: boolean }> {
     if ([before, after].every((e) => !e || everybody(e.event).length === 0)) return { ...NO_PLAN, unknown: false };
     const announced = await this.announces(calHref);
     const { store, account } = this.ctx;
@@ -817,7 +842,7 @@ class Scheduling {
     if (announced === false) return { ...otherwise, unknown: false };
     const certain = await planOf(isStored);
     const people = (plan: Plan, all: boolean) => plan.messages.filter((m) => all || !m.courtesy).reduce((n, m) => n + m.to.length, 0);
-    if (this.sender !== "proxy" && people(otherwise, false) > people(certain, false)) throw new JmapError("forbidden", UNKNOWN_SENDER);
+    if (!mayNotRefuse && this.sender !== "proxy" && people(otherwise, false) > people(certain, false)) throw new JmapError("forbidden", UNKNOWN_SENDER);
     return { ...certain, unknown: people(otherwise, true) > people(certain, true) };
   }
 
@@ -854,25 +879,27 @@ class Scheduling {
   /**
    * Tells the people a change concerns, when the client asked for it, before
    * it is saved by `save`. `before` and `after` as for planFor. Taking an
-   * event out of one's own calendar never fails for want of telling somebody.
-   * Returns who didn't hear of the change and why, null when nobody missed out.
+   * event out of one's own calendar never fails for want of telling somebody,
+   * and with `savesAnyway` nothing does. Returns who didn't hear of the change
+   * and why, null when nobody missed out.
    */
   async tell(
     cal: CalendarInfo,
     uid: string,
     change: { before: StoredEvent | null; after: StoredEvent | null; sequence: number },
     save: () => Promise<void>,
-    seen = new Map<string, number>(),
+    { seen = new Map<string, number>(), savesAnyway = false }: { seen?: Map<string, number>; savesAnyway?: boolean } = {},
   ): Promise<string | null> {
     const { before, after } = change;
     const { store, pool, account } = this.ctx;
-    const delivery: Delivery = { create: before === null, seen, raws: [], told: false, notTold: [] };
+    const delivery: Delivery = { create: before === null, seen, raws: [], told: false, notTold: [], savesAnyway };
     let plan: Plan & { unknown: boolean } = { ...NO_PLAN, unknown: false };
     try {
-      if (this.asked) plan = await this.plan(cal.href, before, after, change.sequence);
+      if (this.asked) plan = await this.plan(cal.href, before, after, change.sequence, savesAnyway);
     } catch (e) {
-      if (after !== null || !(e instanceof JmapError)) throw e;
+      if ((after !== null && !savesAnyway) || !(e instanceof JmapError)) throw e;
       delivery.notTold.push(e.message);
+      if (savesAnyway) log.warn({ err: withoutAddresses(e.message) }, "an event is changed without telling anybody");
     }
     if (plan.messages.length > 0 && !canWriteContent(cal.privileges)) {
       throw new JmapError("invalidProperties", "this calendar can only be read", { properties: ["calendarIds"] });
@@ -955,6 +982,7 @@ export async function calendarEventSet(
   const note = (id: string, why: string | null) => {
     if (why !== null) notTold[id] = why;
   };
+  const isOldClient = ctx.explainsRefusals === false;
   const turn = <T>(event: string, run: () => Promise<T>) => eventTurn(`${ctx.account.id}\n${event}`, run);
 
   for (const [cid, ev] of Object.entries(args.create ?? {})) {
@@ -969,6 +997,8 @@ export async function calendarEventSet(
         sequence: Number(ev.sequence) || 0,
         created: typeof ev.created === "string" && !Number.isNaN(Date.parse(ev.created)) ? ev.created : new Date().toISOString(),
       };
+      const isRest = ruleOf(event) !== null && (endedSeries.get(ctx.account.id) ?? 0) > Date.now();
+      const savesAnyway = isOldClient && (!isEditorCreate(cid) || isRest);
       const guestCopy = await scheduling.isGuestCopy(event);
       if (guestCopy && ev.sequence === undefined && ctx.store) Object.assign(event, versionRead(event, { account: ctx.account, store: ctx.store }));
       // Guests who were told that a meeting is off take an invitation with its UID only when it is newer.
@@ -989,7 +1019,7 @@ export async function calendarEventSet(
         const hrefOf = (uid: string) => `${cal.href}${uid.replace(/[^\w.@-]/g, "_")}.ics`;
         const isThere = async (uid: string) => (await client.fetchEvents(cal.href, [hrefOf(uid)])).length > 0;
         const earlier = !mayBeSent ? null
-          : args.sendSchedulingMessages ? await scheduling.earlierTry(cal.href, after)
+          : args.sendSchedulingMessages && !savesAnyway ? await scheduling.earlierTry(cal.href, after)
           : await scheduling.earlierTry(cal.href, after).catch(() => null);
         if (earlier?.uid && (args.sendSchedulingMessages || !earlier.saved) && (await isThere(earlier.uid))) {
           created[cid] = { id: encodeId(`${cal.href}\n${hrefOf(earlier.uid)}`), uid: earlier.uid };
@@ -1007,7 +1037,7 @@ export async function calendarEventSet(
         const change = { before: null, after, sequence: Number(event.sequence) };
         const missed = await scheduling.tell(cal, uid, change, async () => {
           await client.putEvent(href, after.ics);
-        }, earlier?.seen);
+        }, { seen: earlier?.seen, savesAnyway });
         note(cid, missed);
         created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
       };
@@ -1066,11 +1096,14 @@ export async function calendarEventSet(
           after: { ics, event: await asStored(ics, current) },
           sequence: Number(current.sequence) || 0,
         };
+        const repeats = ruleOf(before) !== null || typeof before.recurrenceId === "string";
+        const savesAnyway = isOldClient && (repeats || !isEditorPatch(patch));
         note(id, await scheduling.tell(calById.get(calId)!, String(before.uid), change, async () => {
           // Without an etag there is nothing to make the write conditional on;
           // If-None-Match: * would refuse it, since the resource exists.
           await client.putEvent(parts.href, ics, res.etag, { overwrite: true });
-        }));
+        }, { savesAnyway }));
+        if (isOldClient && ruleOf(before) && ruleOf(patch)?.until) endedSeries.set(ctx.account.id, Date.now() + REST_FOLLOWS_MS);
         updated[id] = null;
       });
     } catch (e) {
@@ -1089,7 +1122,7 @@ export async function calendarEventSet(
         const remove = () => client.deleteEvent(parts.href);
         if (event) {
           const sequence = (await highestSequenceInSlices(res.data)) + 1;
-          note(id, await scheduling.tell(calById.get(encodeId(parts.calHref))!, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove));
+          note(id, await scheduling.tell(calById.get(encodeId(parts.calHref))!, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove, { savesAnyway: isOldClient }));
         } else await remove();
         ctx.store?.dropInvitedGuests(ctx.account.id, file);
       });
