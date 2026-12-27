@@ -122,7 +122,7 @@ interface ResourceListEntry {
   at: number;
 }
 const resourceListCache = new Map<string, ResourceListEntry>();
-const RESOURCE_LIST_TTL_MS = 10 * 60_000;
+const RESOURCE_LIST_TTL_MS = 2 * 60_000;
 
 // Counts the writes sent and answered. A listing that was under way meanwhile
 // may lack one of them and is not cached.
