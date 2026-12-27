@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
+import { inSlices, TookTooLong } from "../../util/slices.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
@@ -19,7 +20,7 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, type Person, type StoredEvent } from "../../caldav/itip.js";
 import { accountTurns } from "../../sieve/turns.js";
-import { deliver, earlierTry, fileInSent, isMine, listed, planFor, reasonOf, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
+import { deliver, earlierTry, fileInSent, isMine, listed, mergeReasons, planFor, reasonOf, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
 import { sameMailbox } from "./submission.js";
 import { mailHeadersOf, readBlob } from "../blobs.js";
 import { isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
@@ -929,7 +930,7 @@ class Scheduling {
       ...(plan.untold.length ? [{ code: "notInvited" as const, emails: plan.untold, description: `no cancellation went to ${listed(plan.untold)}, who got no invitation from here` }] : []),
       ...(plan.unreachable.length ? [{ code: "noAddress" as const, emails: plan.unreachable, description: `${listed(plan.unreachable)} can't be written to without an email address` }] : []),
     ];
-    return notes.length ? notes : null;
+    return notes.length ? mergeReasons(notes) : null;
   }
 
   /**
@@ -1276,6 +1277,9 @@ export async function calendarEventParse(
  * - `notAnUpdate`: the part is no invitation to one meeting, or can't be
  *   compared, or the meeting is the user's own.
  */
+/** How long working out one copy may take, without what others had of that time. Nothing is stored then. */
+const MAX_TAKE_OVER_MS = 5000;
+
 type TakeOverOutcome = "updated" | "newer" | "current" | "otherDays" | "notFound" | "notFromOrganizer" | "notAnUpdate";
 // Of several copies with one UID, the answer that says most.
 const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current", "notAnUpdate", "notFromOrganizer", "notFound"];
@@ -1354,7 +1358,10 @@ export async function calendarEventTakeOver(
       if (await scheduling.isOwn(organizer.email)) return "notAnUpdate";
       const mine = new Set<string>();
       for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
-      const result = takeOver(await componentsInSlices(res.data), sentTree, mine, args.addDays === true);
+      const tree = await componentsInSlices(res.data);
+      const result = await inSlices(takeOver(tree, sentTree, mine, args.addDays === true), MAX_TAKE_OVER_MS).catch((e: unknown) => {
+        throw e instanceof TookTooLong ? new JmapError("serverFail", "the series has too many days and rules to be worked out") : e;
+      });
       if (typeof result === "string") return result;
       if (args.onlyCheck) return "newer";
       await client.putEvent(parts.href, result.ics, res.etag, { overwrite: true, noReply: true });

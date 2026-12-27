@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { log } from "../../src/util/log.js";
-import { idOf, mails, meeting, servers, set, useInvitationHarness, withGuests } from "./invitation-harness.js";
+import { connections, idOf, mails, meeting, servers, set, useInvitationHarness, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 afterEach(() => void vi.useRealTimers());
@@ -28,9 +28,15 @@ describe("a refused change", () => {
     ["it refuses a guest", () => servers.refuse.set(CARA, "550 no such user"), () => meeting([BEN, CARA]), { code: "refused", emails: [CARA] }],
     ["it refuses the message", () => (servers.rejects = "554 spam"), () => meeting([BEN]), { code: "messageRefused", emails: [BEN] }],
     ["it confirms nothing", () => (servers.hangUp = true), () => meeting([BEN]), { code: "uncertain", emails: [BEN] }],
-    ["there is none", () => (servers.noSmtp = true), () => meeting([BEN]), { code: "notSetUp" }],
+    ["there is none", () => (servers.noSmtp = true), () => meeting([BEN]), { code: "notSetUp", emails: [BEN] }],
     ["the calendar server doesn't say what it does", () => (servers.dav = null), () => meeting([BEN]), { code: "unknownSender" }],
-    ["too many are invited", () => (servers.perHour = 1), () => meeting([BEN, CARA]), { code: "tooMany", limit: 1 }],
+    ["too many are invited", () => (servers.perHour = 1), () => meeting([BEN, CARA]), { code: "tooMany", limit: 1, emails: [BEN, CARA] }],
+    ["too many are invited when a part went out", () => {
+      // An hour in which nobody was written to yet.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 3_600_000 });
+      servers.perHour = 1;
+    },
+      () => meeting([BEN], { ...daily, recurrenceOverrides: { "2027-01-05T10:00:00": withGuests([BEN, CARA]) } }), { code: "tooMany", limit: 1, emails: [CARA], told: [BEN] }],
     ["an address is none", () => {}, () => meeting(['"x y"@corp.example']), { code: "noAddress", emails: ['"x y"@corp.example'] }],
     ["somebody else organizes it", () => {}, () => ({ ...meeting([]), ...by(OLGA, [BEN]) }), { code: "notYours", emails: [OLGA] }],
     ["only a part went out", () => servers.refuse.set(CARA, "550 no such user"),
@@ -67,6 +73,26 @@ describe("a change that is saved", () => {
     await set({ update: { [m1]: withGuests([BEN, CARA, DORA]) } }, false);
     servers.refuse.set(CARA, "550 no such user");
     expect(why(await set({ destroy: [m1] }))).toEqual([{ code: "refused", emails: [CARA] }, { code: "notInvited", emails: [DORA] }]);
+  });
+
+  it("names somebody once who misses two messages for the same reason", async () => {
+    const day = "2027-01-05T10:00:00";
+    await create(meeting([BEN, CARA], { ...daily, recurrenceOverrides: { [day]: { title: "Review", ...withGuests([BEN, CARA]) } } }));
+    servers.refuse.set(CARA, "550 no such user");
+    // Off the series, and still on that day, which moves.
+    servers.oldClient = true;
+    const reasons = await update({ ...withGuests([BEN]), recurrenceOverrides: { [day]: { title: "Review", start: "2027-01-05T15:00:00", ...withGuests([BEN, CARA]) } } });
+    expect(connections.n).toBeGreaterThan(2);
+    expect(why(reasons)).toEqual([{ code: "refused", emails: [CARA] }]);
+    expect(reasons.notTold![m1]![0]!.description.split(CARA)).toHaveLength(2);
+  });
+
+  it("says why nobody could be written to at all", async () => {
+    await create();
+    Object.assign(servers, { oldClient: true, dav: null });
+    expect(why(await update({ start: "2027-01-04T15:00:00", ...withGuests([BEN, CARA, DORA]) }))).toEqual([{ code: "unknownSender" }]);
+    servers.dav = "1, 2, 3, calendar-access";
+    expect(why(await update(by(OLGA, [BEN, CARA])))).toEqual([{ code: "organizerChanged" }]);
   });
 
   it("names in one reason all whom the unreachable server kept from hearing of it", async () => {

@@ -3,12 +3,23 @@
 
 import { describe, expect, it } from "vitest";
 import { icalToEvents } from "../../src/caldav/ical.js";
-import { hasOccurrence, type Rule } from "../../src/caldav/recurrence.js";
+import { occurrencesAmong, type Rule } from "../../src/caldav/recurrence.js";
 
 const ruleOf = (rrule: string) =>
   icalToEvents(`BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:19970902T090000Z\r\nRRULE:${rrule}\r\nEND:VEVENT\r\nEND:VCALENDAR`)[0]!.recurrenceRule as Rule;
 
-describe("hasOccurrence", () => {
+/** The answer, and in how many steps. */
+function ask(rule: Rule, start: string, wanted: string[], most = 200_000) {
+  const steps = occurrencesAmong(rule, start, wanted);
+  for (let n = 0; n < most; n++) {
+    const r = steps.next();
+    if (r.done) return { days: r.value, n };
+  }
+  throw new Error("goes on for ever");
+}
+const hasOccurrence = (rule: Rule, start: string, at: string) => ask(rule, start, [at]).days.has(at);
+
+describe("occurrencesAmong", () => {
   it.each<[string, string, string[], string[]]>([
     ["FREQ=DAILY;COUNT=10", "1997-09-02", ["1997-09-02", "1997-09-11"], ["1997-09-12", "1997-09-01"]],
     ["FREQ=DAILY;UNTIL=19971224T000000Z", "1997-09-02", ["1997-12-23"], ["1997-12-24"]],
@@ -44,12 +55,21 @@ describe("hasOccurrence", () => {
     }
   });
 
-  it("answers at once for a rule made to take long", () => {
-    const days = Array.from({ length: 62 }, (_, i) => `${(i % 31) + 1}MO`).join();
-    const t = performance.now();
-    for (const rrule of [`FREQ=YEARLY;COUNT=99999999;BYDAY=${days}`, "FREQ=DAILY;COUNT=99999999;BYMONTHDAY=31;BYMONTH=2", `FREQ=MONTHLY;BYMONTHDAY=${"31,".repeat(100_000)}1`]) {
-      for (const end of ["2196-12-31", "9999-12-31"]) hasOccurrence(ruleOf(rrule), "1997-01-01T09:00:00", `${end}T09:00:00`);
-    }
-    expect(performance.now() - t).toBeLessThan(2000);
+  // Counted in steps, as each is short and others get their turn between them.
+  it.each([
+    "FREQ=YEARLY;INTERVAL=1000000", "FREQ=MONTHLY;INTERVAL=100000000", "FREQ=WEEKLY;INTERVAL=1e300", "FREQ=DAILY;INTERVAL=99999999999999999999;COUNT=5", "FREQ=YEARLY;INTERVAL=-1;COUNT=99999999",
+    "FREQ=DAILY;COUNT=99999999;BYMONTHDAY=31;BYMONTH=2", "FREQ=MONTHLY;BYMONTH=13", "FREQ=WEEKLY;BYDAY=XX", "FREQ=NEVER", `FREQ=MONTHLY;BYMONTHDAY=${"31,".repeat(1000)}1`,
+  ])("comes to an end for %s", (rrule) => {
+    const wanted = ["1997-10-02", "2196-12-31", "2296-12-31", "9999-12-31"].map((d) => `${d}T09:00:00`);
+    const { days, n } = ask(ruleOf(rrule), "1997-01-01T09:00:00", wanted);
+    expect(days.size).toBe(0);
+    expect(n).toBeLessThan(74_000);
+  });
+
+  it("works all days out in one go", () => {
+    const wanted = Array.from({ length: 1000 }, (_, i) => `${new Date(Date.UTC(1997, 8, 2 + i)).toISOString().slice(0, 10)}T09:00:00`);
+    const { days, n } = ask(ruleOf(`FREQ=YEARLY;BYDAY=${Array.from({ length: 62 }, (_, i) => `${i - 31 || 5}MO`).join()}`), wanted[0]!, wanted);
+    expect(n).toBeLessThan(10);
+    expect(days.size).toBeGreaterThan(100);
   });
 });

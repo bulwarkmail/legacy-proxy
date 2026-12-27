@@ -100,6 +100,22 @@ export interface Reason {
   description: string;
 }
 
+/** One reason per code: several messages can fail for the same one, and somebody can be in more than one of them. */
+export function mergeReasons(reasons: Reason[]): Reason[] {
+  const out = new Map<ReasonCode, Reason>();
+  for (const r of reasons) {
+    const same = out.get(r.code);
+    if (!same) {
+      out.set(r.code, { ...r, ...(r.emails ? { emails: [...new Set(r.emails)] } : {}) });
+      continue;
+    }
+    const more = (r.emails ?? []).filter((e) => !same.emails?.includes(e));
+    if (more.length) same.emails = [...(same.emails ?? []), ...new Set(more)];
+    if ((more.length || !r.emails) && !same.description.includes(r.description)) same.description += `; ${r.description}`;
+  }
+  return [...out.values()];
+}
+
 /** The reason an error carries; any other error is one of its own. */
 export const reasonOf = (e: Error): Reason => ({
   code: "other",
@@ -210,8 +226,9 @@ const keyOf = (m: ItipMessage, create: boolean) => (create && m.method === "REQU
 const lately = new WeakMap<object, Map<number, { at: number; n: number }[]>>();
 const HOUR_MS = 60 * 60_000;
 
-/** Counts `n` more people towards this hour, or refuses them. Returns what takes that back when nothing went out. */
-function takeShare(ctx: SchedulingCtx, n: number): () => void {
+/** Counts `emails` as more people towards this hour, or refuses the message to `to`. Returns what takes that back when nothing went out. */
+function takeShare(ctx: SchedulingCtx, emails: string[], to = emails): () => void {
+  const n = emails.length;
   if (n === 0) return () => {};
   let accounts = lately.get(ctx.store);
   if (!accounts) lately.set(ctx.store, (accounts = new Map()));
@@ -219,7 +236,7 @@ function takeShare(ctx: SchedulingCtx, n: number): () => void {
   for (const [id, times] of accounts) if (!times.some((t) => now - t.at < HOUR_MS)) accounts.delete(id);
   const recent = (accounts.get(ctx.account.id) ?? []).filter((t) => now - t.at < HOUR_MS);
   const limit = ctx.invitationsPerHour ?? MAX_PER_HOUR;
-  if (recent.reduce((sum, t) => sum + t.n, n) > limit) throw refuse(`invitations go to at most ${limit} people in an hour; try again later`, "tooMany", { limit });
+  if (recent.reduce((sum, t) => sum + t.n, n) > limit) throw refuse(`invitations go to at most ${limit} people in an hour; try again later`, "tooMany", { limit, emails: to });
   const share = { at: now, n };
   accounts.set(ctx.account.id, [...recent, share]);
   return () => void accounts.set(ctx.account.id, (accounts.get(ctx.account.id) ?? []).filter((t) => t !== share));
@@ -264,7 +281,7 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
       const { told } = delivery;
       if (told.length === 0 || !(e instanceof JmapError)) throw e;
       const { code, emails, limit } = reasonOf(e);
-      throw refuse(`${e.message}; ${listed(told)} already got the message`, code, { ...(emails ? { emails } : {}), ...(limit ? { limit } : {}), told });
+      throw refuse(`${e.message}; ${listed([...new Set(told)])} already got the message`, code, { ...(emails ? { emails } : {}), ...(limit ? { limit } : {}), told: [...new Set(told)] });
     }
     if (delivery.raws.reduce((sum, r) => sum + r.length, 0) > MAX_HELD_BYTES) await fileInSent(delivery.raws.splice(0), ctx);
   }
@@ -298,7 +315,7 @@ const keyOfRest = (key: string) => `rest ${key}`;
 async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: SchedulingCtx, delivery: Delivery, now: number): Promise<void> {
   const { store, account } = ctx;
   const emails = m.to.map((p) => p.email);
-  if (!ctx.provider.smtp) throw refuse("no mail server for sending is set up for this account", "notSetUp");
+  if (!ctx.provider.smtp) throw refuse("no mail server for sending is set up for this account", "notSetUp", { emails });
   const bad = m.to.find((p) => !isPlainAddress(p.email));
   if (bad) throw refuse(`${JSON.stringify(bad.email)} isn't an email address`, "noAddress", { emails: [bad.email] });
   const identities = allIdentities(account, store);
@@ -339,7 +356,7 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     verifySubmissionIdentity(raw, identity.email, undefined, identities);
     // Whoever was invited may hear of every change.
     const unknown = emails.filter((email) => !store.isInvitedGuest(account.id, uid, email));
-    takeBack = takeShare(ctx, unknown.length);
+    takeBack = takeShare(ctx, unknown, emails);
     const { sentTo, missed } = await submitToAll({
       provider: ctx.provider,
       creds: ctx.creds,
@@ -363,7 +380,7 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     if (without.size) {
       // Those who were refused count when a message reaches them.
       takeBack();
-      takeBack = takeShare(ctx, unknown.filter((email) => !without.has(email)).length);
+      takeBack = takeShare(ctx, unknown.filter((email) => !without.has(email)));
     }
     store.invitationSent(account.id, key, [...without]);
     invited(without);
