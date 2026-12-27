@@ -5,7 +5,7 @@
 // Works on the lines of both files rather than on converted events, so that
 // SEQUENCE, DTSTAMP and everything the conversion doesn't know arrive as sent.
 
-import { fold, type ParsedLine } from "../carddav/vcard.js";
+import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
 import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
@@ -131,6 +131,50 @@ const dayOf = (master: Component, when: ParsedLine[]): Component => ({
   children: master.children,
 });
 
+// What a kept day can have of its own, each with the other forms of it that go
+// along. The loose ones are left out by programs that don't know them, so a
+// day without them has nothing of its own there.
+const FIELDS = [["SUMMARY"], ["LOCATION", "GEO", "X-APPLE-STRUCTURED-LOCATION"], ["DESCRIPTION", "X-ALT-DESC", "STYLED-DESCRIPTION"], ["CONFERENCE"], ["STATUS"], ["ATTENDEE"]];
+const LOOSE_FIELDS = [["URL"], ["X-GOOGLE-CONFERENCE"], ["ATTACH"], ["PRIORITY"]];
+
+/** What `v` says in the field `name`, written the same way for the same content. */
+function sayingOf(v: Component, name: string, mine: Set<string>): string {
+  const lines = v.props.filter((p) => p.name === name);
+  if (name === "ATTENDEE") return lines.map(addressOf).filter((a) => !mine.has(a)).sort().join("\n");
+  if (name === "STATUS") return lines[0]?.value.trim().toUpperCase() || "CONFIRMED";
+  return lines.map((p) => unescapeValue(p.value).replace(/\r\n?/g, "\n").trim()).sort().join("\n");
+}
+
+/** From when to when a whenOf is, in milliseconds, and whether in whole days; the rest of it says how it repeats. */
+const spanOf = (when: string) => JSON.parse(when) as [from: number, to: number, date: boolean, ...rest: unknown[]];
+/** A whenOf without how long it takes. */
+const startIn = (when: string) => JSON.stringify(spanOf(when).filter((_, i) => i !== 1));
+
+/**
+ * How the guest's days follow a new version of their series: what a day had in
+ * common with the series as it was, `was`, is the new version's, its length
+ * included, and what it had of its own stays. When it starts never changes.
+ */
+function dayFollowing(was: Component, now: Component, mine: Set<string>): (key: string, day: Component) => Component {
+  const said = new Map([...FIELDS, ...LOOSE_FIELDS].map(([name]) => [name!, sayingOf(was, name!, mine)]));
+  return (key, day) => {
+    const own = (names: string[], loose: boolean) => {
+      const saying = sayingOf(day, names[0]!, mine);
+      return saying !== said.get(names[0]!) && !(loose && saying === "");
+    };
+    const kept = new Set([...FIELDS.filter((f) => own(f, false)), ...LOOSE_FIELDS.filter((f) => own(f, true))].flat());
+    if (isNewer(day, now)) for (const name of ["SEQUENCE", "DTSTAMP"]) kept.add(name);
+    const [from, to, date] = spanOf(whenOf(day));
+    const usual = spanOf(whenOfSlot(was, key));
+    const sameLength = to - from === usual[1] - usual[0] && date === usual[2];
+    const when = whenLines(day).filter((p) => !sameLength || (p.name !== "DTEND" && p.name !== "DURATION"));
+    if (sameLength) when.push(slotLines(now, key).find((p) => p.name === "DURATION")!);
+    const base = dayOf(now, when);
+    const merged = { ...base, props: [...base.props.filter((p) => !kept.has(p.name)), ...day.props.filter((p) => kept.has(p.name))] };
+    return merge(merged, day, mine, whenOf(merged) !== whenOf(day));
+  };
+}
+
 /**
  * The stored file `stored` with what is newer in `sent`, a REQUEST from its
  * organizer for the same UID; `current` when nothing in it is, `otherDays`
@@ -153,9 +197,12 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
   if (!master && !cameDays.some(([key]) => byKey.has(key))) return "otherDays";
   const takesMaster = !!newMaster && !!master && isNewer(newMaster, master);
   const sameTimes = !takesMaster || whenOf(newMaster) === whenOf(master!);
+  /** Also when only its length changed. */
+  const sameStarts = !takesMaster || startIn(whenOf(newMaster)) === startIn(whenOf(master!));
 
   // Days the guest took out of their calendar stay out, unless the series moved.
-  const removed = new Set(master && sameTimes ? yield* dateKeys(master, "EXDATE", zone) : []);
+  const takenOut = new Set(master ? yield* dateKeys(master, "EXDATE", zone) : []);
+  const removed = sameTimes ? takenOut : new Set<string>();
   const gone = new Set(takesMaster ? yield* dateKeys(newMaster, "EXDATE", zone) : []);
 
   const out = new Days();
@@ -178,25 +225,27 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
   if (!changed) return "current";
 
   if (takesMaster) {
-    const days = sameTimes ? yield* keptDays(master!, zone) : new Map<string, boolean>();
+    const days = sameStarts ? yield* keptDays(master!, zone) : new Map<string, boolean>();
+    const following = dayFollowing(master!, newMaster, mine);
     for (const [key, wasExcluded] of days) {
       // Taken out by the guest, or by the organizer since, with this version or one before it.
       const day = out.get(key) ?? byKey.get(key);
-      const isOff = removed.has(key) || (gone.has(key) && !wasExcluded) || (!!day && isCancelled(day));
+      const isOff = takenOut.has(key) || (gone.has(key) && !wasExcluded) || (!!day && isCancelled(day));
       if (isOff) days.delete(key);
     }
     for (const [key, v] of byKey) {
       if (out.has(key)) continue;
       yield;
-      const isUsual = whenOf(v) === whenOfSlot(master!, key);
-      if (!days.has(key)) {
-        // The new version has no such day. One the organizer had changed is a
-        // plain day again; one only the guest did something to (their answer, an
-        // alarm) keeps that, with the new texts.
-        const same = (name: string) => prop(v, name)?.value === prop(master!, name)?.value;
-        if (!sameTimes || !isUsual || gone.has(key) || !["SUMMARY", "DESCRIPTION", "LOCATION", "STATUS"].every(same)) continue;
+      if (days.has(key)) {
+        out.set(key, following(key, v));
+        continue;
       }
-      out.set(key, isUsual ? merge(dayOf(newMaster, whenLines(v)), v, mine, false) : v);
+      // The new version has no such day. One the organizer had changed is a
+      // plain day again; one only the guest did something to (their answer, an
+      // alarm) keeps that, with the new texts.
+      const same = (name: string) => prop(v, name)?.value === prop(master!, name)?.value;
+      if (!sameTimes || whenOf(v) !== whenOfSlot(master!, key) || gone.has(key) || !["SUMMARY", "DESCRIPTION", "LOCATION", "STATUS"].every(same)) continue;
+      out.set(key, merge(dayOf(newMaster, whenLines(v)), v, mine, false));
     }
     series = yield* withDays(series!, newMaster, days, zone, out);
   } else for (const [key, v] of byKey) if (!out.has(key)) out.set(key, v);
