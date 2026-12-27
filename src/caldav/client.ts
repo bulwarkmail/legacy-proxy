@@ -310,10 +310,14 @@ export class CalDavClient extends CardDavClient {
    * PUT an iCalendar resource. `ifMatch` makes the write conditional on the stored version. Without it a
    * create sends `If-None-Match: *`; `overwrite` is for an update whose
    * resource came without an etag, which can only be written unconditionally.
+   * `noReply` asks a server that schedules by itself to send no answer for this write (RFC 6638 §8.1).
    */
-  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean } = {}): Promise<{ etag: string | null }> {
+  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean; noReply?: boolean } = {}): Promise<{ etag: string | null }> {
     this.forget(href);
-    return this.putResource(href, ics, { ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite });
+    return this.putResource(href, ics, {
+      ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite,
+      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+    });
   }
 
   /** Throws notFound when the server has no such resource. */

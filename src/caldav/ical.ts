@@ -634,6 +634,40 @@ export function occurrenceKey(v: Component, tz: string | null): string | null {
   return d ? inZone(d, tz) : null;
 }
 
+/** The zone of a VEVENT's start, null for a whole day or floating time. */
+export function zoneOfStart(v: Component): string | null {
+  return parseDate(prop(v, "DTSTART"))?.tz ?? null;
+}
+
+/** When a VEVENT takes place, written the same way for the same times, whatever zone they are given in. */
+export function whenOf(v: Component): string {
+  const start = parseDate(prop(v, "DTSTART"));
+  if (!start) return "";
+  const end = parseDate(prop(v, "DTEND"));
+  const duration = prop(v, "DURATION")?.value ?? (start.date ? "P1D" : "PT0S");
+  const from = utcMs(start);
+  const to = end ? utcMs(end) : endMs(start.local, start.tz ?? "Etc/UTC", duration);
+  const rule = (prop(v, "RRULE")?.value ?? "").toUpperCase().split(";").filter((p) => p && p !== "INTERVAL=1").sort();
+  // A series follows its zone's clock changes, so the zone counts there.
+  return JSON.stringify([from, to, start.date, start.date || start.tz !== null, rule, rule.length ? start.tz : null]);
+}
+
+/** As whenOf, for a day of the series `master` that wasn't changed. */
+export function whenOfSlot(master: Component, key: string): string {
+  const start = parseDate(prop(master, "DTSTART"));
+  if (!start) return "";
+  const end = parseDate(prop(master, "DTEND"));
+  const duration = prop(master, "DURATION")?.value ?? (end ? durationBetween(start, end, start.date) : start.date ? "P1D" : "PT0S");
+  const zone = start.tz ?? "Etc/UTC";
+  return JSON.stringify([localToUtc(key, zone), endMs(key, zone, duration), start.date, start.date || start.tz !== null, [], null]);
+}
+
+/** SEQUENCE and DTSTAMP of a VEVENT: which version of the organizer's it is. */
+export function versionOf(v: Component): { sequence: number; stamp: number } {
+  const stamp = utcStamp(prop(v, "DTSTAMP"));
+  return { sequence: Number(prop(v, "SEQUENCE")?.value ?? 0) || 0, stamp: stamp ? Date.parse(stamp) : 0 };
+}
+
 /** The date's wall clock in `tz` (unchanged when either side is floating). */
 function inZone(d: IcalDate, tz: string | null): string {
   if (!tz || !d.tz || d.tz === tz || d.date) return d.local;

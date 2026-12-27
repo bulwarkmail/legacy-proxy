@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import {
   CALENDARS_CAPABILITY,
+  INVITATION_UPDATES_CAPABILITY,
   CONTACTS_CAPABILITY,
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
@@ -64,6 +65,7 @@ export function buildSession(
   };
   if (hasContacts) accountCaps[CONTACTS_CAPABILITY] = contactsCapabilityProps();
   if (hasCalendars) accountCaps[CALENDARS_CAPABILITY] = calendarsCapabilityProps();
+  if (hasCalendars) accountCaps[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) accountCaps[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsAccountCapabilityProps(scripts);
 
   const primaryAccounts: Record<string, string> = {
@@ -88,7 +90,7 @@ export function buildSession(
     [SIEVE_CAPABILITY]: {},
   };
   if (hasContacts) capabilities[CONTACTS_CAPABILITY] = contactsCapabilityProps();
-  if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = {};
+  if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = capabilities[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) capabilities[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsCapabilityProps(scripts);
 
   return {

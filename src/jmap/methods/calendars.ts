@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
-import { eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
@@ -21,8 +21,10 @@ import { everybody, organizerOf, type ItipMessage, type StoredEvent } from "../.
 import { accountTurns } from "../../sieve/turns.js";
 import { deliver, earlierTry, fileInSent, isMine, messagesFor, type Delivery, type SchedulingCtx } from "./scheduling.js";
 import { sameMailbox } from "./submission.js";
-import { readBlob } from "../blobs.js";
-import { accountNotFound, JmapError, unsupportedFilter } from "../errors.js";
+import { fromHeaderOf, readBlob } from "../blobs.js";
+import { headerValues, isPlainAddress, parseAddressList } from "../../mapping/buildMime.js";
+import { takeOver } from "../../caldav/takeOver.js";
+import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 
 export interface CalendarCtx {
   account: AccountRow;
@@ -1108,4 +1110,81 @@ export async function calendarEventParse(
     else notParsable.push(blobId);
   }
   return { accountId: args.accountId, parsed, notParsable, notFound };
+}
+
+// -- CalendarEvent/takeOver ----------------------------------------------------------
+
+/**
+ * - `updated`: the stored event has the organizer's version now; with
+ *   `onlyCheck`, `newer`: it would.
+ * - `current`: the calendar holds this version or a later one.
+ * - `notFound`: no event with this UID in the calendars.
+ * - `notFromOrganizer`: the mail isn't from the organizer of the stored event.
+ * - `notAnUpdate`: the part is no invitation to one meeting, or to one the
+ *   user organizes.
+ */
+type TakeOverOutcome = "updated" | "newer" | "current" | "notFound" | "notFromOrganizer" | "notAnUpdate";
+
+/**
+ * Puts the version of a meeting that a mail carries over the copy in the
+ * calendar. `blobId` is the mail's calendar part, as for CalendarEvent/parse;
+ * an upload is refused, as nobody sent it. Only the organizer of the *stored*
+ * event can change it: the mail has to be from their address, or from the one
+ * the stored event names as sending for them. The organizer named in the file
+ * is the sender's own text.
+ *
+ * From is what the mail says. Whether the mail server vouches for it
+ * (Authentication-Results) is for the client to judge, which knows the servers
+ * to believe, and to call this on the user's word only.
+ */
+export async function calendarEventTakeOver(
+  args: { accountId: string; blobId: string; onlyCheck?: boolean },
+  ctx: CalendarCtx & { store: Store; pool: ImapPool },
+): Promise<{ accountId: string; outcome: TakeOverOutcome; id: string | null }> {
+  checkAccount(args.accountId, ctx);
+  const answer = (outcome: TakeOverOutcome, id: string | null = null) => ({ accountId: args.accountId, outcome, id });
+  if (typeof args.blobId !== "string" || !args.blobId.startsWith("P")) throw invalidArguments("blobId must be a part of a mail");
+  const blob = await readBlob(args.blobId, ctx, MAX_PARSE_BYTES);
+  if (!blob) throw new JmapError("blobNotFound", "no such mail part");
+  const text = blob.body.toString("utf8");
+  if (blob.body.length > MAX_PARSE_BYTES || hasMoreEntriesThan(text, MAX_INVITATION_ENTRIES)) return answer("notAnUpdate");
+  const sent = await icalToEventsInSlices(text);
+  const uid = sent[0]?.uid;
+  const named = sent[0] && organizerOf(sent[0]);
+  if (!uid || !named || sent.some((e) => e.method !== "request" || e.uid !== uid || !sameMailbox(organizerOf(e)?.email ?? "", named.email))) {
+    return answer("notAnUpdate");
+  }
+
+  const header = await fromHeaderOf(args.blobId, ctx);
+  const from = header ? headerValues(header, "from").flatMap(parseAddressList) : [];
+  const sender = from.length === 1 ? from[0]!.address : null;
+  if (!sender || !isPlainAddress(sender)) return answer("notFromOrganizer");
+
+  const client = makeClient(ctx);
+  const scheduling = new Scheduling(client, ctx, false);
+  const { ids } = await queryAll(ctx, { uid: String(uid) });
+  if (ids.length === 0) return answer("notFound");
+  let outcome = answer("notFromOrganizer");
+  for (const id of ids) {
+    const parts = splitEventId(id)!;
+    const done = await eventTurn(`${ctx.account.id}\n${parts.href}`, async () => {
+      const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+      const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
+      const organizer = event && organizerOf(event);
+      if (!res || !event || !organizer) return null;
+      const sentBy = Object.values((event.participants ?? {}) as Record<string, { roles?: { owner?: boolean }; sentBy?: string }>).find((p) => p.roles?.owner)?.sentBy;
+      if (!sameMailbox(organizer.email, named.email) || ![organizer.email, ...(sentBy ? [sentBy] : [])].some((a) => sameMailbox(a, sender))) return null;
+      if (await scheduling.isOwn(organizer.email)) return answer("notAnUpdate", id);
+      const mine = new Set<string>();
+      for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
+      const ics = takeOver(await componentsInSlices(res.data), await componentsInSlices(text), mine);
+      if (ics === null) return answer("current", id);
+      if (args.onlyCheck) return answer("newer", id);
+      await client.putEvent(parts.href, ics, res.etag, { overwrite: true, noReply: true });
+      return answer("updated", id);
+    });
+    if (done) outcome = done;
+    if (done && done.outcome !== "notAnUpdate") break;
+  }
+  return outcome;
 }
