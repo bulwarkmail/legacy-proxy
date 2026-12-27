@@ -73,17 +73,38 @@ describe("the contacts server gets a deadline and a size bound", () => {
   });
 
   it("asks for cards with large photos in smaller lots when the answer is too large", async () => {
-    const card = (i: number) => `BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c${i}\r\nFN:C ${i}\r\nPHOTO;ENCODING=b;TYPE=JPEG:${"QUJD".repeat(5000)}\r\nEND:VCARD\r\n`;
+    const card = (i: number) => `BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c${i}\r\nFN:C ${i}\r\nPHOTO;ENCODING=b;TYPE=JPEG:${"QUJD".repeat(i === huge ? 50_000 : 5000)}\r\nEND:VCARD\r\n`;
     const lots: number[] = [];
+    let huge: number | null = null;
+    let fails: number | null = null;
     behave = (req, res) => {
       if (req.method !== "REPORT") return answer(res, req.url === BOOK ? BOOK_LIST.replace("</D:multistatus>", Array.from({ length: 9 }, (_, i) => ok(`${BOOK}${i}.vcf`, `<D:resourcetype/><D:getetag>"${i}"</D:getetag>`)).join("") + "</D:multistatus>") : BOOK_LIST);
       const wanted = [...(req as http.IncomingMessage & { text: string }).text.matchAll(/(\d)\.vcf/g)].map((m) => Number(m[1]));
       lots.push(wanted.length);
+      if (fails) return void res.writeHead(fails).end();
       answer(res, `<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${wanted.map((i) => ok(`${BOOK}${i}.vcf`, `<D:getetag>"${i}"</D:getetag><C:address-data>${card(i)}</C:address-data>`)).join("")}</D:multistatus>`);
     };
     const { list } = await contactCardGet({ accountId: "7", ids: null }, ctx);
     expect(list.map((c) => c.name?.full)).toEqual(Array.from({ length: 9 }, (_, i) => `C ${i}`));
     expect(lots).toEqual([9, 4, 2, 2, 5, 2, 3]);
+    // One that is too large alone is left out, and not asked for again.
+    resetCardDavCaches();
+    lots.length = 0;
+    const get = () => contactCardGet({ accountId: "7", ids: null }, ctx);
+    huge = 6;
+    expect((await get()).list).toHaveLength(8);
+    const n = lots.length;
+    expect((await get()).list).toHaveLength(8);
+    expect(lots).toHaveLength(n);
+    const large = Buffer.from(`${BOOK}\n${BOOK}6.vcf`).toString("base64url");
+    expect((await contactCardSet({ accountId: "7", update: { [large]: { "name/full": "x" } } }, ctx)).notUpdated).toEqual({ [large]: { type: "notFound" } });
+    // Any other failure isn't the size.
+    huge = null;
+    resetCardDavCaches();
+    lots.length = 0;
+    fails = 500;
+    await expect(get()).rejects.toThrow("500");
+    expect(lots).toEqual([9]);
   });
 
   it("answers serverUnavailable when the server does not answer in time", async () => {

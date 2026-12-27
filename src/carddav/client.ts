@@ -153,17 +153,21 @@ export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, k
 
 // vCard bodies keyed by (identity, href, etag). An etag names an exact byte
 // sequence, so an entry can never be wrong for its key -- the only staleness
-// is in the etag we matched it against, which comes from resourceListCache. A contacts app
-// re-reads the whole book on every load, so this drops nearly all the REPORT
-// traffic in steady state.
+// is in the etag we matched it against, which comes from resourceListCache. A
+// contacts app re-reads the whole book on every load, so this drops nearly all
+// the REPORT traffic in steady state. "" stands for one that is too large.
 //
 // Insertion-ordered Map as a crude LRU: the bound exists to stop enormous
 // address books from pinning memory, not to manage a working set. It counts
 // characters, as a card with a photo is a hundred times one without: a number
 // of cards would either pin gigabytes or lose a large book each time it is read.
 const vcardCache = new Map<string, string>();
-/** 256 MB, or a quarter of the memory the process has when that is less. Tests lower it. */
-export const vcardCacheLimits = { maxChars: Math.min(256 * 1024 * 1024, getHeapStatistics().heap_size_limit / 4) };
+/**
+ * 256 million, or an eighth of the bytes the process has when that is less:
+ * a card with one letter outside Latin-1 takes two bytes a character. Tests
+ * lower it.
+ */
+export const vcardCacheLimits = { maxChars: Math.min(256 * 1024 * 1024, getHeapStatistics().heap_size_limit / 8) };
 /** What an entry takes beside its text. */
 const ENTRY_CHARS = 200;
 let vcardChars = 0;
@@ -437,8 +441,7 @@ export class CardDavClient {
   /** The kept listing of a book's cards, null when there is none that holds. */
   private keptListing(bookHref: string): ResourceListEntry | null {
     const kept = freshEntry(resourceListCache.get(`${this.cacheKey}|${bookHref}`), RESOURCE_LIST_TTL_MS);
-    if (!kept) return null;
-    return kept.version === null ? freshEntry(kept, BOOK_LIST_TTL_MS) : this.isCurrent(bookHref, kept) ? kept : null;
+    return kept && (kept.version === null || this.isCurrent(bookHref, kept)) ? kept : null;
   }
 
   /** List the .vcf resources in a single address-book collection. */
@@ -540,12 +543,13 @@ export class CardDavClient {
       const etag = etags?.get(href);
       const hit = etag ? cachedBody(this.vcardKey(href, etag)) : undefined;
       const running = underWay.get(cardKey(href)) as Promise<VCardResource[]> | undefined;
+      if (hit === "") continue;
       if (etag && hit !== undefined) out.push({ href, etag, data: hit });
       else if (running) awaited.set(running, (awaited.get(running) ?? new Set()).add(href));
       else hrefsToFetch.push(href);
     }
     if (hrefsToFetch.length > 0) {
-      const asked = this.readCards(bookHref, hrefsToFetch);
+      const asked = this.readCards(bookHref, hrefsToFetch, etags);
       const keys = hrefsToFetch.map(cardKey);
       for (const key of keys) underWay.set(key, asked);
       try {
@@ -558,7 +562,8 @@ export class CardDavClient {
     return out;
   }
 
-  private async readCards(bookHref: string, hrefsToFetch: string[]): Promise<VCardResource[]> {
+  /** Asks for the cards, for fewer at a time while the answer is too large. One that is too large by itself is left out. */
+  private async readCards(bookHref: string, hrefsToFetch: string[], etags?: Map<string, string | null>): Promise<VCardResource[]> {
     const out: VCardResource[] = [];
     const body =
       `<?xml version="1.0" encoding="utf-8" ?>\n` +
@@ -571,10 +576,17 @@ export class CardDavClient {
     try {
       xml = await this.request("REPORT", bookHref, body, { Depth: "1" });
     } catch (e) {
-      // Cards with large photos: fewer at a time.
-      if (!(e instanceof TooLarge) || hrefsToFetch.length < 2) throw e;
+      if (!(e instanceof TooLarge)) throw e;
+      if (hrefsToFetch.length < 2) {
+        const [href] = hrefsToFetch as [string];
+        log.warn({ href, maxBytes: cardDavLimits.maxResponseBytes }, "a contact is too large to be read; left out");
+        // Not asked for again until it changes: finding it takes several large answers.
+        const etag = etags?.get(href);
+        if (etag) rememberVCard(this.vcardKey(href, etag), "");
+        return [];
+      }
       const half = hrefsToFetch.length >> 1;
-      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half))), ...(await this.readCards(bookHref, hrefsToFetch.slice(half)))];
+      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];
     }
     const responses = splitResponses(xml);
     for (const r of responses) {

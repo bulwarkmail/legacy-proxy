@@ -17,7 +17,7 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
 import { CardDavClient, davOptions, CardDavConflict, canWriteContent, withoutTrailingSlashes, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
 import { normalizeHref } from "../../caldav/client.js";
-import { parseVCards, settleAddresses, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
+import { parseVCards, settleAddresses, settleDates, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
@@ -146,8 +146,11 @@ function bookState(b: AddressBookInfo): string {
   return crypto.createHash("sha1").update(seed).digest("base64url").slice(0, 12);
 }
 
+/** Goes up when cards are handed out in another form, so that clients that keep them ask again. 2: dates and types (#157). */
+const CARD_FORM = 2;
+
 function combinedState(books: AddressBookInfo[]): string {
-  const h = crypto.createHash("sha1");
+  const h = crypto.createHash("sha1").update(`${CARD_FORM}\0`);
   for (const b of books) h.update(b.href + "\0" + (b.ctag ?? "") + "\0");
   return h.digest("base64url").slice(0, 16);
 }
@@ -592,7 +595,8 @@ export async function contactCardSet(
       const before = structuredClone(current);
       const draft = current as unknown as Record<string, unknown>;
       applyPatch(draft, cleaned);
-      settleAddresses(draft, before);
+      settleAddresses(draft, before, cleaned);
+      settleDates(draft, existing.data);
       const updateUnstored = unstored(draft);
       if (updateUnstored) {
         (out.notUpdated ??= {})[id] = updateUnstored;

@@ -242,14 +242,36 @@ describe("serializeVCard", () => {
     ["BDAY:20000229T230000Z", { "@type": "Timestamp", utc: "2000-02-29T23:00:00Z" }],
     // No day before in UTC.
     ["BDAY:20000229T003000+0200", { "@type": "PartialDate", year: 2000, month: 2, day: 29 }, "BDAY:20000229"],
-    ["BDAY:20001329", "20001329"],
-    ["BDAY;VALUE=text:circa 1800", "circa 1800", "BDAY:circa 1800"],
+    ["BDAY:20001329", "20001329", "BDAY;VALUE=text:20001329"],
+    ["BDAY;VALUE=text:circa 1800\\, May", "circa 1800, May"],
+    // As a 3.0 card has it, see below.
+    ["BDAY;VALUE=text:2000-02", { "@type": "PartialDate", year: 2000, month: 2 }, "BDAY:2000-02"],
   ])("hands out %s as a date of JSContact", (line, date, after = line) => {
     const [c] = parseVCards(card("4.0", line));
     expect(c!.anniversaries).toEqual({ b1: { kind: "birth", date } });
     expect(linesOf(serializeVCard(c!))).toContain(after);
     // One that nobody changed stays as it was written.
     expect(linesOf(serializeVCard(c!, { preserveFrom: card("4.0", line) }))).toContain(line);
+  });
+
+  // A 3.0 card has no dates with parts left out, and Cyrus refuses the card for one.
+  it.each<[object | string, string]>([
+    [{ month: 2, day: 28 }, ";X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    ["--0228", ";X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    [{ year: 2010, month: 5 }, ";VALUE=text:2010-05"],
+    [{ year: 2010 }, ";VALUE=text:2010"],
+    [{ month: 2 }, ";VALUE=text:--02"],
+    [{ day: 28 }, ";VALUE=text:---28"],
+    [{ year: 2010, month: 5, day: 3 }, ":20100503"],
+    ["circa 1800", ";VALUE=text:circa 1800"],
+  ])("writes %j into a 3.0 card so that servers take it, and reads the same", (date, line) => {
+    const stored = card("3.0", "NOTE:x");
+    const kinds = { b1: "birth", w1: "wedding", d1: "death" } as const;
+    const anniversaries = Object.fromEntries(Object.entries(kinds).map(([id, kind]) => [id, { kind, date }]));
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, anniversaries } as never, { preserveFrom: stored });
+    expect(linesOf(text).filter((l) => /^(BDAY|ANNIV|DEATH)/.test(l)).sort()).toEqual([`ANNIVERSARY${line}`, `BDAY${line}`, `DEATHDATE${line}`]);
+    const read = parseVCards(text)[0]!.anniversaries!;
+    for (const { date: d } of Object.values(read)) expect(d).toEqual(date === "circa 1800" ? date : { "@type": "PartialDate", ...(typeof date === "string" ? { month: 2, day: 28 } : date) });
   });
 
   it.each([

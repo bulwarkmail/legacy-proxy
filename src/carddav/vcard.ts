@@ -871,10 +871,13 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
 
   for (const [id, an] of Object.entries(c.anniversaries ?? {})) {
     if (!an) continue;
-    const date = formatDate(an.date);
+    // A date in the text of an older client says the same as one of its parts.
+    const read = typeof an.date === "string" ? dateOf(an.date.trim()) : an.date;
+    const date = formatDate(read ?? an.date);
     if (!date) continue;
     const prop = an.kind === "birth" ? "BDAY" : an.kind === "death" ? "DEATHDATE" : "ANNIVERSARY";
-    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined }, date, `anniversaries/${id}`);
+    // Without VALUE=text a server can drop what is no date (Cyrus does).
+    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined, VALUE: read ? undefined : ["text"] }, read ? date : escapeValue(date), `anniversaries/${id}`);
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
@@ -1087,10 +1090,22 @@ function fileType(name: string, mediaType: string): string[] {
   return type ? [type.startsWith(`${family}/`) ? type.slice(family.length + 1).toUpperCase() : type] : [];
 }
 
+/**
+ * Only 4.0 has dates with parts left out, and a server can refuse the whole
+ * card for one (Cyrus). A day without its year is written as Apple does, any
+ * other as text.
+ */
+function dateInVersion3(params: NonNullable<OutLine["params"]>, value: string): { params: NonNullable<OutLine["params"]>; value: string } {
+  const day = /^--(\d{2})(\d{2})$/.exec(value);
+  if (day) return { params: { ...params, "X-APPLE-OMIT-YEAR": ["1604"] }, value: `1604-${day[1]}-${day[2]}` };
+  return { params: /^(\d{4}(-\d{2})?|--\d{2}|---\d{2})$/.test(value) ? { ...params, VALUE: ["text"] } : params, value };
+}
+
 /** A 4.0 line as vCard 3.0 writes it (RFC 2426): TYPE=pref, a file as ENCODING=b, Apple's names for groups and social profiles. */
 function toVersion3({ name, params = {}, value }: OutLine): OutLine {
   if (name === "KIND" || name === "MEMBER") return { name: `X-ADDRESSBOOKSERVER-${name}`, params, value };
   if (name === "SOCIALPROFILE") name = "X-SOCIALPROFILE";
+  if (name === "BDAY" || name === "ANNIVERSARY" || name === "DEATHDATE") return { name, ...dateInVersion3(params, value) };
   const first = params["PREF"]?.[0] === "1";
   const types = [...(params["TYPE"] ?? []), ...(first ? ["pref"] : [])];
   const rest = { ...params, TYPE: types, PREF: first ? undefined : params["PREF"] };
@@ -1140,9 +1155,13 @@ const PLAIN_FIELDS = ["street", "locality", "region", "postcode", "country"] as 
  * An address is handed out in three forms: components, plain fields and as one
  * text. A client that changes one form sends the others as they were, or
  * leaves them alone. This takes those out that no longer fit, the components
- * being the first to count. `before` is the card as stored, null for a new one.
+ * being the first to count. `before` is the card as stored, null for a new
+ * one, and `patch` what the client sent for it.
+ *
+ * Clients of RFC 9553 know no plain fields and leave them all out. One that is
+ * missing beside others was taken out.
  */
-export function settleAddresses(card: Record<string, unknown>, before: JsContact | null): void {
+export function settleAddresses(card: Record<string, unknown>, before: JsContact | null, patch: Record<string, unknown> = {}): void {
   const addresses = (card["addresses"] ?? {}) as NonNullable<JsContact["addresses"]>;
   if (typeof addresses !== "object") return;
   for (const [id, a] of Object.entries(addresses)) {
@@ -1150,7 +1169,11 @@ export function settleAddresses(card: Record<string, unknown>, before: JsContact
     const old = before?.addresses?.[id];
     const isNewIn = (form: (x: typeof a) => unknown) => !old || sortedJson(form(a)) !== sortedJson(form(old));
     const newComponents = !!a.components?.length && isNewIn((x) => withoutType(x.components));
-    if (old && a.full === old.full && (newComponents || isNewIn((x) => PLAIN_FIELDS.map((f) => x[f] ?? null)))) delete a.full;
+    for (const field of PLAIN_FIELDS) if (patch[`addresses/${id}/${field}`] === null) a[field] = "";
+    const sendsPlain = PLAIN_FIELDS.some((f) => a[f] != null);
+    if (old && sendsPlain && !newComponents) for (const field of PLAIN_FIELDS) if (old[field]) a[field] ??= "";
+    const newPlain = sendsPlain && isNewIn((x) => PLAIN_FIELDS.map((f) => x[f] ?? null));
+    if (old && a.full === old.full && (newComponents || newPlain)) delete a.full;
     if (!newComponents) continue;
     const kinds = new Set(a.components!.map((c) => c.kind));
     const says = (field: string) => (field === "street" ? STREET_KINDS.some((k) => kinds.has(k)) : kinds.has(field));
@@ -1181,6 +1204,23 @@ function addressFields(a: NonNullable<JsContact["addresses"]>[string]): string[]
   return fields;
 }
 
+/**
+ * A year that a stored card names as left out (X-APPLE-OMIT-YEAR) is none in
+ * what a client sends for that date either: an older one was given the date
+ * with it. `text` is the card as stored.
+ */
+export function settleDates(card: Record<string, unknown>, text: string): void {
+  const dates = (card["anniversaries"] ?? {}) as NonNullable<JsContact["anniversaries"]>;
+  if (typeof dates !== "object") return;
+  for (const { key, raw } of storedLines(text, false)) {
+    const an = key.startsWith("anniversaries/") ? dates[key.slice("anniversaries/".length)] : undefined;
+    const omitted = Number(parseLine(raw, true)?.params["X-APPLE-OMIT-YEAR"]?.[0]);
+    if (!an || !omitted) continue;
+    const date = typeof an.date === "string" ? dateOf(an.date.trim()) : an.date;
+    if (date && "year" in date && date.year === omitted) an.date = { "@type": "PartialDate", month: date.month, day: date.day };
+  }
+}
+
 const DATE = /^(?:(\d{4})(?:-?(\d{2})-?(\d{2})|-(\d{2}))?|--(\d{2})(?:-?(\d{2}))?|---(\d{2}))(?:[T ].*)?$/;
 
 /**
@@ -1191,8 +1231,17 @@ const DATE = /^(?:(\d{4})(?:-?(\d{2})-?(\d{2})|-(\d{2}))?|--(\d{2})(?:-?(\d{2}))
  */
 function readDate(p: ParsedLine): AnniversaryDate | string | null {
   const text = unescapeValue(p.value).trim();
+  const date = dateOf(text);
+  if (!date) return text || null;
+  // Apple gives a birthday without a year one, and says which.
+  if ("year" in date && date.month && Number(p.params["X-APPLE-OMIT-YEAR"]?.[0]) === date.year) delete date.year;
+  return date;
+}
+
+/** A date as vCard writes one; null for any other text. */
+function dateOf(text: string): AnniversaryDate | null {
   const m = DATE.exec(text);
-  if (!m || p.params["VALUE"]?.[0]?.toLowerCase() === "text") return text || null;
+  if (!m) return null;
   if (/[T ].*Z$/i.test(text)) {
     const utc = readTime(text);
     if (utc) return { "@type": "Timestamp", utc };
@@ -1201,12 +1250,10 @@ function readDate(p: ParsedLine): AnniversaryDate | string | null {
     const n = found.find((x) => x !== undefined);
     return n === undefined ? undefined : Number(n);
   };
-  let year = number(m[1]);
+  const year = number(m[1]);
   const month = number(m[2], m[4], m[5]);
   const day = number(m[3], m[6], m[7]);
-  if ((month !== undefined && (month < 1 || month > 12)) || (day !== undefined && (day < 1 || day > 31))) return text;
-  // Apple gives a birthday without a year one, and says which.
-  if (year !== undefined && month && Number(p.params["X-APPLE-OMIT-YEAR"]?.[0]) === year) year = undefined;
+  if ((month !== undefined && (month < 1 || month > 12)) || (day !== undefined && (day < 1 || day > 31))) return null;
   return { "@type": "PartialDate", ...(year === undefined ? {} : { year }), ...(month ? { month } : {}), ...(day ? { day } : {}) };
 }
 
