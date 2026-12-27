@@ -6,6 +6,7 @@
 import { escapeValue, fold, parseLine, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { applyPatch } from "../jmap/methods/dav.js";
+import { occurrencesAmong } from "./recurrence.js";
 import { WINDOWS_ZONES } from "./windows-zones.js";
 import { finish, inSlices, type Steps } from "../util/slices.js";
 import crypto from "node:crypto";
@@ -575,11 +576,14 @@ interface IcalDate {
   date: boolean;
 }
 
-/** The occurrences a VEVENT's RDATEs add, as LocalDateTimes in `tz`. */
-function* rdateKeys(master: Component, tz: string | null): Steps<string[]> {
+/** The occurrences a VEVENT's RDATEs add. */
+const rdateKeys = (master: Component, tz: string | null) => dateKeys(master, "RDATE", tz);
+
+/** The dates of all lines called `name` of a VEVENT, such as EXDATE, as LocalDateTimes in `tz`. */
+export function* dateKeys(master: Component, name: string, tz: string | null): Steps<string[]> {
   const keys: string[] = [];
   let n = 0;
-  for (const rd of master.props.filter((p) => p.name === "RDATE")) {
+  for (const rd of master.props.filter((p) => p.name === name)) {
     for (const v of pieces(rd.value)) {
       if (++n % EVERY === 0) yield;
       // VALUE=PERIOD is start/end or start/duration: the start is the slot.
@@ -632,6 +636,39 @@ function prefixedZone(tzid: string): string | undefined {
 export function occurrenceKey(v: Component, tz: string | null): string | null {
   const d = parseDate(prop(v, "RECURRENCE-ID"));
   return d ? inZone(d, tz) : null;
+}
+
+/** When a VEVENT starts, as occurrenceKey. */
+export function startKey(v: Component, tz: string | null): string | null {
+  const d = parseDate(prop(v, "DTSTART"));
+  return d ? inZone(d, tz) : null;
+}
+
+/** Those of `wanted` that are days of the series `master`, and the days that are taken out of it (EXDATE). */
+export function* daysOfSeries(master: Component, wanted: Set<string>): Steps<{ slots: Set<string>; excluded: Set<string> }> {
+  const start = parseDate(prop(master, "DTSTART"));
+  if (!start) return { slots: new Set(), excluded: new Set() };
+  const excluded = new Set(yield* dateKeys(master, "EXDATE", start.tz));
+  const rrule = prop(master, "RRULE");
+  const slots = rrule ? yield* occurrencesAmong(yield* rruleSteps(rrule.value, start.tz), start.local, wanted) : new Set<string>();
+  for (const key of [start.local, ...(yield* dateKeys(master, "RDATE", start.tz))]) if (wanted.has(key)) slots.add(key);
+  for (const key of excluded) slots.delete(key);
+  return { slots, excluded };
+}
+
+/** DTSTART, RECURRENCE-ID or RDATE for the occurrence `key`, written as the series `master` writes its start. */
+export function lineOfSlot(name: string, master: Component, key: string): ParsedLine {
+  const start = prop(master, "DTSTART")!;
+  const compact = key.replace(/[-:]/g, "");
+  return { name, params: start.params, value: start.value.includes("T") ? `${compact}${/z\s*$/i.test(start.value) ? "Z" : ""}` : compact.slice(0, 8) };
+}
+
+/** When the occurrence `key` of the series `master` takes place, as lines of a VEVENT of its own. */
+export function slotLines(master: Component, key: string): ParsedLine[] {
+  const start = parseDate(prop(master, "DTSTART"));
+  const end = parseDate(prop(master, "DTEND"));
+  const duration = prop(master, "DURATION")?.value ?? (start && end ? durationBetween(start, end, start.date) : start?.date ? "P1D" : "PT0S");
+  return [lineOfSlot("RECURRENCE-ID", master, key), lineOfSlot("DTSTART", master, key), { name: "DURATION", params: {}, value: duration }];
 }
 
 /** The zone of a VEVENT's start, or of another of its dates; null for a whole day or floating time. */

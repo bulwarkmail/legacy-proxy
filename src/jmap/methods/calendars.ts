@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
+import { inSlices, TookTooLong } from "../../util/slices.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
@@ -19,7 +20,7 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, type Person, type StoredEvent } from "../../caldav/itip.js";
 import { accountTurns } from "../../sieve/turns.js";
-import { deliver, earlierTry, fileInSent, isMine, listed, planFor, withoutAddresses, type Delivery, type Plan, type SchedulingCtx } from "./scheduling.js";
+import { deliver, earlierTry, fileInSent, isMine, listed, mergeReasons, planFor, reasonOf, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
 import { sameMailbox } from "./submission.js";
 import { mailHeadersOf, readBlob } from "../blobs.js";
 import { isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
@@ -625,7 +626,8 @@ function itemFailed(op: string, id: string, e: unknown, props?: string[]): SetEr
   const err = errorFor(e);
   // Addresses are personal data, as in the log of what was sent.
   const said = err.description === undefined ? {} : { description: withoutAddresses(err.description) };
-  log.warn({ op, id, ...err, ...said, ...(props ? { props } : {}) }, "CalendarEvent/set item failed");
+  const reason = err.reason && { reason: err.reason.code };
+  log.warn({ op, id, ...err, ...said, ...reason, ...(props ? { props } : {}) }, "CalendarEvent/set item failed");
   return err;
 }
 
@@ -843,7 +845,7 @@ class Scheduling {
     if (announced === false) return { ...otherwise, unknown: false };
     const certain = await planOf(isStored);
     const people = (plan: Plan, all: boolean) => plan.messages.filter((m) => all || !m.courtesy).reduce((n, m) => n + m.to.length, 0);
-    if (!mayNotRefuse && this.sender !== "proxy" && people(otherwise, false) > people(certain, false)) throw new JmapError("forbidden", UNKNOWN_SENDER);
+    if (!mayNotRefuse && this.sender !== "proxy" && people(otherwise, false) > people(certain, false)) throw new JmapError("forbidden", UNKNOWN_SENDER.description, { reason: { code: UNKNOWN_SENDER.code } });
     return { ...certain, unknown: people(otherwise, true) > people(certain, true) };
   }
 
@@ -890,16 +892,16 @@ class Scheduling {
     change: { before: StoredEvent | null; after: StoredEvent | null; sequence: number },
     save: () => Promise<void>,
     { seen = new Map<string, number>(), savesAnyway = false }: { seen?: Map<string, number>; savesAnyway?: boolean } = {},
-  ): Promise<string | null> {
+  ): Promise<Reason[] | null> {
     const { before, after } = change;
     const { store, pool, account } = this.ctx;
-    const delivery: Delivery = { create: before === null, seen, raws: [], told: false, notTold: [], savesAnyway };
+    const delivery: Delivery = { create: before === null, seen, raws: [], told: [], notTold: [], savesAnyway };
     let plan: Plan & { unknown: boolean } = { ...NO_PLAN, unknown: false };
     try {
       if (this.asked) plan = await this.plan(cal.href, before, after, change.sequence, savesAnyway);
     } catch (e) {
       if ((after !== null && !savesAnyway) || !(e instanceof JmapError)) throw e;
-      delivery.notTold.push(e.message);
+      delivery.notTold.push(reasonOf(e));
       if (savesAnyway) log.warn({ err: withoutAddresses(e.message) }, "an event is changed without telling anybody");
     }
     if (plan.messages.length > 0 && !canWriteContent(cal.privileges)) {
@@ -911,9 +913,9 @@ class Scheduling {
       try {
         await save();
       } catch (e) {
-        if (!delivery.told) throw e;
+        if (delivery.told.length === 0) throw e;
         const err = errorFor(e);
-        throw new JmapError(err.type, `the message about this change went out, but the change wasn't saved: ${err.description ?? err.type}`);
+        throw new JmapError(err.type, `the message about this change went out, but the change wasn't saved: ${err.description ?? err.type}`, { reason: { code: "notSaved", told: [...new Set(delivery.told)] } });
       }
       store?.invitationSaved(account.id, uid);
       if (after === null) store?.dropInvitedGuests(account.id, uid);
@@ -921,14 +923,14 @@ class Scheduling {
     } finally {
       if (delivery.raws.length) await fileInSent(delivery.raws, ctx);
     }
-    const notes = [
+    const notes: Reason[] = [
       ...delivery.notTold,
       ...(plan.unknown ? [UNKNOWN_SENDER] : []),
-      ...(plan.over ? ["the meeting is over, so nobody was written to"] : []),
-      ...(plan.untold.length ? [`no cancellation went to ${listed(plan.untold)}, who got no invitation from here`] : []),
-      ...(plan.unreachable.length ? [`${listed(plan.unreachable)} can't be written to without an email address`] : []),
+      ...(plan.over ? [{ code: "over" as const, description: "the meeting is over, so nobody was written to" }] : []),
+      ...(plan.untold.length ? [{ code: "notInvited" as const, emails: plan.untold, description: `no cancellation went to ${listed(plan.untold)}, who got no invitation from here` }] : []),
+      ...(plan.unreachable.length ? [{ code: "noAddress" as const, emails: plan.unreachable, description: `${listed(plan.unreachable)} can't be written to without an email address` }] : []),
     ];
-    return notes.length ? notes.join("; ") : null;
+    return notes.length ? mergeReasons(notes) : null;
   }
 
   /**
@@ -944,7 +946,7 @@ class Scheduling {
   }
 }
 
-const UNKNOWN_SENDER = "the calendar server didn't say whether it sends invitations itself, so none were sent";
+const UNKNOWN_SENDER: Reason = { code: "unknownSender", description: "the calendar server didn't say whether it sends invitations itself, so none were sent" };
 const NO_PLAN: Plan = { messages: [], untold: [], unreachable: [], over: false };
 
 // Kept nowhere: the organizer is the participant with the owner role.
@@ -979,8 +981,8 @@ export async function calendarEventSet(
   // For the messages, both sides of a change are read from the files.
   const asStored = async (ics: string, ev: JsEvent, needed = args.sendSchedulingMessages) => (needed && (await icalToEventInSlices(ics, "", ""))) || ev;
   // What people who should have heard of a change didn't, and why.
-  const notTold: Record<string, string> = {};
-  const note = (id: string, why: string | null) => {
+  const notTold: Record<string, Reason[]> = {};
+  const note = (id: string, why: Reason[] | null) => {
     if (why !== null) notTold[id] = why;
   };
   const isOldClient = ctx.explainsRefusals === false;
@@ -1147,7 +1149,8 @@ export async function calendarEventSet(
     notCreated: orNull(notCreated),
     notUpdated: orNull(notUpdated),
     notDestroyed: orNull(notDestroyed),
-    // Not in JMAP: changes that are saved although somebody couldn't be told, with the reason.
+    // Not in JMAP: changes that are saved although somebody couldn't be told,
+    // with the reasons. A refused one has its reason in the SetError.
     ...(orNull(notTold) ? { notTold } : {}),
   };
 }
@@ -1267,7 +1270,8 @@ export async function calendarEventParse(
  *   `onlyCheck`, `newer`: it would.
  * - `current`: the calendar holds this version or a later one.
  * - `otherDays`: the calendar holds single days of the series only, and the
- *   mail is about the series or another day.
+ *   mail is about the series or another day. The series can be added with
+ *   `addDays`; another day can't, as an event of one file is one day here.
  * - `notFound`: no event with this UID in the calendars.
  * - `notFromOrganizer`: the mail isn't from the organizer of the stored event.
  * - `notAnUpdate`: the part is no invitation to one meeting, or can't be
@@ -1276,6 +1280,8 @@ export async function calendarEventParse(
 type TakeOverOutcome = "updated" | "newer" | "current" | "otherDays" | "notFound" | "notFromOrganizer" | "notAnUpdate";
 // Of several copies with one UID, the answer that says most.
 const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current", "notAnUpdate", "notFromOrganizer", "notFound"];
+/** How long working out one copy may take, without what others had of that time. Nothing is stored then. */
+const MAX_TAKE_OVER_MS = 5000;
 
 interface TakeOverResponse {
   accountId: string;
@@ -1303,9 +1309,12 @@ interface TakeOverResponse {
  * From is what the mail says. Whether the mail server vouches for it is for
  * the client to judge, which knows the servers to believe, and to call this
  * without `onlyCheck` on the user's word only.
+ *
+ * `addDays` puts a series in where the calendar holds single days of it, which
+ * stay as the user has them (see addSeries).
  */
 export async function calendarEventTakeOver(
-  args: { accountId: string; blobId: string; onlyCheck?: boolean },
+  args: { accountId: string; blobId: string; onlyCheck?: boolean; addDays?: boolean },
   ctx: CalendarCtx & { store: Store; pool: ImapPool },
 ): Promise<TakeOverResponse> {
   checkAccount(args.accountId, ctx);
@@ -1348,7 +1357,10 @@ export async function calendarEventTakeOver(
       if (await scheduling.isOwn(organizer.email)) return "notAnUpdate";
       const mine = new Set<string>();
       for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
-      const result = takeOver(await componentsInSlices(res.data), sentTree, mine);
+      const tree = await componentsInSlices(res.data);
+      const result = await inSlices(takeOver(tree, sentTree, mine, args.addDays === true), MAX_TAKE_OVER_MS).catch((e: unknown) => {
+        throw e instanceof TookTooLong ? new JmapError("serverFail", "the series has too many days and rules to be worked out") : e;
+      });
       if (typeof result === "string") return result;
       if (args.onlyCheck) return "newer";
       await client.putEvent(parts.href, result.ics, res.etag, { overwrite: true, noReply: true });

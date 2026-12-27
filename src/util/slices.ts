@@ -51,15 +51,29 @@ function schedule(): void {
 
 /**
  * Runs the steps in slices. Short conversions one after the other share a
- * slice, and none of them waits while it lasts.
+ * slice, and none of them waits while it lasts. Throws TookTooLong after
+ * `maxMs` of work.
  */
-export async function inSlices<T>(steps: Steps<T>): Promise<T> {
+export async function inSlices<T>(steps: Steps<T>, maxMs = Infinity): Promise<T> {
+  let spent = 0;
   for (;;) {
     const until = sliceUntil();
-    while (performance.now() < until) {
+    const from = performance.now();
+    let now = from;
+    while (now < until) {
       const r = steps.next();
       if (r.done) return r.value;
+      now = performance.now();
     }
+    spent += now - from;
+    if (spent > maxMs) throw new TookTooLong();
     await nextTurn();
+  }
+}
+
+/** The work itself, without the time others had in between, took longer than it may. */
+export class TookTooLong extends Error {
+  constructor() {
+    super("took too long");
   }
 }

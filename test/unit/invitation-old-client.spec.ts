@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { participantId } from "../../src/caldav/ical.js";
 import { setPatience } from "../../src/smtp/submit.js";
-import { connections, files, guest, idOf, keep, mails, ME, meeting, read, servers, set, stored, useInvitationHarness, withGuests } from "./invitation-harness.js";
+import { connections, files, guest, idOf, keep, mails, ME, meeting, read, said, servers, set, stored, useInvitationHarness, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 beforeEach(() => {
@@ -48,7 +48,7 @@ const UNREACHABLE = "the mail server for sending can't be reached";
 describe("while the mail server can't be reached, an old webmail", () => {
   it("can choose in the editor to save a new event without invitations", async () => {
     servers.down = true;
-    expect((await create()).notCreated).toEqual({ "new-event": { type: "forbidden", description: UNREACHABLE } });
+    expect((await create()).notCreated).toMatchObject({ "new-event": { type: "forbidden", description: UNREACHABLE } });
     expect(files.size).toBe(0);
     servers.down = false;
     expect((await create(undefined, false)).created).toHaveProperty("new-event");
@@ -58,7 +58,7 @@ describe("while the mail server can't be reached, an old webmail", () => {
   it("can choose the same for an event that doesn't repeat", async () => {
     await create();
     servers.down = true;
-    expect((await edit({ title: "Budget" })).notUpdated![idOf("m1")]).toEqual({ type: "forbidden", description: UNREACHABLE });
+    expect((await edit({ title: "Budget" })).notUpdated![idOf("m1")]).toMatchObject({ type: "forbidden", description: UNREACHABLE });
     expect(stored("m1")).toContain("SUMMARY:Planning");
     expect((await edit({ title: "Budget" }, false)).updated).toHaveProperty(idOf("m1"));
   });
@@ -69,7 +69,7 @@ describe("while the mail server can't be reached, an old webmail", () => {
     const { updated, notUpdated, notTold } = await drag();
     expect(updated).toHaveProperty(idOf("m1"));
     expect(notUpdated).toBeNull();
-    expect(notTold).toEqual({ [idOf("m1")]: UNREACHABLE });
+    expect(notTold).toEqual({ [idOf("m1")]: [{ code: "unreachable", emails: [BEN, CARA], description: UNREACHABLE }] });
     expect(stored("m1")).toContain("T150000");
     servers.down = false;
     await drag("2027-01-04T16:00:00");
@@ -117,7 +117,7 @@ describe("while the mail server can't be reached, an old webmail", () => {
     servers.refuse.set(CARA, "550 no such user");
     const { created, notTold } = await create(meeting([BEN, CARA], { uid: "m2", start: "2027-01-18T10:00:00" }));
     expect(created).toHaveProperty("new-event");
-    expect(notTold!["new-event"]).toContain(CARA);
+    expect(said(notTold!["new-event"])).toContain(CARA);
   });
 
   it("can change a day of a series that is stored without the series", async () => {
@@ -141,7 +141,7 @@ describe("while the mail server can't be reached, an old webmail", () => {
 it("a moved event reaches the guests whose address is right, and the others are named", async () => {
   await create();
   servers.refuse.set(BEN, "550 no such user");
-  expect((await drag()).notTold![idOf("m1")]).toContain(BEN);
+  expect(said((await drag()).notTold![idOf("m1")])).toContain(BEN);
   expect(mails.map((m) => m.to)).toEqual([[BEN, CARA], [CARA]]);
   // Who never got an invitation gets no cancellation.
   servers.refuse.clear();
@@ -165,13 +165,13 @@ describe("a change with several messages", () => {
 
   it("goes on after a guest the mail server took long to refuse", async () => {
     servers.refuse.set(BEN, "451 try later");
-    expect((await change()).notTold![idOf("m1")]).toContain(BEN);
+    expect(said((await change()).notTold![idOf("m1")])).toContain(BEN);
     expect(reached()).toEqual([CARA, DORA]);
   });
 
   it("ends with the one the mail server took long not to confirm, and names the others", async () => {
     servers.hangUp = true;
-    const why = (await change()).notTold![idOf("m1")]!;
+    const why = said((await change()).notTold![idOf("m1")]);
     expect(reached()).toHaveLength(1);
     for (const email of [BEN, CARA, DORA].filter((e) => !reached().includes(e))) expect(why).toContain(email);
     expect(why).toContain("wait 15 minutes");
@@ -180,9 +180,9 @@ describe("a change with several messages", () => {
   it("ends after a while when the mail server takes long to refuse everybody", async () => {
     for (const email of [BEN, CARA, DORA]) servers.refuse.set(email, "451 try later");
     servers.late = 8000;
-    const why = (await change()).notTold![idOf("m1")]!;
+    const why = said((await change()).notTold![idOf("m1")]);
     expect(connections.n).toBe(3);
-    expect(why).toContain("so nothing was sent to");
+    expect(why).toContain("nothing was sent to");
     for (const email of [BEN, CARA, DORA]) expect(why).toContain(email);
   });
 
@@ -238,7 +238,7 @@ describe("a moved event that isn't saved and is moved again", () => {
     servers.refuse.set(CARA, "451 try later");
     expect(await fail()).toContain("went out");
     expect(await fail()).toContain("went out");
-    expect((await drag()).notTold![idOf("m1")]).toContain(CARA);
+    expect(said((await drag()).notTold![idOf("m1")])).toContain(CARA);
     expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN]]);
   });
 

@@ -2,7 +2,8 @@
 // mail, over the copy in a guest's calendar. Only the organizer of the stored
 // event can change it, and what is the guest's own stays.
 
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { icalToEvents } from "../../src/caldav/ical.js";
 import { calendarEventParse, calendarEventSet, calendarEventTakeOver } from "../../src/jmap/methods/calendars.js";
 import { account, ctx, guest, idOf, inbox, keep, mailPart, mails, ME, puts, read, servers, set, store, stored, useInvitationHarness } from "./invitation-harness.js";
 
@@ -20,9 +21,9 @@ const copy = (more: string[] = []) => file(null, [
   "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT10M", "END:VALARM",
 ]);
 
-const result = (ics: string, from = `Olga <${OLGA}>`, onlyCheck = false) => {
+const result = (ics: string, from = `Olga <${OLGA}>`, onlyCheck = false, addDays?: boolean) => {
   Object.assign(inbox, { ics, from });
-  return calendarEventTakeOver({ accountId: String(account.id), blobId: mailPart(), onlyCheck }, ctx());
+  return calendarEventTakeOver({ accountId: String(account.id), blobId: mailPart(), onlyCheck, addDays }, ctx());
 };
 const open = async (...args: Parameters<typeof result>) => (await result(...args)).outcome;
 const moved = (sequence = 2, stamp?: string, organizer?: string) => file("REQUEST", [...version(sequence, stamp), ...at("14"), "SUMMARY:Review", "DESCRIPTION:Agenda", ...people("NEEDS-ACTION", organizer)]);
@@ -136,6 +137,224 @@ describe("what the calendar holds", () => {
     keep("m1", copy(["RRULE:FREQ=WEEKLY;COUNT=4"]).replace("END:VCALENDAR", [...[["11", "15"], ["18", "09"]].flatMap(([d, hour]) => ["BEGIN:VEVENT", "UID:m1", ...day(d!, hour!, 1), "DESCRIPTION:Agenda\\nDial in: 555-0100", "END:VEVENT"]), "END:VCALENDAR"].join("\r\n")));
     expect(await open(file("REQUEST", [...version(2), ...at("10"), "RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Review", ...people("NEEDS-ACTION")]))).toBe("updated");
     expect(stored("m1")!.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+  });
+});
+
+describe("a series, where the calendar holds days of it", () => {
+  const day = (d: string, hour: string, ...more: string[]) => [...version(3), `DTSTART:202701${d}T${hour}0000Z`, `DTEND:202701${d}T${hour}3000Z`, "SUMMARY:Review", ...more];
+  const id = (d: string) => `RECURRENCE-ID:202701${d}T090000Z`;
+  const alarm = ["BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT10M", "END:VALARM"];
+  /** Mondays from 4 January on, in four weeks. */
+  const series = (more: string[] = [], ...days: string[][]) =>
+    file("REQUEST", [...version(1, "20261202T080000Z"), "DTSTART;TZID=Europe/Berlin:20270104T100000", "DURATION:PT30M", "RRULE:FREQ=WEEKLY;COUNT=4", ...more, "SUMMARY:Series", ...people("NEEDS-ACTION")], ...days);
+  const add = (ics: string, onlyCheck = false) => result(ics, undefined, onlyCheck, true).then((r) => r.outcome);
+  /** The stored event as clients get it. */
+  const event = () => icalToEvents(stored("m1")!)[0]! as { title: string; recurrenceRule: object | null; participants: Record<string, { email: string; participationStatus: string }>; recurrenceOverrides: Record<string, Record<string, unknown>> | null };
+  const answer = (e: Record<string, unknown>) => Object.values((e.participants ?? {}) as Record<string, { email: string; participationStatus: string }>).find((p) => p.email === ME)?.participationStatus;
+
+  it("goes in when asked, and the days stay with the answers to them", async () => {
+    keep("m1", file(null, [id("11"), ...day("11", "15", ...people("ACCEPTED"), ...alarm)], [id("18"), ...day("18", "09", ...people("DECLINED"))]));
+    expect(await open(series())).toBe("otherDays");
+    expect(await add(series(), true)).toBe("newer");
+    expect(puts).toHaveLength(0);
+    expect(await add(series())).toBe("updated");
+    const e = event();
+    expect(e).toMatchObject({ title: "Series", recurrenceRule: { count: 4 } });
+    expect(answer(e)).toBe("needs-action");
+    expect(Object.keys(e.recurrenceOverrides!).sort()).toEqual(["2027-01-11T10:00:00", "2027-01-18T10:00:00"]);
+    expect(e.recurrenceOverrides!["2027-01-11T10:00:00"]).toMatchObject({ start: "2027-01-11T15:00:00", title: "Review", alerts: expect.any(Object) });
+    expect(Object.values(e.recurrenceOverrides!).map(answer)).toEqual(["accepted", "declined"]);
+    expect(await add(series())).toBe("current");
+  });
+
+  it("gets the days the mail changes too in their newer version", async () => {
+    keep("m1", file(null, [id("11"), ...day("11", "09", ...people("ACCEPTED"))], [id("18"), ...day("18", "09", ...people("ACCEPTED"))]));
+    const changed = (d: string, sequence: number) => [...version(sequence, "20261203T080000Z"), id(d), `DTSTART:202701${d}T090000Z`, `DTEND:202701${d}T093000Z`, "SUMMARY:With slides", ...people("NEEDS-ACTION")];
+    await add(series([], changed("11", 4), changed("18", 2), changed("25", 1)));
+    expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { title: "With slides" }, "2027-01-18T10:00:00": { title: "Review" }, "2027-01-25T10:00:00": { title: "With slides" } });
+    expect(answer(event().recurrenceOverrides!["2027-01-11T10:00:00"]!)).toBe("accepted");
+  });
+
+  it("keeps a day the series doesn't have, or has no more, as a date of its own", async () => {
+    keep("m1", file(null, [id("12"), ...day("12", "09", ...people("ACCEPTED"))], [id("18"), ...day("18", "09", ...people("ACCEPTED"))]));
+    await add(series(["EXDATE;TZID=Europe/Berlin:20270118T100000,20270125T100000"]));
+    expect(stored("m1")).toContain("EXDATE;TZID=Europe/Berlin:20270125T100000\r\n");
+    expect(stored("m1")!.match(/RDATE;TZID=Europe\/Berlin:\S+/g)).toEqual(["RDATE;TZID=Europe/Berlin:20270112T100000", "RDATE;TZID=Europe/Berlin:20270118T100000"]);
+    expect(event().recurrenceOverrides).toMatchObject({ "2027-01-12T10:00:00": { title: "Review" }, "2027-01-18T10:00:00": { title: "Review" }, "2027-01-25T10:00:00": { excluded: true } });
+  });
+
+  it("asks for an answer to a day only the mail changes, whatever the mail says", async () => {
+    keep("m1", file(null, [id("11"), ...day("11", "09", ...people("ACCEPTED"))]));
+    await add(series([], [id("25"), ...day("25", "15", ...people("ACCEPTED"))]));
+    expect(answer(event().recurrenceOverrides!["2027-01-25T10:00:00"]!)).toBeUndefined();
+    expect(answer(event())).toBe("needs-action");
+  });
+
+  it("names its days as the series does: in its zone, in UTC, or as whole days", async () => {
+    const days = () => stored("m1")!.match(/^(RECURRENCE-ID|RDATE).*/gm);
+    const both = file(null, [id("11"), ...day("11", "09", ...people("ACCEPTED"))], [id("13"), ...day("13", "09", ...people("ACCEPTED"))]);
+    keep("m1", both);
+    await add(series());
+    expect(days()).toEqual(["RDATE;TZID=Europe/Berlin:20270113T100000", "RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000", "RECURRENCE-ID;TZID=Europe/Berlin:20270113T100000"]);
+    keep("m1", both);
+    await add(series().replace("DTSTART;TZID=Europe/Berlin:20270104T100000", "DTSTART:20270104T090000Z"));
+    expect(days()).toEqual(["RDATE:20270113T090000Z", "RECURRENCE-ID:20270111T090000Z", "RECURRENCE-ID:20270113T090000Z"]);
+    const whole = (d: string) => [...version(1), `RECURRENCE-ID;VALUE=DATE:202701${d}`, `DTSTART;VALUE=DATE:202701${d}`, "SUMMARY:Fair", ...people("ACCEPTED")];
+    keep("m1", file(null, whole("11"), whole("13")));
+    await add(series().replace("DTSTART;TZID=Europe/Berlin:20270104T100000", "DTSTART;VALUE=DATE:20270104").replace("DURATION:PT30M", "DURATION:P1D"));
+    expect(days()).toEqual(["RDATE;VALUE=DATE:20270113", "RECURRENCE-ID;VALUE=DATE:20270111", "RECURRENCE-ID;VALUE=DATE:20270113"]);
+    expect(event()).toMatchObject({ showWithoutTime: true, recurrenceOverrides: { "2027-01-13T00:00:00": { title: "Fair" } } });
+  });
+
+  describe("and what comes from the organizer after it", () => {
+    const MON = "2027-01-11T10:00:00", WED = "2027-01-13T10:00:00", EXCLUDED = "2027-01-18T10:00:00";
+    const next = (sequence: number, more: string[] = [], ...days: string[][]) =>
+      series([...more, `LOCATION:Room ${sequence}`], ...days).replace("SEQUENCE:1", `SEQUENCE:${sequence}`).replace("20261202", `202612${10 + sequence}`);
+    const exdate = "EXDATE;TZID=Europe/Berlin:20270118T100000";
+    const days = () => event().recurrenceOverrides ?? {};
+    beforeEach(async () => {
+      // A day of the series, one beside it with the texts of the series, and one the series has excluded.
+      const like = (d: string) => [id(d), ...day(d, "09", ...people("ACCEPTED"), ...alarm)].map((l) => l.replace("SUMMARY:Review", "SUMMARY:Series").replace("SEQUENCE:3", "SEQUENCE:1"));
+      keep("m1", file(null, like("11"), like("13"), like("18")));
+      expect(await add(series([exdate]))).toBe("updated");
+    });
+    const kept = () => Object.entries(days()).filter(([, o]) => answer(o) === "accepted" && o.alerts).map(([k]) => k).sort();
+
+    it("they stay with another room, twice, and take the new texts", async () => {
+      for (const n of [2, 3]) {
+        expect(await open(next(n, [exdate]))).toBe("updated");
+        expect(kept()).toEqual([MON, WED, EXCLUDED]);
+        expect(stored("m1")!.match(/^LOCATION.*/gm)).toEqual(Array(4).fill(`LOCATION:Room ${n}`));
+        expect(stored("m1")!.match(/^RDATE/gm)).toHaveLength(2);
+      }
+    });
+
+    it("they stay after the user changed the event in the webmail", async () => {
+      await set({ update: { [idOf("m1")]: { alerts: { a: { "@type": "Alert", trigger: { "@type": "OffsetTrigger", offset: "-PT5M" } } } } } });
+      await open(next(2, [exdate]));
+      expect(kept()).toEqual([MON, WED, EXCLUDED]);
+      // One the user takes out stays out.
+      await set({ update: { [idOf("m1")]: { [`recurrenceOverrides/${WED}`]: { excluded: true } } } });
+      await open(next(3, [exdate]));
+      expect(kept()).toEqual([MON, EXCLUDED]);
+      expect(days()[WED]).toEqual({ excluded: true });
+    });
+
+    it("one goes when the organizer excludes or cancels it", async () => {
+      expect(await open(next(2, [exdate, "EXDATE;TZID=Europe/Berlin:20270111T100000"]))).toBe("updated");
+      expect(kept()).toEqual([WED, EXCLUDED]);
+      const cancelled = [id("13"), ...day("13", "09", ...people("NEEDS-ACTION"), "STATUS:CANCELLED")];
+      expect(await open(next(4, [exdate], cancelled))).toBe("updated");
+      expect(kept()).toEqual([EXCLUDED]);
+      expect(days()).not.toHaveProperty([WED]);
+    });
+
+    it("one the organizer cancelled before doesn't come back with the next version", async () => {
+      const cancelled = [id("13"), ...day("13", "09", ...people("NEEDS-ACTION"), "STATUS:CANCELLED")];
+      expect(await open(file("REQUEST", cancelled))).toBe("updated");
+      expect(await open(next(4, [exdate]))).toBe("updated");
+      expect(kept()).toEqual([MON, EXCLUDED]);
+      expect(days()).not.toHaveProperty([WED]);
+      expect(stored("m1")!.match(/^RDATE.*/gm)).toHaveLength(1);
+    });
+
+    it("they go when the series moves", async () => {
+      expect(await open(next(2).replace("20270104T100000", "20270104T110000"))).toBe("updated");
+      expect(days()).toEqual({});
+      expect(stored("m1")).not.toMatch(/^(RDATE|X-BULWARK)/m);
+    });
+  });
+
+  it("takes none of the proxy's own lines from a mail", async () => {
+    keep("m1", file(null, day("11", "09", ...people("ACCEPTED"))));
+    const single = file("REQUEST", [...version(4), id("11"), ...day("11", "15", ...people("NEEDS-ACTION")).slice(2), "X-BULWARK-RECURRENCE-ID:20300101T090000Z"]);
+    expect(await open(single)).toBe("updated");
+    expect(stored("m1")!.match(/X-BULWARK.*/g)).toEqual(["X-BULWARK-RECURRENCE-ID:20270111T090000Z"]);
+    // Nor is it in what the webmail gets of the mail, to store it itself.
+    const [parsed] = Object.values((await calendarEventParse({ accountId: String(account.id), blobIds: [mailPart()] }, { account, store, pool: ctx().pool })).parsed)[0]!;
+    expect(JSON.stringify(parsed)).not.toContain("20300101");
+    keep("m1", copy());
+    await open(series(["X-BULWARK-KEPT:20270113T100000"]).replace("SEQUENCE:1", "SEQUENCE:2"));
+    expect(stored("m1")).toContain("SUMMARY:Series");
+    expect(stored("m1")).not.toContain("20270113T100000");
+  });
+
+  // Webmails up to 1.26.1 stored a day without its RECURRENCE-ID.
+  describe("stored as an event of its own", () => {
+    it("goes in, with the user's answer to that day and the mail's details", async () => {
+      keep("m1", file(null, day("11", "09", ...people("ACCEPTED"), ...alarm)));
+      expect(await open(series(), undefined, true)).toBe("newer");
+      expect(await open(series())).toBe("updated");
+      const { recurrenceOverrides: days, ...e } = event();
+      expect(answer(e)).toBe("needs-action");
+      expect(stored("m1")!.match(/SUMMARY:.*/g)).toEqual(["SUMMARY:Series", "SUMMARY:Series"]);
+      expect(Object.keys(days!)).toEqual(["2027-01-11T10:00:00"]);
+      expect(answer(days!["2027-01-11T10:00:00"]!)).toBe("accepted");
+      expect(days!["2027-01-11T10:00:00"]).toHaveProperty("alerts");
+    });
+
+    it("keeps the answer to that day also without a reminder, and has no day of its own when nothing in it is the user's", async () => {
+      keep("m1", file(null, day("11", "09", ...people("DECLINED"))));
+      await open(series());
+      expect(answer(event().recurrenceOverrides!["2027-01-11T10:00:00"]!)).toBe("declined");
+      keep("m1", file(null, day("11", "09", ...people("NEEDS-ACTION"), "TRANSP:OPAQUE", "CLASS:PUBLIC")));
+      expect(await open(series())).toBe("updated");
+      expect(event().recurrenceOverrides).toBeNull();
+      // A category or a reminder is the user's.
+      for (const own of [["CATEGORIES:blue"], alarm]) {
+        keep("m1", file(null, day("11", "09", ...people("NEEDS-ACTION"), ...own)));
+        await open(series());
+        expect(stored("m1")!.split("RECURRENCE-ID")[1]).toContain(own.at(0) === "CATEGORIES:blue" ? "CATEGORIES:blue" : "TRIGGER:-PT10M");
+      }
+    });
+
+    it("is a day of the series also as one of its extra dates", async () => {
+      keep("m1", file(null, day("13", "09", ...people("ACCEPTED"))));
+      expect(await open(series(["RDATE;TZID=Europe/Berlin:20270113T100000"]))).toBe("updated");
+      expect(answer(event().recurrenceOverrides!["2027-01-13T10:00:00"]!)).toBe("accepted");
+    });
+
+    it("is known by the time the mail moved the day to", async () => {
+      keep("m1", file(null, day("13", "15", ...people("ACCEPTED"))));
+      expect(await open(series([], [id("11"), ...day("13", "15", ...people("NEEDS-ACTION"))]))).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { start: "2027-01-13T15:00:00" } });
+      expect(answer(event().recurrenceOverrides!["2027-01-11T10:00:00"]!)).toBe("accepted");
+    });
+
+    it("stays beside the series when it isn't one of its days, if asked", async () => {
+      keep("m1", file(null, day("13", "09", ...people("ACCEPTED"))));
+      expect(await open(series())).toBe("otherDays");
+      expect(await add(series())).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-13T10:00:00": { title: "Review" } });
+    });
+
+    it("isn't made a series again by an old mail", async () => {
+      keep("m1", file(null, day("04", "09", ...people("ACCEPTED")).map((l) => l.replace("20261201", "20261205"))));
+      expect(await open(series())).toBe("current");
+    });
+
+    it("gets the newer version of that day, and no other day", async () => {
+      const single = (d: string, hour: string) => file("REQUEST", [id(d), ...day(d, hour, ...people("NEEDS-ACTION"))].map((l) => l.replace("SEQUENCE:3", "SEQUENCE:4")));
+      keep("m1", file(null, day("11", "09", ...people("ACCEPTED"))));
+      expect(await open(single("18", "09"))).toBe("otherDays");
+      expect(await open(single("11", "09").replace("SEQUENCE:4", "SEQUENCE:3"))).toBe("current");
+      expect(await add(single("18", "09"))).toBe("otherDays");
+      expect(await open(single("11", "15"))).toBe("updated");
+      expect(stored("m1")!.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+      // Not as a day without its series, which Radicale doesn't store.
+      expect(stored("m1")).toContain("DTSTART:20270111T150000Z");
+      expect(stored("m1")).not.toMatch(/^RECURRENCE-ID/m);
+      // Moved once more, it is still known, and so it is when the series comes.
+      expect(await open(single("11", "16").replace("SEQUENCE:4", "SEQUENCE:5"))).toBe("updated");
+      expect(await open(single("18", "16").replace("SEQUENCE:4", "SEQUENCE:6"))).toBe("otherDays");
+      const before = stored("m1")!;
+      expect(await open(series())).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { start: "2027-01-11T16:00:00", title: "Review" } });
+      keep("m1", before);
+      expect(await open(series([], [id("11"), ...day("11", "17", ...people("NEEDS-ACTION")).map((l) => l.replace("SEQUENCE:3", "SEQUENCE:6"))]))).toBe("updated");
+      expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { start: "2027-01-11T17:00:00" } });
+      expect(stored("m1")).not.toContain("X-BULWARK-RECURRENCE-ID");
+    });
   });
 });
 
