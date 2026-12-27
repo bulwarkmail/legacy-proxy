@@ -423,6 +423,8 @@ async function fetchBodyValuesBatched(
         if (msg.uid != null && msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
       }
     } catch (e) {
+      // Without a connection the mails would all be shown empty.
+      if (client.usable === false) throw e;
       // fall through: members without raw parts get isEncodingProblem below
       log.warn({ uids: g.members.map((m) => m.uid), partIds: g.partIds, ...imapErrorDetails(e) }, "body part FETCH failed");
     }

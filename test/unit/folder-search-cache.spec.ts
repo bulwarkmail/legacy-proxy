@@ -147,8 +147,9 @@ it("takes a refused search for no answer, not for an empty folder", async () => 
   refused.add("INBOX").add("Archive");
   await expect(inInbox()).rejects.toMatchObject({ type: "serverUnavailable" });
   await expect(labelQuery(ctx, trashId)).rejects.toMatchObject({ type: "serverUnavailable" });
+  // Nor for one that only leaves a folder out.
   refused.delete("Archive");
-  expect((await labelQuery(ctx, trashId)).total).toBe(1);
+  await expect(labelQuery(ctx, trashId)).rejects.toMatchObject({ type: "serverUnavailable" });
   // Nothing of it was kept.
   refused.clear();
   expect((await labelQuery(ctx, trashId)).total).toBe(2);
