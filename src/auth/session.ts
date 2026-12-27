@@ -63,6 +63,15 @@ export function credentialTag(key: Buffer, c: { mech: string; username: string; 
 }
 
 /**
+ * A keyed tag of one sign-in as the mail server sees it: the credentials, an
+ * access token included, how they are sent, and `where`, everything that
+ * decides which server gets them. Only the same sign-in again has the same tag.
+ */
+export function attemptTag(key: Buffer, c: { mech: string; username: string; password?: string; accessToken?: string }, ...where: unknown[]): string {
+  return credentialTag(key, { mech: "attempt", username: c.username, password: JSON.stringify([c.mech, c.password, c.accessToken, where]) });
+}
+
+/**
  * True when a session issued under `gen`, made with credentials tagged `tag`,
  * is valid for an account at `currentGen`: issued under the current
  * generation, or under the one before with the credentials that moved it

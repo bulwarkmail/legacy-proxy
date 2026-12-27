@@ -16,6 +16,7 @@ import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js
 import { sealCredentials, openCredentials, seal, sealPlace, unseal, type Credentials } from "./auth/credentials.js";
 import { isTied, LoginForOtherServer, loginTargets, mailMoved, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
 import {
+  attemptTag,
   credentialTag,
   generationValid,
   makeSession,
@@ -37,7 +38,7 @@ import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
 import { isSameMailbox } from "./imap/sameMailbox.js";
 import { imapErrorDetails, isCredentialRefusal, isFolderOf, openImap } from "./imap/client.js";
-import { LoginLimiter } from "./auth/loginLimit.js";
+import { LoginLimiter, type LoginOutcome } from "./auth/loginLimit.js";
 import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
 import { BasicLoginCache } from "./auth/basicCache.js";
 import { LOGIN_GRANT_HEADER, LoginGrants } from "./auth/loginGrant.js";
@@ -442,6 +443,10 @@ function bridgeSecretOffered(...secrets: (string | undefined)[]): boolean {
   return !!gmailConfig && secrets.some((s) => isBridgeSecret(s));
 }
 
+/** The tag repeats of a sign-in are known by. After a change of the mail servers it is another one. */
+const attemptOf = (creds: Credentials, provider?: string): string =>
+  attemptTag(cfg.vaultKey, creds, provider, cfg.providers, cfg.defaultProvider);
+
 /**
  * The provider a login uses (see resolveLoginProvider), or null after
  * logging that the email domain has none. Discovery runs here, so callers
@@ -502,6 +507,28 @@ function loadDiscoveredProviders(): void {
   if (kept) log.info({ providers: kept }, "discovered providers kept by earlier logins loaded");
 }
 
+/**
+ * The provider a login goes to, or null when it is turned away before the mail
+ * server is asked. That ends `gate` and counts like a refused password, so a
+ * caller can't probe domains without limit. An exception ends it as well:
+ * other requests with the same password wait for it.
+ */
+async function admittedTo(
+  gate: { finish(outcome: LoginOutcome): void },
+  headers: Record<string, string | string[] | undefined>,
+  username: string,
+  provider?: string,
+) {
+  try {
+    const found = grantMissing(headers, username) ? null : await loginProvider(username, provider);
+    if (!found) gate.finish("unasked");
+    return found;
+  } catch (e) {
+    gate.finish("error");
+    throw e;
+  }
+}
+
 app.post("/api/login", async (req, reply) => {
   const body = parseLoginBody(req.body);
   if (!body) return reply.code(400).send({ error: "invalid login request" });
@@ -514,18 +541,14 @@ app.post("/api/login", async (req, reply) => {
     accessToken: body.accessToken,
   };
 
-  const gate = await logins.begin(req.ip, body.username);
-  if (!gate.ok) return sendLimited(reply, gate);
-  if (grantMissing(req.headers, body.username)) {
-    gate.finish("refused");
+  const gate = await logins.begin(req.ip, body.username, { attempt: attemptOf(creds, body.provider), client: reply.raw });
+  if (!gate.ok) {
+    if (gate.status !== 401) return sendLimited(reply, gate);
+    await logins.waitLikeRefusal(gate.waitMs, reply.raw);
     return reply.code(401).send({ error: "auth failed" });
   }
-  const found = await loginProvider(body.username, body.provider);
-  if (!found) {
-    // Like a refused password: a caller can't probe domains without limit.
-    gate.finish("refused");
-    return reply.code(401).send({ error: "auth failed" });
-  }
+  const found = await admittedTo(gate, req.headers, body.username, body.provider);
+  if (!found) return reply.code(401).send({ error: "auth failed" });
   const { name: providerName, provider } = found;
   // verify by opening an IMAP session once
   let probe;
@@ -1284,7 +1307,8 @@ const MAX_REVALIDATIONS_PER_ACCOUNT = 3;
 type AccountRow = import("./state/store.js").AccountRow;
 type AuthOutcome =
   | { ok: true; account: AccountRow; session: StreamSession }
-  | { ok: false; status: 401 }
+  // `waitMs`: for LoginLimiter.waitLikeRefusal, when the refusal comes from memory.
+  | { ok: false; status: 401; waitMs?: number }
   | { ok: false; status: 429 | 503; retryAfterSec: number; error?: string };
 const UNAUTHORIZED: AuthOutcome = { ok: false, status: 401 };
 
@@ -1295,8 +1319,10 @@ async function requireSession(
 ): Promise<{ account: AccountRow; session: StreamSession } | null> {
   const outcome = await authn(req);
   if (outcome.ok) return outcome;
-  if (outcome.status === 401) send401(req, reply);
-  else sendLimited(reply, outcome);
+  if (outcome.status === 401) {
+    if (outcome.waitMs) await logins.waitLikeRefusal(outcome.waitMs, reply.raw);
+    send401(req, reply);
+  } else sendLimited(reply, outcome);
   return null;
 }
 
@@ -1409,17 +1435,10 @@ async function basicLogin(
 
   const creds: Credentials = { mech: "PLAIN", username, password };
 
-  const gate = await logins.begin(ip, username, { known });
+  const gate = await logins.begin(ip, username, { known, attempt: attemptOf(creds) });
   if (!gate.ok) return gate;
-  if (grantMissing(headers, username)) {
-    gate.finish("refused");
-    return UNAUTHORIZED;
-  }
-  const found = await loginProvider(username);
-  if (!found) {
-    gate.finish("refused");
-    return UNAUTHORIZED;
-  }
+  const found = await admittedTo(gate, headers, username);
+  if (!found) return UNAUTHORIZED;
   const { name: providerName, provider } = found;
   let probe;
   try {
