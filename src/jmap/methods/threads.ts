@@ -22,6 +22,7 @@ import { THREAD_HEADER_FIELDS, dateMs } from "../../imap/fetcher.js";
 import { log } from "../../util/log.js";
 import { collapseGmailCopies, type GmailCopy } from "../gmailCopies.js";
 import { type ChangesResponse } from "./_shared.js";
+import { reportedEmailStateString, type EmailStateView } from "../emailState.js";
 
 export interface ThreadGetArgs {
   accountId: string;
@@ -51,6 +52,7 @@ export interface ThreadCtx {
   // When present, the scan runs on the account's bulk connection so a
   // first-time full scan doesn't block interactive JMAP calls.
   pool?: ImapPool;
+  emailState?: EmailStateView;
 }
 
 interface CachedIndex {
@@ -205,7 +207,7 @@ async function syncMailboxScan(
     const answered = Array.isArray(searchResult);
     if (!answered) messages = cachedUids.length;
     const live = new Set(answered ? (searchResult as number[]) : cachedUids);
-    const stale = cachedUids.filter((uid) => !live.has(uid));
+    const stale = answered ? store.getEmailCacheUids(account.id, mailboxId, true).filter((uid) => !live.has(uid)) : [];
     store.deleteEmailCacheUids(account.id, mailboxId, stale);
     const cachedSet = new Set(cachedUids);
     const gaps = [...live].filter((uid) => !cachedSet.has(uid));
@@ -513,7 +515,7 @@ export async function threadGet(
   if (unresolved.length === 0) {
     return {
       accountId: args.accountId,
-      state: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+      state: reportedEmailStateString(ctx),
       list,
       notFound,
     };
@@ -538,7 +540,7 @@ export async function threadGet(
   }
   return {
     accountId: args.accountId,
-    state: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+    state: reportedEmailStateString(ctx),
     list,
     notFound,
   };

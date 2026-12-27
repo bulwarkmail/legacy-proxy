@@ -2,8 +2,9 @@
 // requests. The proxy is booted with small limits so the test stays cheap.
 
 import fs from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { requestsUnderWay } from "../../src/jmap/emailState.js";
 import { bootProxy, startFakeImap, type FakeImap } from "./fake-imap.js";
 
 let imap: FakeImap;
@@ -56,12 +57,22 @@ describe("per-account limits", () => {
         headers: { authorization: `Bearer ${token}` },
         payload: { using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], methodCalls: [["Mailbox/get", { accountId }, "0"]] },
       });
-    const results = await Promise.all([call(), call(), call()]);
+    let most = 0;
+    let isOver = false;
+    const calls = Promise.all([call(), call(), call()]).finally(() => (isOver = true));
+    while (!isOver) {
+      most = Math.max(most, requestsUnderWay(Number(accountId)));
+      await new Promise((r) => setImmediate(r));
+    }
+    const results = await calls;
     const refused = results.filter((r) => r.statusCode === 400);
     expect(results.some((r) => r.statusCode === 200)).toBe(true);
     expect(refused.length).toBeGreaterThan(0);
     for (const r of refused) expect(r.json()).toMatchObject({ type: "urn:ietf:params:jmap:error:limit", limit: "maxConcurrentRequests" });
     // Once the others are answered, the account may send again.
     expect((await call()).statusCode).toBe(200);
+    // What waits for the requests under way saw the first, and sees that all are over.
+    expect(most).toBe(1);
+    await vi.waitFor(() => expect(requestsUnderWay(Number(accountId))).toBe(0));
   });
 });

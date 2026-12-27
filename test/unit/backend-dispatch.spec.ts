@@ -76,7 +76,7 @@ describe("legacy method binding", () => {
   it("routes Mailbox/get through the interactive IMAP pool with the bound account", async () => {
     const client = {};
     const account = { id: 7 };
-    const store = {};
+    const store = { getState: () => 0 };
     const get = vi.spyOn(mailbox, "mailboxGet").mockResolvedValue({ accountId: "7", state: "m1", list: [], notFound: [] });
     const withConnection = vi.fn(async (_account, _lane, operation) => operation(client));
     const ctx = { account, store, pool: { withConnection } } as unknown as LegacyContext;
@@ -97,7 +97,7 @@ describe("legacy method binding", () => {
     const setEvents = vi.spyOn(calendars, "calendarEventSet").mockResolvedValue({} as never);
     const login = vi.spyOn(storedLogin, "storedLogin").mockReturnValue({} as never);
     try {
-      const methods = makeLegacyMethods({ account: { id: 7 }, cfg: {}, store: {} } as unknown as LegacyContext);
+      const methods = makeLegacyMethods({ account: { id: 7 }, cfg: {}, store: { getState: () => 0 } } as unknown as LegacyContext);
       await dispatch({ using: [CALENDARS, ...names], methodCalls: [["CalendarEvent/set", {}, "e"]] }, context(methods));
       expect(setEvents.mock.calls[0]![1].explainsRefusals).toBe(explains);
     } finally {
@@ -109,7 +109,7 @@ describe("legacy method binding", () => {
   it("binds concurrent requests to their own accounts and keeps IMAP lazy", async () => {
     const makeContext = (id: number) => {
       const withConnection = vi.fn();
-      const store = {};
+      const store = { getState: () => 0 };
       return { ctx: { account: { id }, pool: { withConnection }, store } as unknown as LegacyContext, withConnection };
     };
     const a = makeContext(7);

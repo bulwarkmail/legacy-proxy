@@ -13,6 +13,7 @@ import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, n
 import { applyEmailUpdate } from "./email.js";
 import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
+import { changeEmailState, reportedEmailState, type EmailStateView } from "../emailState.js";
 import { encodeEmailState } from "../../state/states.js";
 import { log } from "../../util/log.js";
 
@@ -366,7 +367,7 @@ function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string
 
 export async function emailSubmissionSet(
   args: EmailSubmissionSetArgs,
-  ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store; emailState?: EmailStateView },
 ): Promise<EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
@@ -378,6 +379,7 @@ export async function emailSubmissionSet(
   const { creds } = login;
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  const oldEmailState = reportedEmailState(ctx);
   const gmail = ctx.account.kind === "gmail";
   const identities = allIdentities(ctx.account, ctx.store);
 
@@ -529,7 +531,7 @@ export async function emailSubmissionSet(
 
   if (Object.keys(created).length > 0) {
     ctx.store.bumpState(ctx.account.id, "submission");
-    ctx.store.bumpState(ctx.account.id, "email");
+    changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
     // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
     // into Sent or destroy it, both of which shift folder counts. Bump
     // Mailbox too so caches drop the now-wrong unread/total numbers.
@@ -554,11 +556,10 @@ export async function emailSubmissionSet(
     implicitDestroyed.length > 0 ||
     Object.keys(implicitNotDestroyed).length > 0;
   if (hasImplicit) {
-    const emailModseq = ctx.store.getState(ctx.account.id, "email");
     const implicitEmailSet: Record<string, unknown> = {
       accountId: args.accountId,
-      oldState: encodeEmailState({ uidvalidity: 0, modseq: Math.max(0, emailModseq - 1) }),
-      newState: encodeEmailState({ uidvalidity: 0, modseq: emailModseq }),
+      oldState: encodeEmailState({ uidvalidity: 0, modseq: oldEmailState }),
+      newState: encodeEmailState({ uidvalidity: 0, modseq: reportedEmailState(ctx) }),
       created: null,
       notCreated: null,
       updated: Object.keys(implicitUpdated).length ? implicitUpdated : null,

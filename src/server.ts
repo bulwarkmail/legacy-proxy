@@ -30,6 +30,7 @@ import { buildSession, sessionState } from "./jmap/session.js";
 import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
+import { requestBegins } from "./jmap/emailState.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
@@ -946,6 +947,8 @@ app.post("/jmap", async (req, reply) => {
     });
   }
   jmapRequestsInFlight.set(account.id, running + 1);
+  // Also when the client hangs up.
+  reply.raw.once("close", requestBegins(account.id));
   try {
     const provider = providerOf(account);
     const out = await dispatch(env, {

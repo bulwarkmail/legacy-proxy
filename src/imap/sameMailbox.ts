@@ -51,7 +51,8 @@ async function compare(client: ImapFlow, store: Store, accountId: number): Promi
       for await (const mail of client.fetch([...known.keys()].join(","), { uid: true, internalDate: true, size: true }, { uid: true })) {
         const before = known.get(mail.uid);
         if (!before) continue;
-        const date = mail.internalDate ? new Date(mail.internalDate).getTime() : 0;
+        // As the dates are kept, see fetchDates.
+        const date = mail.internalDate ? Math.max(1, new Date(mail.internalDate).getTime()) : 0;
         if (date !== before.internaldate || (before.size !== null && mail.size !== undefined && mail.size !== before.size)) return false;
         found++;
       }

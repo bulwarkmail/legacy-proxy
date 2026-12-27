@@ -48,6 +48,7 @@ it("lists mail that arrived while the pooled connection kept its old view", asyn
       view = [...server];
     },
     search: async () => view,
+    fetch: async function* () {},
   };
   const ctx = { account, client: client as unknown as ImapFlow, store };
   const args = {
