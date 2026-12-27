@@ -384,10 +384,12 @@ export function participantId(email: string): string {
 export const COMMENT = "X-RESPONSE-COMMENT";
 /**
  * On the line of a guest this proxy writes to: SEQUENCE and DTSTAMP of the
- * answer it holds, so that an older mail opened later doesn't replace it. At
- * NEEDS-ACTION those of the version the guest was asked again with.
+ * answer it holds, so that an older mail opened later doesn't replace it. With
+ * ASKED behind them those of the version the guest was asked again with: its
+ * time is from the clock here, an answer's from the guest's.
  */
 export const ANSWERED = "X-BULWARK-ANSWERED";
+export const ASKED = "/asked";
 const CARETS: Record<string, string> = { n: "\n", "'": '"', "^": "^" };
 
 export function commentOn(p: ParsedLine): string | null {
@@ -460,18 +462,19 @@ function participantLines(c: Component | undefined): Map<string, ParsedLine> {
   return out;
 }
 
-/** `sequence` is the event's, for a guest who is asked again. */
-function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record<string, unknown>, original: ParsedLine | undefined, sequence: number): string {
+/** `newVersion` is the event's SEQUENCE when it went up, null when it stays. */
+function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record<string, unknown>, original: ParsedLine | undefined, newVersion: number | null): string {
   // [name, value, already in wire form]
   const params: [string, string, boolean?][] = [];
   const stat = typeof p.participationStatus === "string" ? p.participationStatus.toUpperCase() : "NEEDS-ACTION";
-  // What the guest wrote with the answer goes with it.
-  const isAskedAgain = name === "ATTENDEE" && stat === "NEEDS-ACTION" && (original?.params.PARTSTAT?.[0]?.toUpperCase() ?? stat) !== stat;
+  // What the guest wrote with the answer goes with it. At the same SEQUENCE
+  // the note stays: nothing else tells an older answer from the next one.
+  const isReset = name === "ATTENDEE" && stat === "NEEDS-ACTION" && (original?.params.PARTSTAT?.[0]?.toUpperCase() ?? stat) !== stat;
   if (p.name) params.push(["CN", String(p.name)]);
   for (const [k, vs] of Object.entries(original?.params ?? {})) {
-    if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isAskedAgain && (k === COMMENT || k === ANSWERED))) params.push([k, vs.map(quoteParam).join(","), true]);
+    if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isReset && (k === COMMENT || (k === ANSWERED && newVersion !== null)))) params.push([k, vs.map(quoteParam).join(","), true]);
   }
-  if (isAskedAgain && p.scheduleAgent === "client") params.push([ANSWERED, `${sequence}/${compactUtc(Date.now())}`]);
+  if (isReset && newVersion !== null && p.scheduleAgent === "client") params.push([ANSWERED, `${newVersion}/${compactUtc(Date.now())}${ASKED}`]);
   const kind = typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
   if (kind) params.push(["CUTYPE", kind]);
   if (typeof p.sentBy === "string" && p.sentBy) params.push(["SENT-BY", `mailto:${p.sentBy.replace(/^mailto:/i, "")}`]);
@@ -1066,7 +1069,7 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
     // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
     const alarmSource = own && "alerts" in patch ? own : masterOrig;
-    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource, stampOf(own) ?? masterStamp);
+    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig);
   }
   lines.push("END:VCALENDAR");
   // Each entry is one content line. A line break in a value that skipped
@@ -1091,6 +1094,8 @@ function* vevent(
   stored?: Component,
   alarmSource: Component | undefined = stored,
   stamp: string | null = null,
+  /** What `e` was until now: `stored`, for a new day the series. */
+  was: Component | undefined = stored,
 ): Steps<void> {
   const start = String(e.start ?? "");
   // UID is TEXT (RFC 5545 §3.8.4.7) and read back unescaped, so it is written escaped.
@@ -1113,6 +1118,7 @@ function* vevent(
   out.push(`CLASS:${e.privacy === "private" ? "PRIVATE" : e.privacy === "secret" ? "CONFIDENTIAL" : "PUBLIC"}`);
   const sequence = Number(e.sequence ?? 0) || 0;
   out.push(`SEQUENCE:${sequence}`);
+  const newVersion = was && sequence > versionOf(was).sequence ? sequence : null;
   if (typeof e.created === "string") out.push(`CREATED:${compactUtc(Date.parse(e.created))}`);
   out.push(`LAST-MODIFIED:${compactUtc(Date.now())}`);
   out.add(extra);
@@ -1124,9 +1130,9 @@ function* vevent(
     if (!addr) continue;
     const roles = (p.roles ?? {}) as Record<string, boolean>;
     const orig = (n: string) => originalParticipants?.get(`${n} ${addr.toLowerCase()}`);
-    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER"), sequence));
+    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER"), newVersion));
     if (!roles.owner || roles.attendee || roles.chair || roles.optional) {
-      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE"), sequence));
+      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE"), newVersion));
     }
   }
 

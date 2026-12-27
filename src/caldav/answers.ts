@@ -6,7 +6,7 @@
 import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
-import { ANSWERED, COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { ANSWERED, ASKED, COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 import { addressOf, dayOf, eventsOf, isCancelled, MAX_SEQUENCE, spanOf, takeOverLimits, repeats } from "./takeOver.js";
 
 const MAX_COMMENT = 2000;
@@ -84,11 +84,23 @@ export function* readAnswer(sent: Component[], sender: string, same: (a: string,
 
 const stampText = (ms: number) => new Date(ms).toISOString().replace(/[-:]|\.\d{3}/g, "");
 
-/** Which answer a guest's line holds, or with which version they were asked again; null when it says neither. */
-function answeredOn(p: ParsedLine): { sequence: number; stamp: number } | null {
-  const m = /^(\d{1,10})\/(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(p.params[ANSWERED]?.[0] ?? "");
-  return m && { sequence: Number(m[1]), stamp: Date.parse(`${m[2]}-${m[3]}-${m[4]}T${m[5]}:${m[6]}:${m[7]}Z`) || 0 };
+interface Note {
+  sequence: number;
+  stamp: number;
+  /** Of the version the guest was asked again with, not of an answer. */
+  asked: boolean;
 }
+
+/** The note on a guest's line (ANSWERED), null without one. */
+function noteOn(p: ParsedLine): Note | null {
+  const note = p.params[ANSWERED]?.[0] ?? "";
+  const asked = note.endsWith(ASKED);
+  const m = /^(\d{1,10})\/(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(asked ? note.slice(0, -ASKED.length) : note);
+  return m && { asked, sequence: Number(m[1]), stamp: Date.parse(`${m[2]}-${m[3]}-${m[4]}T${m[5]}:${m[6]}:${m[7]}Z`) || 0 };
+}
+
+/** Whether the answer is from before the guest was asked again. At the same SEQUENCE it isn't, however slow the guest's clock is. */
+const isFromBefore = (said: Said, note: Note) => note.asked && said.sequence < note.sequence && said.stamp <= note.stamp;
 
 /**
  * Whether the answer is to the event at the time it has now, `when` (as
@@ -184,12 +196,10 @@ export function* takeAnswer(
       if (said.status === "DELEGATED") return "delegated";
       if (statusOn(line) === said.status && commentOn(line) === said.comment) return "current";
       // A day without an answer of its own has the one to the series.
-      const holder = answeredOn(line) || !day || !master ? line : lineIn(master) ?? line;
-      const last = answeredOn(holder);
-      if (last && statusOn(holder) === "NEEDS-ACTION") {
-        // Asked again since: also when the meeting is back at the time this answer is to.
-        if (said.sequence < last.sequence && said.stamp <= last.stamp) return "olderVersion";
-      } else if (last && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
+      const last = noteOn(line) ?? (day && master && lineIn(master) ? noteOn(lineIn(master)!) : null);
+      // Also when the meeting is back at the time this answer is to.
+      if (last && isFromBefore(said, last)) return "olderVersion";
+      if (last && !last.asked && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
       return isToThisTime(said, target, key !== null && !day ? whenOfSlot(target, key) : whenOf(target)) ? "newer" : "olderVersion";
     })();
     answers.push({ recurrenceId: key, status: said.status.toLowerCase(), oldStatus: line ? statusOn(line).toLowerCase() : null, comment: said.comment, outcome });
@@ -206,8 +216,8 @@ export function* takeAnswer(
       const before = statusOn(line!);
       /** The day has an answer of its own, or the guest was asked again for it after this one. */
       const isOwn = (p: ParsedLine) => {
-        const last = answeredOn(p);
-        return !!last && (statusOn(p) !== "NEEDS-ACTION" || (said.sequence < last.sequence && said.stamp <= last.stamp));
+        const last = noteOn(p);
+        return !!last && (!last.asked || isFromBefore(said, last));
       };
       for (const [k, v] of days) {
         const other = lineIn(v);
