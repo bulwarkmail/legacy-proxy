@@ -6,7 +6,7 @@
 // SEQUENCE, DTSTAMP and everything the conversion doesn't know arrive as sent.
 
 import { fold, type ParsedLine } from "../carddav/vcard.js";
-import { occurrenceKey, prop, rawComponent, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { isSlot, lineOfSlot, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 
 const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
 const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
@@ -76,17 +76,21 @@ function merge(sent: Component, kept: Component, mine: Set<string>, asked: boole
  * The stored file `stored` with what is newer in `sent`, a REQUEST from its
  * organizer for the same UID; `current` when nothing in it is, `otherDays`
  * when the calendar holds single days of a series and what was sent is about
- * the series or another day. `mine` holds the guest's addresses in lower case.
+ * the series or another day. With `addDays` a series goes in beside such days.
+ * `mine` holds the guest's addresses in lower case.
  */
-export function takeOver(stored: Component[], sent: Component[], mine: Set<string>): { ics: string } | "current" | "otherDays" {
+export function takeOver(stored: Component[], sent: Component[], mine: Set<string>, addDays = false): { ics: string } | "current" | "otherDays" {
   const have = eventsOf(stored);
   const master = have.find((v) => !prop(v, "RECURRENCE-ID"));
+  const plain = master && have.length === 1 && !repeats(master) ? master : undefined;
+  const came = eventsOf(sent);
+  const newMaster = came.find((v) => !prop(v, "RECURRENCE-ID"));
+  if (newMaster && (!master || (plain && repeats(newMaster)))) return addSeries(stored, sent, newMaster, plain, mine, addDays);
+  if (!newMaster && plain) return takeDay(stored, sent, plain, mine);
   const zone = master ? zoneOfStart(master) : have[0] ? zoneOfStart(have[0], "RECURRENCE-ID") : null;
   const keyOf = (v: Component) => occurrenceKey(v, zone);
   const byKey = new Map(have.map((v) => [keyOf(v), v]));
-  const came = eventsOf(sent);
-  const newMaster = came.find((v) => !prop(v, "RECURRENCE-ID"));
-  if (!master && (newMaster || !came.some((v) => byKey.has(keyOf(v))))) return "otherDays";
+  if (!master && !came.some((v) => byKey.has(keyOf(v)))) return "otherDays";
   const takesMaster = !!newMaster && !!master && isNewer(newMaster, master);
   const sameTimes = !takesMaster || whenOf(newMaster) === whenOf(master!);
 
@@ -132,17 +136,116 @@ export function takeOver(stored: Component[], sent: Component[], mine: Set<strin
       const same = (name: string) => prop(v, name)?.value === prop(master!, name)?.value;
       if (!sameTimes || whenOf(v) !== whenOfSlot(master!, key) || !["SUMMARY", "DESCRIPTION", "LOCATION", "STATUS"].every(same)) continue;
       if (new Set(datesOut(newMaster)).has(key)) continue;
-      const day = ["RECURRENCE-ID", "DTSTART", "DTEND", "DURATION"];
-      const texts = newMaster!.props.filter((p) => !day.includes(p.name) && !["RRULE", "RDATE", "EXDATE"].includes(p.name));
-      out.set(key, merge({ type: "VEVENT", props: [...v.props.filter((p) => day.includes(p.name)), ...texts], children: newMaster!.children }, v, mine, false));
+      out.set(key, merge(dayOf(newMaster!, v.props.filter((p) => WHEN.includes(p.name))), v, mine, false));
     } else out.set(key, v);
   }
 
+  return { ics: fileOf(stored, sent, [...out.values()]) };
+}
+
+const WHEN = ["RECURRENCE-ID", "DTSTART", "DTEND", "DURATION"];
+const repeats = (v: Component) => v.props.some((p) => p.name === "RRULE" || p.name === "RDATE");
+
+/** A day of the series `master` with everything the series says, at the time `when`. */
+const dayOf = (master: Component, when: ParsedLine[]): Component => ({
+  type: "VEVENT",
+  props: [...when, ...master.props.filter((p) => !WHEN.includes(p.name) && !["RRULE", "RDATE", "EXDATE"].includes(p.name))],
+  children: master.children,
+});
+
+/** Who the guest is in `v`, and who writes to its organizer, for a merge that keeps nothing else of it. */
+const onlyPeople = (v: Component, mine: Set<string>): Component => ({
+  type: "VEVENT",
+  props: v.props.filter((p) => p.name === "ORGANIZER" || (p.name === "ATTENDEE" && mine.has(addressOf(p)))),
+  children: [],
+});
+
+/** The one of the days `came` that an event without RECURRENCE-ID is: at the same time, or in the same place of the series. */
+const dayLike = (plain: Component, came: Component[], zone: string | null) =>
+  came.find((v) => startKey(v, zone) === startKey(plain, zone)) ?? came.find((v) => occurrenceKey(v, zone) === startKey(plain, zone));
+
+/**
+ * What was sent is about single days, and the calendar holds an event that
+ * doesn't repeat: a day of the series as webmails up to 1.26.1 stored it,
+ * without its RECURRENCE-ID.
+ */
+function takeDay(stored: Component[], sent: Component[], plain: Component, mine: Set<string>): { ics: string } | "current" | "otherDays" {
+  const day = dayLike(plain, eventsOf(sent), zoneOfStart(plain));
+  if (!day) return "otherDays";
+  if (!isNewer(day, plain)) return "current";
+  return { ics: fileOf(stored, sent, [merge(day, plain, mine, whenOf(day) !== whenOf(plain))]) };
+}
+
+/**
+ * The series `newMaster`, of which the calendar holds single days only, or as
+ * `plain` an event that doesn't repeat: one of its days (see takeDay), or the
+ * meeting before it became a series. The guest hasn't answered for the
+ * series. What they have stays theirs: a day the mail changes too gets the
+ * newer version with their answer, any other stays as it is, also one the
+ * series doesn't have.
+ */
+function addSeries(stored: Component[], sent: Component[], newMaster: Component, plain: Component | undefined, mine: Set<string>, addDays: boolean): { ics: string } | "current" | "otherDays" {
+  const zone = zoneOfStart(newMaster);
+  const keyOf = (v: Component) => occurrenceKey(v, zone);
+  const have = eventsOf(stored);
+  const came = eventsOf(sent).filter((v) => v !== newMaster);
+  const days = new Map<string, Component>();
+  let isDay = false;
+  if (plain) {
+    // The meeting was a series once and isn't any more: the mail is an old one.
+    const [is, was] = [versionOf(plain), versionOf(newMaster)];
+    if (is.sequence > was.sequence && is.stamp > was.stamp) return "current";
+    const like = dayLike(plain, came, zone);
+    const key = (like && keyOf(like)) ?? startKey(plain, zone);
+    if (key === null) return "otherDays";
+    isDay = !!like || isSlot(newMaster, key);
+    days.set(key, { ...plain, props: [lineOfSlot("RECURRENCE-ID", newMaster, key), ...plain.props] });
+  } else for (const v of have) if (keyOf(v) !== null) days.set(keyOf(v)!, v);
+  if (!isDay && !addDays) return "otherDays";
+
+  const series = merge(newMaster, onlyPeople(have[0]!, mine), mine, true);
+  const out = new Map<string, Component>();
+  for (const v of came) {
+    const key = keyOf(v);
+    if (key === null) continue;
+    const kept = days.get(key);
+    if (!kept) out.set(key, merge(v, onlyPeople(have[0]!, mine), mine, true));
+    else if (isDay || isNewer(v, kept)) out.set(key, merge(v, kept, mine, whenOf(v) !== whenOf(kept)));
+  }
+  const answerIn = (v: Component) => mineIn(v, mine)?.params.PARTSTAT?.[0]?.toUpperCase();
+  const isOwn = (p: ParsedLine) => (OWN.has(p.name) || p.name.startsWith("X-")) && !["OPAQUE", "PUBLIC"].includes(p.value.toUpperCase());
+  for (const [key, kept] of days) {
+    if (out.has(key)) continue;
+    if (!isDay) {
+      out.set(key, { ...kept, props: [lineOfSlot("RECURRENCE-ID", newMaster, key), ...kept.props.filter((p) => p.name !== "RECURRENCE-ID")] });
+      continue;
+    }
+    const day = dayOf(newMaster, slotLines(newMaster, key));
+    const merged = merge(day, kept, mine, whenOf(day) !== whenOf(kept));
+    if (answerIn(merged) !== answerIn(series) || kept.children.some((c) => c.type === "VALARM") || kept.props.some(isOwn)) out.set(key, merged);
+  }
+  // A day the series doesn't have is only there as a date of its own.
+  for (const key of days.keys()) {
+    if (isSlot(newMaster, key)) continue;
+    series.props = series.props.flatMap((p) => (p.name === "EXDATE" ? without(p, key, zone) : [p]));
+    series.props.push(lineOfSlot("RDATE", newMaster, key));
+  }
+  return { ics: fileOf(stored, sent, [series, ...out.values()]) };
+}
+
+/** An EXDATE line without the date `key`, none when it had no other. */
+function without(line: ParsedLine, key: string, zone: string | null): ParsedLine[] {
+  const dates = line.value.split(",").filter((value) => occurrenceKey({ type: "VEVENT", props: [{ ...line, name: "RECURRENCE-ID", value }], children: [] }, zone) !== key);
+  return dates.length ? [{ ...line, value: dates.join(",") }] : [];
+}
+
+/** The calendar file with these events, and the zones and calendar lines of both. */
+function fileOf(stored: Component[], sent: Component[], events: Component[]): string {
   const children = (tree: Component[], type: string) => tree.flatMap((c) => c.children).filter((c) => c.type === type);
   const nameOf = (z: Component) => prop(z, "TZID")?.value.trim();
   const zones = new Map([...children(stored, "VTIMEZONE"), ...children(sent, "VTIMEZONE")].map((z) => [nameOf(z), z]));
   const calendarLines = (stored.find((c) => c.type === "VCALENDAR")?.props ?? []).filter((p) => p.name.startsWith("X-"));
-  const ics = rawComponent({
+  return rawComponent({
     type: "VCALENDAR",
     props: [
       { name: "VERSION", params: {}, value: "2.0" },
@@ -150,7 +253,6 @@ export function takeOver(stored: Component[], sent: Component[], mine: Set<strin
       { name: "CALSCALE", params: {}, value: "GREGORIAN" },
       ...calendarLines,
     ],
-    children: [...zones.values(), ...out.values()],
+    children: [...zones.values(), ...events],
   }).map((l) => fold(l.replace(/[\r\n]+/g, " "))).join("\r\n") + "\r\n";
-  return { ics };
 }

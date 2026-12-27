@@ -1267,7 +1267,8 @@ export async function calendarEventParse(
  *   `onlyCheck`, `newer`: it would.
  * - `current`: the calendar holds this version or a later one.
  * - `otherDays`: the calendar holds single days of the series only, and the
- *   mail is about the series or another day.
+ *   mail is about the series or another day. The series can be added with
+ *   `addDays`; another day can't, as an event of one file is one day here.
  * - `notFound`: no event with this UID in the calendars.
  * - `notFromOrganizer`: the mail isn't from the organizer of the stored event.
  * - `notAnUpdate`: the part is no invitation to one meeting, or can't be
@@ -1303,9 +1304,12 @@ interface TakeOverResponse {
  * From is what the mail says. Whether the mail server vouches for it is for
  * the client to judge, which knows the servers to believe, and to call this
  * without `onlyCheck` on the user's word only.
+ *
+ * `addDays` puts a series in where the calendar holds single days of it, which
+ * stay as the user has them (see addSeries).
  */
 export async function calendarEventTakeOver(
-  args: { accountId: string; blobId: string; onlyCheck?: boolean },
+  args: { accountId: string; blobId: string; onlyCheck?: boolean; addDays?: boolean },
   ctx: CalendarCtx & { store: Store; pool: ImapPool },
 ): Promise<TakeOverResponse> {
   checkAccount(args.accountId, ctx);
@@ -1348,7 +1352,7 @@ export async function calendarEventTakeOver(
       if (await scheduling.isOwn(organizer.email)) return "notAnUpdate";
       const mine = new Set<string>();
       for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
-      const result = takeOver(await componentsInSlices(res.data), sentTree, mine);
+      const result = takeOver(await componentsInSlices(res.data), sentTree, mine, args.addDays === true);
       if (typeof result === "string") return result;
       if (args.onlyCheck) return "newer";
       await client.putEvent(parts.href, result.ics, res.etag, { overwrite: true, noReply: true });
