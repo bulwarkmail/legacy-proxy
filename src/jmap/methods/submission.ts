@@ -7,6 +7,7 @@ import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
+import type { ImapPool } from "../../imap/pool.js";
 import { submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
@@ -366,6 +367,49 @@ function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string
   );
 }
 
+/** What the client wants done with a sent draft: the patch for Email/set, `{ mailboxIds: {} }` to delete it. Null for nothing. */
+function afterSending(args: EmailSubmissionSetArgs, tempId: string, gmail: boolean): Record<string, unknown> | null {
+  const isIt = (ref: string) => (ref.startsWith("#") ? ref.slice(1) : ref) === tempId;
+  if ((args.onSuccessDestroyEmail ?? []).some(isIt)) return { mailboxIds: {} };
+  const patch = Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1];
+  // Gmail files the sent copy itself, see below.
+  return patch ? (gmail ? { mailboxIds: {} } : (patch as Record<string, unknown>)) : null;
+}
+
+/** How long a sent draft is still looked for. */
+const FINISH_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Finishes what a proxy that was killed left half done: mail the server had
+ * taken goes from Drafts to where the client wanted it. Whether the server took
+ * one it hadn't confirmed can't be found out, so that stays where it is.
+ */
+export async function finishSending(ctx: { store: Store; pool: ImapPool }): Promise<void> {
+  const { store, pool } = ctx;
+  for (const { accountId, emailId, isTaken, after, at } of store.listSending()) {
+    const account = store.getAccountById(accountId);
+    if (!account || !isTaken || Date.now() - at > FINISH_MS) {
+      if (account && !isTaken) log.warn({ accountId, emailId }, "submission: the proxy ended while this mail was sent; it may have gone out, and its draft is where it was");
+      store.dropSending(accountId, emailId);
+      continue;
+    }
+    try {
+      await pool.withConnection(account, "interactive", (client) => applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store }));
+      log.info({ accountId, emailId }, "submission: finished a mail that was sent before the proxy ended");
+    } catch (e) {
+      // Left for the next start, unless there is nothing left to do.
+      if (!(e instanceof JmapError && e.type === "notFound")) {
+        log.warn({ accountId, emailId, err: (e as Error).message }, "submission: a sent mail couldn't be moved from the drafts yet");
+        continue;
+      }
+      log.info({ accountId, emailId, err: e.message }, "submission: a mail sent before the proxy ended is no longer in the drafts");
+    }
+    store.dropSending(accountId, emailId);
+    store.bumpState(accountId, "email");
+    store.bumpState(accountId, "mailbox");
+  }
+}
+
 export async function emailSubmissionSet(
   args: EmailSubmissionSetArgs,
   ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store; emailState?: EmailStateView },
@@ -415,6 +459,8 @@ export async function emailSubmissionSet(
       const env = await resolveEnvelope(raw, payload.envelope ?? null);
       const identityId = verifySubmissionIdentity(raw, env.from, payload.identityId, identities);
       const outgoing = gmail ? withFreshMessageId(stripBccHeader(raw)) : stripBccHeader(raw);
+      const after = afterSending(args, tempId, gmail);
+      if (after) ctx.store.putSending(ctx.account.id, payload.emailId, false, after);
       const result = await submit({
         provider,
         creds,
@@ -422,6 +468,7 @@ export async function emailSubmissionSet(
         rcptTo: env.to,
         raw: outgoing,
       });
+      if (after) ctx.store.putSending(ctx.account.id, payload.emailId, true, after);
       // The only record a send leaves on our side. Without it there is no way
       // to tell "never left the proxy" from "delivered, nobody answered".
       // Addresses are personal data, so they are only logged on request.
@@ -470,6 +517,7 @@ export async function emailSubmissionSet(
         },
         "submission failed",
       );
+      ctx.store.dropSending(ctx.account.id, String(payload.emailId));
       notCreated[tempId] = toSetError(e);
     }
   }
@@ -529,6 +577,9 @@ export async function emailSubmissionSet(
       implicitNotUpdated[ok.emailId] = toSetErrorLike(e);
     }
   }
+
+  // Also when it failed: the client is told.
+  for (const { emailId } of successByTempId.values()) ctx.store.dropSending(ctx.account.id, emailId);
 
   if (Object.keys(created).length > 0) {
     ctx.store.bumpState(ctx.account.id, "submission");

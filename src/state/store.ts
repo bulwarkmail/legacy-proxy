@@ -365,6 +365,19 @@ CREATE TABLE IF NOT EXISTS orphaned_kind (
   since INTEGER NOT NULL
 );
 
+-- Mail that is being sent, until its draft is in Sent. A proxy that is killed
+-- in between finishes that at its next start (finishSending).
+CREATE TABLE IF NOT EXISTS sending (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  email_id   TEXT    NOT NULL,
+  -- 1 once the mail server took it, 0 while that isn't known.
+  taken      INTEGER NOT NULL,
+  -- JSON: what to do with the draft then.
+  after      TEXT    NOT NULL,
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (account_id, email_id)
+);
+
 -- Invitations and answers the proxy sent itself. The mail goes out before the
 -- event is saved, so a try that ends in between, or another proxy on the same
 -- data folder, must not send it again.
@@ -1427,6 +1440,22 @@ export class Store {
          (SELECT rowid FROM moved_email WHERE account_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?)`,
       ).run(accountId, accountId, max);
     })();
+  }
+
+  /** Notes that a mail is being sent, or that the server took it. */
+  putSending(accountId: number, emailId: string, isTaken: boolean, after: unknown, now = Date.now()): void {
+    this.prep(`INSERT OR REPLACE INTO sending(account_id, email_id, taken, after, at) VALUES(?,?,?,?,?)`)
+      .run(accountId, emailId, isTaken ? 1 : 0, JSON.stringify(after), now);
+  }
+
+  dropSending(accountId: number, emailId: string): void {
+    this.prep(`DELETE FROM sending WHERE account_id = ? AND email_id = ?`).run(accountId, emailId);
+  }
+
+  /** What was being sent when the proxy ended. */
+  listSending(): { accountId: number; emailId: string; isTaken: boolean; after: unknown; at: number }[] {
+    const rows = this.prep(`SELECT account_id, email_id, taken, after, at FROM sending ORDER BY at`).all() as { account_id: number; email_id: string; taken: number; after: string; at: number }[];
+    return rows.map((r) => ({ accountId: r.account_id, emailId: r.email_id, isTaken: r.taken === 1, after: JSON.parse(r.after) as unknown, at: r.at }));
   }
 
   /** An invitation or answer that went out, or may have. */

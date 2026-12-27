@@ -27,7 +27,8 @@ import {
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
 import { currentEmailId } from "./jmap/movedEmails.js";
 import { buildSession, sessionState } from "./jmap/session.js";
-import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
+import { finishSending } from "./jmap/methods/submission.js";
+import { forgetSieveCapabilities, keepSieveCapabilitiesIn, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
 import { requestBegins } from "./jmap/emailState.js";
@@ -65,6 +66,7 @@ openOrExit(() => {
   if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
 });
 const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+keepSieveCapabilitiesIn(store);
 // The proxy's own page and the admin API (admin/routes.ts). ADMIN_PAGE=off
 // takes the page away, for deployments that are configured by file only.
 const settings = settingOrExit(() => new SettingsFile(cfg.dataDir));
@@ -1466,6 +1468,7 @@ app
   .then(() => {
     log.info({ port, version: VERSION, ...(cfg.publicUrlSet === false ? {} : { publicUrl: cfg.publicUrl }) }, "legacy-proxy listening");
     if (pageOn) access.announceSetup();
+    void finishSending({ store, pool }).catch((e: unknown) => log.error({ err: (e as Error).message }, "mail sent before the last stop couldn't be finished"));
   })
   .catch((e) => {
     log.fatal({ err: e }, "failed to listen");

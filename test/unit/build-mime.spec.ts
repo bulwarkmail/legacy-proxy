@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { simpleParser } from "mailparser";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
 import { buildRfc822, headerProperties, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
 import type { JmapError } from "../../src/jmap/errors.js";
@@ -21,6 +22,19 @@ const base = {
 };
 
 describe("buildRfc822 attachments (RFC 8621 §4.6)", () => {
+  it.each([
+    ['Overview "Q4" 2026.bin'],
+    ['"'],
+    ["C:\\new\\report.pdf"],
+    ['Größe "ß" 日本.txt'],
+    ["a\r\nBcc: eve@evil.example\r\n.txt", "a Bcc: eve@evil.example .txt"],
+  ])("keeps the file name %j", async (name, arrives = name) => {
+    const mime = await buildRfc822({ ...base, attachments: [{ blobId: "Updf", type: "application/pdf", name, disposition: "attachment" }] } as never, "host", getBlob);
+    const mail = await simpleParser(mime);
+    expect(mail.attachments.map((a) => a.filename)).toEqual([arrives]);
+    expect(mail.bcc).toBeUndefined();
+  });
+
   it("puts inline images in multipart/related and files in multipart/mixed", async () => {
     const mime = (await buildRfc822({
       ...base,
