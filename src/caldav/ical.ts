@@ -10,7 +10,7 @@ import { WINDOWS_ZONES } from "./windows-zones.js";
 import { finish, inSlices, type Steps } from "../util/slices.js";
 import crypto from "node:crypto";
 
-interface Component {
+export interface Component {
   type: string;
   props: ParsedLine[];
   children: Component[];
@@ -86,6 +86,9 @@ function* parseComponents(text: string): Steps<Component[]> {
   return root.children;
 }
 
+/** An iCalendar body as its component tree. */
+export const componentsInSlices = (text: string): Promise<Component[]> => inSlices(parseComponents(text));
+
 /**
  * Convert one CalDAV resource to a JSCalendar Event, or null when it holds
  * no VEVENT (e.g. a VTODO).
@@ -116,8 +119,10 @@ function* eventsSteps(ics: string): Steps<JsEvent[]> {
   // A VEVENT without UID is an event of its own; grouping them under "" would
   // keep only the first.
   const byUid = new Map<string | symbol, Component[]>();
+  const calendars = yield* parseComponents(ics);
+  const method = calendars.flatMap((c) => prop(c, "METHOD") ?? [])[0]?.value.trim().toLowerCase();
   let n = 0;
-  for (const v of yield* vevents(ics)) {
+  for (const v of calendars.flatMap((c) => c.children).filter((c) => c.type === "VEVENT")) {
     if (++n % EVERY === 0) yield;
     const uid = (yield* text(v, "UID")) || Symbol("no uid");
     if (!byUid.has(uid)) byUid.set(uid, []);
@@ -129,6 +134,16 @@ function* eventsSteps(ics: string): Steps<JsEvent[]> {
     // is an event of its own, with its recurrenceId.
     if (group.some((v) => !prop(v, "RECURRENCE-ID"))) out.push((yield* veventsToEvent(group, null, null))!);
     else for (const v of group) out.push((yield* veventsToEvent([v], null, null))!);
+    // An invitation says what it is, and its DTSTAMP is when that version was
+    // sent (RFC 5545 §3.8.7.2), which tells an old one from a new one.
+    if (method) {
+      const main = group.find((v) => !prop(v, "RECURRENCE-ID"));
+      for (const [i, v] of (main ? [main] : group).entries()) {
+        const event = out[out.length - (main ? 1 : group.length) + i]!;
+        event.method = method;
+        event.updated = utcStamp(prop(v, "DTSTAMP")) ?? event.updated;
+      }
+    }
   }
   return out;
 }
@@ -613,6 +628,12 @@ function prefixedZone(tzid: string): string | undefined {
   return m && validZone(m[1]!) ? m[1] : undefined;
 }
 
+/** Which occurrence of a series in `tz` a VEVENT is, as recurrenceOverrides names it; null for the series itself. */
+export function occurrenceKey(v: Component, tz: string | null): string | null {
+  const d = parseDate(prop(v, "RECURRENCE-ID"));
+  return d ? inZone(d, tz) : null;
+}
+
 /** The date's wall clock in `tz` (unchanged when either side is floating). */
 function inZone(d: IcalDate, tz: string | null): string {
   if (!tz || !d.tz || d.tz === tz || d.date) return d.local;
@@ -744,7 +765,7 @@ function parseDuration(d: string): { days: number; seconds: number } {
   return { days: f * (Number(w) * 7 + Number(dd)), seconds: f * (Number(h) * 3600 + Number(mi) * 60 + Number(s)) };
 }
 
-function prop(c: Component, name: string): ParsedLine | undefined {
+export function prop(c: Component, name: string): ParsedLine | undefined {
   return c.props.find((p) => p.name === name);
 }
 
@@ -785,16 +806,27 @@ function* sameText(c: Component | undefined, name: string, value: unknown): Step
   return norm(yield* unescaped(p.value)) === norm(String(value ?? "")) ? rawLine(p) : null;
 }
 
+interface WriteOptions {
+  /** Every VEVENT stays at the SEQUENCE it had. */
+  keepSequence?: boolean;
+  /**
+   * Every VEVENT keeps its DTSTAMP, a new one gets the event's `updated`: in
+   * the copy of somebody else's meeting it says which version of the
+   * organizer's that is.
+   */
+  keepStamp?: boolean;
+}
+
 /**
  * Serialise a JSCalendar Event as a CalDAV resource. `original` is the stored
  * iCalendar body on update: its VTIMEZONEs and unmodelled master properties
  * are kept.
  */
-export const eventToIcal = (ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): string =>
+export const eventToIcal = (ev: JsEvent, original?: string, opts: WriteOptions = {}): string =>
   finish(withOwnZones(icalSteps(ev, original, opts)));
 
 /** eventToIcal with other requests served in between. */
-export const eventToIcalInSlices = (ev: JsEvent, original?: string, opts: { keepSequence?: boolean } = {}): Promise<string> =>
+export const eventToIcalInSlices = (ev: JsEvent, original?: string, opts: WriteOptions = {}): Promise<string> =>
   inSlices(withOwnZones(icalSteps(ev, original, opts)));
 
 // As much as the proxy reads back from a calendar server. Every changed day is
@@ -826,7 +858,7 @@ function copyOf<T>(v: T): T {
   return v;
 }
 
-function* icalSteps(ev: JsEvent, original: string | undefined, opts: { keepSequence?: boolean }): Steps<string> {
+function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOptions): Steps<string> {
   const tz = typeof ev.timeZone === "string" && validZone(ev.timeZone) ? ev.timeZone : null;
   const allDay = ev.showWithoutTime === true;
   const lines = new Lines();
@@ -894,7 +926,9 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: { keepSeque
   const origParts = participantLines(masterOrig);
   const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, tz, allDay)}`] : [];
   const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay);
-  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig);
+  const stampOf = (c: Component | undefined) => (c && opts.keepStamp ? utcStamp(prop(c, "DTSTAMP")) : null);
+  const masterStamp = stampOf(masterOrig) ?? (opts.keepStamp && typeof ev.updated === "string" ? ev.updated : null);
+  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig, masterOrig, masterStamp);
   if (instance !== null) {
     for (const c of origVevents) {
       if (c !== masterOrig && prop(c, "RECURRENCE-ID")) lines.add(rawComponent(c));
@@ -929,7 +963,7 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: { keepSeque
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
     // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
     const alarmSource = own && "alerts" in patch ? own : masterOrig;
-    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource);
+    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource, stampOf(own) ?? masterStamp);
   }
   lines.push("END:VCALENDAR");
   // Each entry is one content line. A line break in a value that skipped
@@ -953,10 +987,11 @@ function* vevent(
   originalParticipants?: Map<string, ParsedLine>,
   stored?: Component,
   alarmSource: Component | undefined = stored,
+  stamp: string | null = null,
 ): Steps<void> {
   const start = String(e.start ?? "");
   // UID is TEXT (RFC 5545 §3.8.4.7) and read back unescaped, so it is written escaped.
-  out.push("BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc(Date.now())}`);
+  out.push("BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc((stamp && Date.parse(stamp)) || Date.now())}`);
   let n = 0;
   if (recurrenceId) out.push(recurrenceId);
   out.push(dateLine("DTSTART", start, tz, allDay));
@@ -1091,7 +1126,7 @@ function compactUtc(ms: number): string {
 
 // Without recursion: an unclosed BEGIN nests everything after it, so a
 // hostile body can be nested as deep as it has lines.
-function rawComponent(c: Component): string[] {
+export function rawComponent(c: Component): string[] {
   const out: string[] = [];
   const todo: (Component | string)[] = [c];
   while (todo.length) {
@@ -1106,7 +1141,7 @@ function rawComponent(c: Component): string[] {
   return out;
 }
 
-function rawLine(p: ParsedLine): string {
+export function rawLine(p: ParsedLine): string {
   const params = Object.entries(p.params).map(([k, vs]) => `;${k}=${vs.map(quoteParam).join(",")}`).join("");
   return `${p.name}${params}:${p.value}`;
 }

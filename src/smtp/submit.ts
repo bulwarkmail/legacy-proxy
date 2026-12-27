@@ -1,5 +1,6 @@
 import net from "node:net";
 import nodemailer from "nodemailer";
+import SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import type { Credentials } from "../auth/credentials.js";
 import { connectHost } from "../auth/discovery.js";
 import { checkedConnection } from "../util/allowedAddress.js";
@@ -40,6 +41,110 @@ export async function submit(opts: {
     rejectedReplies: (info.rejected as string[]).map((_, i) => rejectedErrors?.[i]?.response ?? ""),
     response: info.response,
   };
+}
+
+/** Why a message for all of its recipients didn't go out. */
+export class NotSentError extends Error {
+  constructor(
+    message: string,
+    /** The connection broke after the message was handed over: the server may have taken it. */
+    readonly uncertain: boolean,
+    /** Recipients the server refused, with its replies. */
+    readonly refused: { email: string; reply: string }[] = [],
+    /** What the server said to the sign-in, the sender or the message. */
+    readonly reply: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** The parts of nodemailer's connection AllOrNobody works with; its types leave them out. */
+interface ConnectionInternals {
+  _envelope: { rcptQueue: string[]; accepted: string[]; rejected: string[]; rejectedErrors: { recipient?: string; response?: string }[] };
+  _recipientQueue: string[];
+  _actionRCPT(reply: string, callback: (err: Error | null, info?: unknown) => void): void;
+  _actionDATA(reply: string, callback: (err: Error | null, info?: unknown) => void): void;
+}
+const base = SMTPConnection.prototype as unknown as ConnectionInternals;
+
+/**
+ * nodemailer sends a message to whichever recipients the server accepts. Here
+ * the message is only handed over when it accepts all of them, or when
+ * `mayMiss` lets the refused ones go.
+ */
+class AllOrNobody extends SMTPConnection {
+  mayMiss: (reply: string) => boolean = () => false;
+  /** The server was given the message, or part of it. */
+  handedOver = false;
+
+  _actionRCPT(reply: string, callback: (err: Error | null, info?: unknown) => void): void {
+    const me = this as unknown as ConnectionInternals;
+    const { rcptQueue, rejectedErrors } = me._envelope;
+    if (rcptQueue.length > 0 || me._recipientQueue.length > 1) return base._actionRCPT.call(this, reply, callback);
+    const refused = rejectedErrors.map((e) => ({ email: e.recipient ?? "", reply: e.response ?? "" }));
+    if (!reply.startsWith("2")) refused.push({ email: me._recipientQueue[0] ?? "", reply });
+    if (refused.every((r) => this.mayMiss(r.reply))) {
+      return base._actionRCPT.call(this, reply, callback);
+    }
+    callback(new NotSentError("the mail server refused a recipient", false, refused));
+  }
+
+  _actionDATA(reply: string, callback: (err: Error | null, info?: unknown) => void): void {
+    if (/^[23]/.test(reply)) this.handedOver = true;
+    base._actionDATA.call(this, reply, callback);
+  }
+}
+
+/**
+ * Sends one message to all of `rcptTo` or to nobody. Recipients whose refusal
+ * passes `mayMiss` are left out; when that leaves nobody, nothing is sent and
+ * that is no error. Throws NotSentError otherwise.
+ */
+export async function submitToAll(opts: {
+  provider: ProviderConfig;
+  creds: Credentials;
+  envelopeFrom: string;
+  rcptTo: string[];
+  raw: Buffer;
+  mayMiss?: (reply: string) => boolean;
+}): Promise<{ sentTo: number; response: string }> {
+  // The transport's own settings and sign-in, with another connection class.
+  const transport = (await smtpTransport(opts.provider, opts.creds)).transporter as unknown as {
+    options: SMTPConnection.Options;
+    getSocket(options: unknown, done: (err: Error | null, opened?: { connection: net.Socket } | false) => void): void;
+    getAuth(options: object): SMTPConnection.Credentials | false;
+  };
+  let connection: AllOrNobody | undefined;
+  try {
+    return await new Promise((resolve, reject) => {
+      transport.getSocket(transport.options, (err, opened) => {
+        if (err) return reject(err);
+        const smtp = (connection = new AllOrNobody({ ...transport.options, ...(opened || {}) }));
+        smtp.mayMiss = opts.mayMiss ?? smtp.mayMiss;
+        smtp.once("error", reject);
+        smtp.once("end", () => reject(new Error("the mail server closed the connection")));
+        const send = () =>
+          smtp.send({ from: opts.envelopeFrom, to: opts.rcptTo }, opts.raw, (e, info) => {
+            if (e) reject(e);
+            else resolve({ sentTo: info.accepted.length, response: info.response });
+          });
+        smtp.connect((e) => {
+          if (e) return reject(e);
+          const auth = transport.getAuth({});
+          if (auth && (smtp as unknown as { allowsAuth: boolean }).allowsAuth) smtp.login(auth, (e2) => (e2 ? reject(e2) : send()));
+          else send();
+        });
+      });
+    });
+  } catch (e) {
+    if (e instanceof NotSentError) throw e;
+    const { response, responseCode, rejectedErrors } = e as { response?: string; responseCode?: number; rejectedErrors?: { recipient?: string; response?: string }[] };
+    const refused = (rejectedErrors ?? []).map((r) => ({ email: r.recipient ?? "", reply: r.response ?? "" }));
+    if (refused.length && opts.mayMiss && refused.every((r) => opts.mayMiss!(r.reply))) return { sentTo: 0, response: "" };
+    throw new NotSentError((e as Error).message, !!connection?.handedOver && !responseCode, refused, (responseCode && response) || null);
+  } finally {
+    connection?.close();
+  }
 }
 
 /** Signs in to the submission server and disconnects, for the connection test. Sends no mail. */

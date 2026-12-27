@@ -1,0 +1,323 @@
+// Sends the invitations, cancellations and answers a change of an event calls
+// for, when the calendar server doesn't do that by itself (RFC 6638): as
+// ordinary mail from the user's own account, with the calendar data in it
+// (iMIP, RFC 6047). What is sent to whom is worked out in caldav/itip.ts.
+//
+// The mail goes out before the event is saved, so that a change nobody could
+// be told of can be refused. Each message is written down before it is sent
+// and forgotten once the event is saved (Store.invitationMail): a try that
+// ended in between finds it there and only saves.
+
+import { randomUUID } from "node:crypto";
+import type { Credentials } from "../../auth/credentials.js";
+import {
+  everybody, messagesToGuests, messagesToOrganizer, namesNewPeople, organizerOf, peopleOf,
+  type ItipMessage, type StoredEvent,
+} from "../../caldav/itip.js";
+import type { JsEvent } from "../../caldav/ical.js";
+import type { ImapPool } from "../../imap/pool.js";
+import { buildRfc822, isPlainAddress } from "../../mapping/buildMime.js";
+import { NotSentError, submitToAll } from "../../smtp/submit.js";
+import type { AccountRow, Store } from "../../state/store.js";
+import type { ProviderConfig } from "../../util/config.js";
+import { log } from "../../util/log.js";
+import { JmapError } from "../errors.js";
+import { allIdentities } from "./identity.js";
+import { listMailboxes } from "./mailbox.js";
+import { sameMailbox, verifySubmissionIdentity } from "./submission.js";
+
+export interface SchedulingCtx {
+  account: AccountRow;
+  provider: ProviderConfig;
+  creds: Credentials;
+  store: Store;
+  pool: ImapPool;
+}
+
+/**
+ * How long a message the mail server may have taken isn't sent again, and how
+ * long the same new event counts as another try at the one just saved.
+ */
+export const UNCERTAIN_MS = 15 * 60_000;
+/** How long a message is remembered whose event was never saved. */
+const REMEMBER_MS = 7 * 24 * 60 * 60_000;
+
+// The webmail asks whether to save without sending, with this as the reason in
+// the middle of a sentence: no capital, no full stop.
+const refuse = (reason: string) => new JmapError("forbidden", reason);
+
+export function isMine(ctx: Pick<SchedulingCtx, "account" | "store">, email: string): boolean {
+  return allIdentities(ctx.account, ctx.store).some((i) => sameMailbox(i.email, email));
+}
+
+/**
+ * The messages a change calls for. `before` is null for a new event, `after`
+ * for a deleted one. Refused when the event isn't the user's to invite to.
+ */
+export async function messagesFor(
+  before: StoredEvent | null,
+  after: StoredEvent | null,
+  sequence: number,
+  ctx: Pick<SchedulingCtx, "account" | "store">,
+  isAlias: (email: string) => Promise<boolean>,
+): Promise<ItipMessage[]> {
+  const mine = (email: string) => isMine(ctx, email);
+  const src = (after ?? before)!.event;
+  if (everybody(src).length === 0 && (!before || everybody(before.event).length === 0)) return [];
+  // An event that lost all its people is still cancelled by its organizer.
+  const organizer = organizerOf(src) ?? (before ? organizerOf(before.event) : null);
+  if (!organizer) {
+    if (!after) return [];
+    throw refuse("the event doesn't name one organizer");
+  }
+  const was = before ? organizerOf(before.event) : null;
+  if (was && !sameMailbox(was.email, organizer.email)) throw refuse("the organizer of an event can't be changed");
+  if (mine(organizer.email)) return messagesToGuests(before, after, organizer.email, sequence);
+  if (after && namesNewPeople(before?.event ?? null, after.event) && !joins(before, after, mine)) {
+    throw refuse(`the event is organized by ${organizer.email}, which isn't one of your sender addresses`);
+  }
+  const other = before && after ? answeredFor(before.event, after.event, mine) : null;
+  if (other !== null) throw refuse(`${other} isn't one of your sender addresses, so you can't answer for it`);
+  const answers = await messagesToOrganizer(before, after, mine);
+  // Organized under an address of the user's that they can't send mail as.
+  if (answers.length === 0 && (await isAlias(organizer.email)) && (await messagesToGuests(before, after, organizer.email, sequence)).length > 0) {
+    throw refuse(`${organizer.email} isn't one of your sender addresses; add it as an identity first`);
+  }
+  return answers;
+}
+
+/** The address of a guest who isn't the user and whose answer differs in `after`. */
+function answeredFor(before: JsEvent, after: JsEvent, mine: (email: string) => boolean): string | null {
+  const answers = (ev: JsEvent, key?: string) => {
+    const own = key === undefined ? undefined : ((ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>)[key]?.participants;
+    return new Map(peopleOf(own ?? ev.participants).filter((p) => p.attendee).map((p) => [p.email.toLowerCase(), p]));
+  };
+  for (const key of [undefined, ...Object.keys((after.recurrenceOverrides ?? {}) as object)]) {
+    const was = answers(before, key);
+    for (const [email, p] of answers(after, key)) {
+      const old = was.get(email);
+      if (old && old.status !== p.status && !mine(p.email)) return p.email;
+    }
+  }
+  return null;
+}
+
+/** A new copy of somebody else's meeting in which the user answers: an invitation taken from a mail. */
+function joins(before: StoredEvent | null, after: StoredEvent, mine: (email: string) => boolean): boolean {
+  return !before && everybody(after.event).some((p) => p.attendee && mine(p.email));
+}
+
+/** RFC 3463: there is no such mailbox, or no such mail domain. */
+const nobodyThere = (reply: string) => /^5\d\d[ -]5\.1\.(1|2|3|6|10)\b/.test(reply);
+
+export interface Delivery {
+  /**
+   * A new event: its messages are recognised without its UID, since a client
+   * that tries again may give it another one.
+   */
+  create: boolean;
+  /** Messages sent now; their copies still have to go into Sent. */
+  raws: Buffer[];
+  /** Something went out, now or in an earlier try. */
+  told: boolean;
+}
+
+/**
+ * Sends the messages, each at most once: one an earlier try sent, for the
+ * same change, is skipped. Throws `forbidden` with the reason when one can't be
+ * sent; what `delivery` holds then went out all the same.
+ */
+export async function deliver(messages: ItipMessage[], uid: string, ctx: SchedulingCtx, delivery: Delivery): Promise<void> {
+  if (messages.length === 0) return;
+  if (!ctx.provider.smtp) throw refuse("no mail server for sending is set up for this account");
+  const { store, account } = ctx;
+  const now = Date.now();
+  store.pruneInvitationMail(now - REMEMBER_MS);
+  for (const m of messages) {
+    const bad = m.to.find((p) => !isPlainAddress(p.email));
+    if (bad) throw refuse(`${JSON.stringify(bad.email)} isn't an email address`);
+  }
+  const keys = messages.map((m) => (delivery.create ? m.content : m.fingerprint));
+  // Earlier tries at something else no longer count: what is sent now is newer.
+  store.dropInvitationMail(account.id, { uid, keep: keys });
+  const toldBefore: string[] = [];
+  for (const [i, m] of messages.entries()) {
+    const key = keys[i]!;
+    const earlier = store.invitationMail(account.id, key);
+    const names = m.to.map((p) => p.email);
+    try {
+      if (earlier?.state !== "sent") {
+        if (earlier?.state === "sending" && now - earlier.at < UNCERTAIN_MS) throw refuse(UNCERTAIN);
+        const raw = await send(m, key, uid, earlier?.state === "sending" ? earlier.messageId : undefined, ctx);
+        if (raw) delivery.raws.push(raw);
+      }
+    } catch (e) {
+      if (!toldBefore.length || !(e instanceof JmapError)) throw e;
+      throw refuse(`${e.message}; ${listed(toldBefore)} already got the message`);
+    }
+    delivery.told = true;
+    toldBefore.push(...names);
+  }
+}
+
+const UNCERTAIN = "the mail server didn't confirm that it took the message, so it may have gone out; wait 15 minutes before you send it again";
+
+const listed = (emails: string[]) => (emails.length > 3 ? `${emails.slice(0, 3).join(", ")} and ${emails.length - 3} more` : emails.join(", "));
+
+async function send(m: ItipMessage, key: string, uid: string, messageId: string | undefined, ctx: SchedulingCtx): Promise<Buffer | null> {
+  const { store, account } = ctx;
+  const identities = allIdentities(account, store);
+  const identity = identities.find((i) => sameMailbox(i.email, m.from));
+  if (!identity) throw refuse(`${m.from} isn't one of your sender addresses`);
+  const domain = identity.email.slice(identity.email.lastIndexOf("@") + 1);
+  const id = messageId ?? `${randomUUID()}@${domain}`;
+  const raw = await mailOf(m, { name: identity.name === identity.email ? "" : identity.name, email: identity.email }, id, domain);
+  // The same check a mail written by hand goes through.
+  verifySubmissionIdentity(raw, identity.email, undefined, identities);
+
+  store.putInvitationMail(account.id, key, { uid, messageId: id, state: "sending", at: Date.now() });
+  let sentTo: number;
+  try {
+    const result = await submitToAll({
+      provider: ctx.provider,
+      creds: ctx.creds,
+      envelopeFrom: identity.email,
+      rcptTo: m.to.map((p) => p.email),
+      raw,
+      // Somebody who doesn't exist needn't hear that a meeting is off.
+      ...(m.method === "CANCEL" ? { mayMiss: nobodyThere } : {}),
+    });
+    sentTo = result.sentTo;
+  } catch (e) {
+    const failed = e instanceof NotSentError ? e : new NotSentError((e as Error).message, false);
+    if (!failed.uncertain) store.dropInvitationMail(account.id, { key });
+    log.warn({ method: m.method, recipients: m.to.length, err: failed.message, uncertain: failed.uncertain }, "invitation mail failed");
+    if (failed.uncertain) throw refuse(UNCERTAIN);
+    if (failed.refused.length) {
+      const who = failed.refused.slice(0, 3).map((r) => `${r.email} (${oneLine(r.reply)})`).join(", ");
+      throw refuse(`the mail server refused ${who}${failed.refused.length > 3 ? ` and ${failed.refused.length - 3} more` : ""}, so nobody got the message`);
+    }
+    throw refuse(failed.reply ? `the mail server refused the message (${oneLine(failed.reply)})` : "the mail server for sending can't be reached");
+  }
+  store.putInvitationMail(account.id, key, { uid, messageId: id, state: "sent", at: Date.now() });
+  log.info({ method: m.method, accepted: sentTo, messageId: `<${id}>` }, "invitation mail sent");
+  return sentTo > 0 ? raw : null;
+}
+
+/**
+ * What an earlier try at the same new event left behind: the UID its messages
+ * went out under, and whether it was saved. A client that never got the answer
+ * tries again, and may give the event another UID.
+ */
+export function earlierTry(messages: ItipMessage[], ctx: Pick<SchedulingCtx, "account" | "store">): { uid: string; saved: boolean } | null {
+  for (const m of messages) {
+    const row = ctx.store.invitationMail(ctx.account.id, m.content);
+    if (row && (row.state !== "saved" || Date.now() - row.at < UNCERTAIN_MS)) return { uid: row.uid, saved: row.state === "saved" };
+  }
+  return null;
+}
+
+/** Puts a copy of each message into Sent, as the webmail does with mail it sends. Failing that is only logged. */
+export async function fileInSent(raws: Buffer[], ctx: SchedulingCtx): Promise<void> {
+  // Gmail's SMTP server files what it sends itself.
+  if (raws.length === 0 || ctx.account.kind === "gmail") return;
+  const find = () =>
+    ctx.store
+      .prep(`SELECT name FROM mailbox WHERE account_id = ? AND role = 'sent' ORDER BY id LIMIT 1`)
+      .get(ctx.account.id) as { name: string } | undefined;
+  try {
+    await ctx.pool.withConnection(ctx.account, "interactive", async (client) => {
+      let sent = find();
+      if (!sent) {
+        // A client that never asked for the folders.
+        await listMailboxes(client, ctx.account, ctx.store);
+        sent = find();
+      }
+      if (!sent) throw new Error("the account has no Sent folder");
+      for (const raw of raws) if (!(await client.append(sent.name, raw, ["\\Seen"]))) throw new Error("APPEND refused");
+    });
+    ctx.store.bumpState(ctx.account.id, "email");
+    ctx.store.bumpState(ctx.account.id, "mailbox");
+  } catch (e) {
+    log.warn({ err: (e as Error).message }, "invitation mail not filed in Sent");
+  }
+}
+
+// -- the mail ----------------------------------------------------------------------
+
+/** Text from an event on one line, for a header or a line of the mail. */
+const oneLine = (s: unknown) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim();
+
+const SUBJECT: Record<ItipMessage["kind"], string> = {
+  invitation: "Invitation",
+  update: "Updated invitation",
+  cancellation: "Cancelled",
+  accepted: "Accepted",
+  tentative: "Tentatively accepted",
+  declined: "Declined",
+};
+
+function mailOf(m: ItipMessage, from: { name: string; email: string }, messageId: string, domain: string): Promise<Buffer> {
+  const title = oneLine(m.about.title).slice(0, 200) || "(no title)";
+  const who = oneLine(from.name) || from.email;
+  const first: Record<ItipMessage["kind"], string> = {
+    invitation: `${who} invites you to:`,
+    update: `${who} changed this event:`,
+    cancellation: `${who} cancelled this event for you:`,
+    accepted: `${who} accepted:`,
+    tentative: `${who} accepted tentatively:`,
+    declined: `${who} declined:`,
+  };
+  const places = [
+    ...Object.values((m.about.locations ?? {}) as Record<string, { name?: string }>).map((l) => l.name),
+    ...Object.values((m.about.virtualLocations ?? {}) as Record<string, { uri?: string }>).map((l) => l.uri),
+  ].map(oneLine).filter(Boolean);
+  const description = m.method === "REQUEST" ? String(m.about.description ?? "").trim() : "";
+  const text = [
+    first[m.kind],
+    "",
+    title,
+    whenText(m.about),
+    ...(m.repeats ? ["This event repeats."] : []),
+    ...places,
+    ...(description ? ["", description] : []),
+    "",
+  ].join("\n");
+  return buildRfc822(
+    {
+      from: [{ name: oneLine(from.name), email: from.email }],
+      to: m.to.map((p) => ({ name: oneLine(p.name), email: p.email })),
+      subject: `${SUBJECT[m.kind]}: ${title}`,
+      messageId: [messageId],
+      bodyStructure: {
+        type: "multipart/alternative",
+        subParts: [
+          { type: "text/plain", partId: "text" },
+          { type: `text/calendar; method=${m.method}`, partId: "calendar" },
+        ],
+      },
+      bodyValues: { text: { value: text }, calendar: { value: m.ics } },
+    },
+    domain,
+  );
+}
+
+/** "Monday, 4 January 2027, 10:00 to 11:00 (Europe/Berlin)" */
+function whenText(ev: JsEvent): string {
+  const start = new Date(`${String(ev.start ?? "").slice(0, 19)}Z`);
+  if (Number.isNaN(start.getTime())) return "";
+  const day = (d: Date) => d.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  const time = (d: Date) => d.toISOString().slice(11, 16);
+  const m = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(String(ev.duration ?? ""));
+  const [w, d, h, min, s] = (m ?? []).slice(1).map((x) => Number(x ?? 0));
+  const ms = ((((w ?? 0) * 7 + (d ?? 0)) * 24 + (h ?? 0)) * 60 + (min ?? 0)) * 60_000 + (s ?? 0) * 1000;
+  if (ev.showWithoutTime) {
+    const last = new Date(start.getTime() + Math.max(0, ms - 86_400_000));
+    return last > start ? `${day(start)} to ${day(last)}` : day(start);
+  }
+  // On the clock of the event's zone; a change of that clock in between is left out.
+  const end = new Date(start.getTime() + ms);
+  const zone = ev.timeZone ? ` (${String(ev.timeZone) === "Etc/UTC" ? "UTC" : oneLine(ev.timeZone)})` : "";
+  const until = ms === 0 ? "" : day(start) === day(end) ? ` to ${time(end)}` : ` to ${day(end)}, ${time(end)}`;
+  return `${day(start)}, ${time(start)}${until}${zone}`;
+}

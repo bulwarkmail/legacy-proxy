@@ -7,9 +7,9 @@
 
 export const inTurn = accountTurns();
 
-/** A queue per account: runs `run` once every earlier call for the account has ended. Not to be nested. */
-export function accountTurns(): <T>(accountId: number, run: () => Promise<T>) => Promise<T> {
-  const turns = new Map<number, Promise<void>>();
+/** A queue per account (or another key): runs `run` once every earlier call for the account has ended. Not to be nested. */
+export function accountTurns<K = number>(): <T>(accountId: K, run: () => Promise<T>) => Promise<T> {
+  const turns = new Map<K, Promise<void>>();
   return (accountId, run) => {
     const result = (turns.get(accountId) ?? Promise.resolve()).then(run);
     const done = result.then(

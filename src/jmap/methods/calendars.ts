@@ -6,7 +6,7 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
-import { canWriteContent, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
+import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
@@ -17,6 +17,10 @@ import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
+import { everybody, organizerOf, type ItipMessage, type StoredEvent } from "../../caldav/itip.js";
+import { accountTurns } from "../../sieve/turns.js";
+import { deliver, earlierTry, fileInSent, isMine, messagesFor, type Delivery, type SchedulingCtx } from "./scheduling.js";
+import { sameMailbox } from "./submission.js";
 import { readBlob } from "../blobs.js";
 import { accountNotFound, JmapError, unsupportedFilter } from "../errors.js";
 
@@ -24,6 +28,9 @@ export interface CalendarCtx {
   account: AccountRow;
   provider: ProviderConfig;
   creds: Credentials;
+  /** For the invitations the proxy sends itself; without them it sends none. */
+  store?: Store;
+  pool?: ImapPool;
 }
 
 // Events and calendars can be created, changed and deleted, unless the server
@@ -610,7 +617,9 @@ type SetError = ReturnType<typeof setError>;
 // they surface.
 function itemFailed(op: string, id: string, e: unknown, props?: string[]): SetError {
   const err = errorFor(e);
-  log.warn({ op, id, ...err, ...(props ? { props } : {}) }, "CalendarEvent/set item failed");
+  // Addresses are personal data, as in the log of what was sent.
+  const said = process.env.LOG_SUBMISSION_ADDRESSES === "1" ? {} : { description: err.description?.replace(/[^\s"(,]+@[^\s"),]+/g, "<address>") };
+  log.warn({ op, id, ...err, ...said, ...(props ? { props } : {}) }, "CalendarEvent/set item failed");
   return err;
 }
 
@@ -670,9 +679,156 @@ function isReply(before: JsEvent, after: JsEvent): boolean {
   return JSON.stringify(withoutReplyFields(expanded(before))) === JSON.stringify(withoutReplyFields(expanded(after)));
 }
 
+// Writes of one event take turns, so that a change made in two tabs is told
+// once: the second finds it saved. New events of an account do as well, as a
+// client that gave up waiting may try again under another UID.
+const eventTurn = accountTurns<string>();
+
+/** Invitations read from mails lately: SEQUENCE and time of the organizer's version, which a client may leave out when it adds one. */
+const readInvitations = new Map<string, { organizer: string; sequence: number; updated: string | null }>();
+const MAX_READ_INVITATIONS = 1000;
+
+function rememberInvitation(accountId: number, ev: JsEvent): void {
+  const organizer = organizerOf(ev)?.email;
+  if (ev.method !== "request" || !organizer || typeof ev.uid !== "string" || typeof ev.recurrenceId === "string") return;
+  const key = `${accountId}\n${ev.uid}`;
+  readInvitations.delete(key);
+  readInvitations.set(key, { organizer, sequence: Number(ev.sequence) || 0, updated: (ev.updated as string | null) ?? null });
+  for (const k of readInvitations.keys()) {
+    if (readInvitations.size <= MAX_READ_INVITATIONS) break;
+    readInvitations.delete(k);
+  }
+}
+
+/** Sending for one CalendarEvent/set, against the calendar server's own scheduling. */
+class Scheduling {
+  private readonly servers = new Map<string, Promise<boolean | null>>();
+  private aliases: Promise<string[]> | undefined;
+
+  constructor(
+    private readonly client: CalDavClient,
+    private readonly ctx: CalendarCtx,
+    /** sendSchedulingMessages */
+    private readonly asked: boolean,
+  ) {}
+
+  /** Whether `email` is one of the user's, for sending or on the calendar server. */
+  async isOwn(email: string): Promise<boolean> {
+    if (this.ctx.store && isMine({ account: this.ctx.account, store: this.ctx.store }, email)) return true;
+    return this.isAlias(email);
+  }
+
+  async isAlias(email: string): Promise<boolean> {
+    this.aliases ??= this.client.calendarUserAddresses().catch(() => []);
+    return (await this.aliases).some((a) => sameMailbox(a, email));
+  }
+
+  /** The user is invited to `ev` by somebody else, whose SEQUENCE and DTSTAMP it carries. */
+  async isGuestCopy(ev: JsEvent): Promise<boolean> {
+    const organizer = organizerOf(ev);
+    if (!organizer || !this.ctx.store || (await this.isOwn(organizer.email))) return false;
+    for (const p of everybody(ev)) if (p.attendee && (await this.isOwn(p.email))) return true;
+    return false;
+  }
+
+  /**
+   * Whether the proxy has to see to the messages of events in this calendar:
+   * false where the server says it does that, null when it doesn't say.
+   */
+  private ours(calHref: string): Promise<boolean | null> {
+    let answer = this.servers.get(calHref);
+    if (!answer) {
+      answer = this.client.schedulesItself(calHref).then((itself) => !itself, (e: unknown) => {
+        log.warn({ err: (e as Error).message }, "the calendar server didn't say whether it sends invitations itself");
+        return null;
+      });
+      this.servers.set(calHref, answer);
+    }
+    return answer;
+  }
+
+  /** The messages a change calls for that the proxy has to send. Refused when it isn't known whether the server does. */
+  private async messages(calHref: string, before: StoredEvent | null, after: StoredEvent | null, sequence: number): Promise<ItipMessage[]> {
+    const { store, account } = this.ctx;
+    const people = everybody((after ?? before)!.event).length + (before ? everybody(before.event).length : 0);
+    if (!this.asked || people === 0) return [];
+    const ours = await this.ours(calHref);
+    if (ours === false) return [];
+    if (!store) throw new JmapError("forbidden", "invitations can't be sent for this account");
+    const messages = await messagesFor(before, after, sequence, { store, account }, (email) => this.isAlias(email));
+    if (messages.length > 0 && ours === null) {
+      throw new JmapError("forbidden", "the calendar server didn't say whether it sends invitations itself, so none were sent");
+    }
+    return messages;
+  }
+
+  /**
+   * RFC 6638 §7.1: SCHEDULE-AGENT says who sends the messages. It is on the
+   * guests of the user's own meetings and on the organizer of others'. Where
+   * the server does no scheduling, that is this proxy, so CLIENT is stored:
+   * a server the calendar moves to must not send them once more.
+   */
+  async nameAgent(calHref: string, ev: JsEvent, guestCopy: boolean): Promise<void> {
+    if (everybody(ev).length === 0 || !(await this.ours(calHref))) return;
+    const lists = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>)].map((e) => e.participants);
+    for (const list of lists) {
+      for (const p of Object.values((list ?? {}) as Record<string, Record<string, unknown>>)) {
+        const roles = (p.roles ?? {}) as Record<string, boolean>;
+        if (p.scheduleAgent === "none") continue;
+        if (guestCopy ? roles.owner : !roles.owner) p.scheduleAgent = "client";
+        else delete p.scheduleAgent;
+      }
+    }
+  }
+
+  /**
+   * Tells the people a change concerns, before it is saved by `save`, when
+   * the client asked for it and the server doesn't do it. `before` and
+   * `after` as for messagesFor.
+   */
+  async tell(
+    calHref: string,
+    uid: string,
+    change: { before: StoredEvent | null; after: StoredEvent | null; sequence: number },
+    save: () => Promise<void>,
+  ): Promise<void> {
+    const { before, after } = change;
+    const { store, pool } = this.ctx;
+    const delivery: Delivery = { create: before === null, raws: [], told: false };
+    const messages = await this.messages(calHref, before, after, change.sequence);
+    const ctx = { ...this.ctx, store, pool } as SchedulingCtx;
+    try {
+      await deliver(messages, uid, ctx, delivery);
+      try {
+        await save();
+      } catch (e) {
+        if (!delivery.told) throw e;
+        const err = errorFor(e);
+        throw new JmapError(err.type, `the message about this change went out, but the change wasn't saved: ${err.description ?? err.type}`);
+      }
+      if (before) store?.dropInvitationMail(this.ctx.account.id, { uid });
+      else store?.invitationSaved(this.ctx.account.id, uid);
+    } finally {
+      if (delivery.raws.length) await fileInSent(delivery.raws, ctx);
+    }
+  }
+
+  /** As earlierTry. */
+  async earlierTry(calHref: string, after: StoredEvent): Promise<{ uid: string; saved: boolean } | null> {
+    const { store, account } = this.ctx;
+    const messages = await this.messages(calHref, null, after, Number(after.event.sequence) || 0);
+    return store && messages.length ? earlierTry(messages, { store, account }) : null;
+  }
+}
+
+// Kept nowhere: the organizer is the participant with the owner role.
+const ORGANIZER_COPIES = new Set(["organizerCalendarAddress", "replyTo"]);
+
 export async function calendarEventSet(
   args: {
     accountId: string;
+    /** Tell the people of the events about the changes. */
+    sendSchedulingMessages?: boolean;
     ifInState?: string | null;
     create?: Record<string, JsEvent> | null;
     update?: Record<string, Record<string, unknown>> | null;
@@ -693,25 +849,60 @@ export async function calendarEventSet(
   const destroyed: string[] = [];
   const notDestroyed: Record<string, SetError> = {};
   const calById = new Map(cals.map((c) => [encodeId(c.href), c]));
+  const scheduling = new Scheduling(client, ctx, args.sendSchedulingMessages === true);
+  // For the messages, both sides of a change are read from the files.
+  const asStored = async (ics: string, ev: JsEvent) => (args.sendSchedulingMessages && (await icalToEventInSlices(ics, "", ""))) || ev;
+  const turn = <T>(event: string, run: () => Promise<T>) => eventTurn(`${ctx.account.id}\n${event}`, run);
 
   for (const [cid, ev] of Object.entries(args.create ?? {})) {
     try {
       const wanted = Object.keys((ev.calendarIds ?? {}) as Record<string, boolean>);
       const cal = wanted.length ? calById.get(wanted[0]!) : defaultCalendar(cals);
       if (!cal) throw new JmapError("invalidProperties", "unknown calendar in calendarIds");
-      const uid = typeof ev.uid === "string" && ev.uid ? ev.uid : crypto.randomUUID();
-      // The resource name only has to be unique in the collection; the UID is,
-      // and keeping to a safe character set spares us URL-encoding questions.
-      const href = `${cal.href}${uid.replace(/[^\w.@-]/g, "_")}.ics`;
       // An imported invitation keeps the organizer's SEQUENCE and its CREATED.
       const event: JsEvent = {
-        ...ev,
-        uid,
+        ...structuredClone(ev),
+        uid: typeof ev.uid === "string" && ev.uid ? ev.uid : crypto.randomUUID(),
         sequence: Number(ev.sequence) || 0,
         created: typeof ev.created === "string" && !Number.isNaN(Date.parse(ev.created)) ? ev.created : new Date().toISOString(),
       };
-      await client.putEvent(href, await eventToIcalInSlices(event));
-      created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
+      const guestCopy = await scheduling.isGuestCopy(event);
+      const read = readInvitations.get(`${ctx.account.id}\n${String(event.uid)}`);
+      if (guestCopy && read && ev.sequence === undefined && sameMailbox(read.organizer, organizerOf(event)!.email)) {
+        event.sequence = read.sequence;
+        event.updated = read.updated;
+      }
+      await scheduling.nameAgent(cal.href, event, guestCopy);
+      const write = async () => {
+        const ics = await eventToIcalInSlices(event, undefined, { keepStamp: guestCopy });
+        return { ics, event: await asStored(ics, event) };
+      };
+      await turn("new", async () => {
+        let after = await write();
+        // The resource name only has to be unique in the collection; the UID is,
+        // and keeping to a safe character set spares us URL-encoding questions.
+        const hrefOf = (uid: string) => `${cal.href}${uid.replace(/[^\w.@-]/g, "_")}.ics`;
+        const isThere = async (uid: string) => (await client.fetchEvents(cal.href, [hrefOf(uid)])).length > 0;
+        const earlier = await scheduling.earlierTry(cal.href, after);
+        const kept = earlier && (await isThere(earlier.uid));
+        if (kept) {
+          created[cid] = { id: encodeId(`${cal.href}\n${hrefOf(earlier.uid)}`), uid: earlier.uid };
+          return;
+        }
+        // Saved and deleted since: this is a new event. Never saved: this is that one.
+        if (earlier && !earlier.saved && earlier.uid !== event.uid) {
+          event.uid = earlier.uid;
+          after = await write();
+        }
+        const uid = String(event.uid);
+        const href = hrefOf(uid);
+        // Nobody is told of an event that can't be added.
+        if (args.sendSchedulingMessages && (await isThere(uid))) throw new CardDavConflict(href);
+        await scheduling.tell(cal.href, uid, { before: null, after, sequence: Number(event.sequence) }, async () => {
+          await client.putEvent(href, after.ics);
+        });
+        created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
+      });
     } catch (e) {
       notCreated[cid] = itemFailed("create", cid, e, Object.keys(ev));
     }
@@ -730,30 +921,49 @@ export async function calendarEventSet(
     try {
       const calId = encodeId(parts.calHref);
       if (!calById.has(calId) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
-      const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
-      const current = res && (await icalToEventInSlices(res.data, id, calId));
-      if (!res || !current) throw new JmapError("notFound", "no such event");
+      await turn(parts.href, async () => {
+        const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        const current = res && (await icalToEventInSlices(res.data, id, calId));
+        if (!res || !current) throw new JmapError("notFound", "no such event");
 
-      const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !EVENT_READ_ONLY.has(k.split("/")[0]!)));
-      // Compared after patching, so a path like "calendarIds/<id>" is caught too.
-      const calendarIdsBefore = JSON.stringify(current.calendarIds);
-      const before = structuredClone(current);
-      applyPatch(current, p);
-      if (JSON.stringify(current.calendarIds) !== calendarIdsBefore) {
-        throw new JmapError("invalidProperties", "moving events between calendars is not supported", { properties: ["calendarIds"] });
-      }
-      // A change of the event bumps SEQUENCE past the highest one stored
-      // (writing an override back below its own is rejected with 412). A
-      // reply alone does not: SEQUENCE belongs to the organizer (RFC 5546
-      // §2.1.4), and an attendee's PARTSTAT change must leave it as it is.
-      const reply = !("sequence" in p) && isReply(before, current);
-      if (!("sequence" in p) && !reply) {
-        current.sequence = Math.max(Number(current.sequence) || 0, await highestSequenceInSlices(res.data)) + 1;
-      }
-      // Without an etag there is nothing to make the write conditional on;
-      // If-None-Match: * would refuse it, since the resource exists.
-      await client.putEvent(parts.href, await eventToIcalInSlices(current, res.data, { keepSequence: reply }), res.etag, { overwrite: true });
-      updated[id] = null;
+        const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !EVENT_READ_ONLY.has(k.split("/")[0]!) && !ORGANIZER_COPIES.has(k.split("/")[0]!)));
+        // Compared after patching, so a path like "calendarIds/<id>" is caught too.
+        const calendarIdsBefore = JSON.stringify(current.calendarIds);
+        const before = structuredClone(current);
+        applyPatch(current, p);
+        if (JSON.stringify(current.calendarIds) !== calendarIdsBefore) {
+          throw new JmapError("invalidProperties", "moving events between calendars is not supported", { properties: ["calendarIds"] });
+        }
+        // A change of the event bumps SEQUENCE past the highest one stored
+        // (writing an override back below its own is rejected with 412). A
+        // reply alone does not: SEQUENCE belongs to the organizer (RFC 5546
+        // §2.1.4), and an attendee's PARTSTAT change must leave it as it is, like
+        // anything else a guest changes in their own copy.
+        const guestCopy = await scheduling.isGuestCopy(before);
+        const reply = !("sequence" in p) && (guestCopy || isReply(before, current));
+        if (!("sequence" in p) && !reply) {
+          current.sequence = Math.max(Number(current.sequence) || 0, await highestSequenceInSlices(res.data)) + 1;
+        }
+        // A changed day given with the SEQUENCE it had goes up with the event.
+        if (!reply) {
+          for (const o of Object.values((current.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>)) {
+            if ("sequence" in o) o.sequence = Math.max(Number(o.sequence) || 0, Number(current.sequence) || 0);
+          }
+        }
+        await scheduling.nameAgent(parts.calHref, current, guestCopy);
+        const ics = await eventToIcalInSlices(current, res.data, { keepSequence: reply, keepStamp: guestCopy });
+        const change = {
+          before: { ics: res.data, event: before },
+          after: { ics, event: await asStored(ics, current) },
+          sequence: Number(current.sequence) || 0,
+        };
+        await scheduling.tell(parts.calHref, String(before.uid), change, async () => {
+          // Without an etag there is nothing to make the write conditional on;
+          // If-None-Match: * would refuse it, since the resource exists.
+          await client.putEvent(parts.href, ics, res.etag, { overwrite: true });
+        });
+        updated[id] = null;
+      });
     } catch (e) {
       notUpdated[id] = itemFailed("update", id, e, Object.keys(patch));
     }
@@ -763,7 +973,15 @@ export async function calendarEventSet(
     try {
       const parts = splitEventId(id);
       if (!parts || !calById.has(encodeId(parts.calHref)) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
-      await client.deleteEvent(parts.href);
+      await turn(parts.href, async () => {
+        const [res] = args.sendSchedulingMessages ? await client.fetchEvents(parts.calHref, [parts.href]) : [];
+        const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
+        const remove = () => client.deleteEvent(parts.href);
+        if (event) {
+          const sequence = (await highestSequenceInSlices(res.data)) + 1;
+          await scheduling.tell(parts.calHref, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove);
+        } else await remove();
+      });
       destroyed.push(id);
     } catch (e) {
       notDestroyed[id] = itemFailed("destroy", id, e);
@@ -885,6 +1103,7 @@ export async function calendarEventParse(
     } catch (e) {
       log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
     }
+    for (const ev of events.slice(0, 50)) rememberInvitation(ctx.account.id, ev);
     if (events.length) parsed[blobId] = events;
     else notParsable.push(blobId);
   }

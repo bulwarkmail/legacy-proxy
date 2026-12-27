@@ -117,6 +117,20 @@ export class CalDavClient extends CardDavClient {
     return addrs;
   }
 
+  /**
+   * Whether the server sends invitations and answers by itself: RFC 6638 §2
+   * has it say `calendar-auto-schedule` in the DAV header of an OPTIONS
+   * answer. Asked anew each time, as sending depends on it. Throws when the
+   * server doesn't answer or sends no such header.
+   */
+  async schedulesItself(calHref: string): Promise<boolean> {
+    const res = await this.raw("OPTIONS", calHref, null);
+    await res.body?.cancel().catch(() => {});
+    const dav = res.headers.get("dav");
+    if (!res.ok || !dav) throw new Error(`CalDAV OPTIONS ${res.status}: ${dav ? "refused" : "no DAV header"}`);
+    return dav.split(",").some((t) => t.trim().toLowerCase() === "calendar-auto-schedule");
+  }
+
   // -- calendar collections (RFC 4791 MKCALENDAR, PROPPATCH, DELETE) ----------
 
   /** Where a new calendar goes: a fresh UUID under the calendar home. */

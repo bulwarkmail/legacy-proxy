@@ -256,7 +256,7 @@ async function resolveEnvelope(
 }
 
 /** The same mailbox, matching local part and domain case-insensitively and across IDN forms. */
-function sameMailbox(a: string, b: string): boolean {
+export function sameMailbox(a: string, b: string): boolean {
   const split = (s: string): [string, string] => {
     const at = s.lastIndexOf("@");
     return [s.slice(0, at), s.slice(at + 1)];
@@ -271,7 +271,7 @@ function sameMailbox(a: string, b: string): boolean {
  * Bind identityId, MAIL FROM, and the message's From/Sender headers to the
  * authenticated account's identities. Returns the resolved identityId.
  */
-function verifySubmissionIdentity(
+export function verifySubmissionIdentity(
   raw: Buffer,
   mailFrom: string,
   requestedIdentityId: unknown,

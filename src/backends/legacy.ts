@@ -82,7 +82,7 @@ type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<un
 // What the CalDAV-backed handlers need: the account, its provider and the
 // mail credentials (davOptions picks a separate DAV login from them).
 async function calendarCtx(c: LegacyContext): Promise<CalendarCtx> {
-  return { account: c.account, ...storedLogin(c.cfg, c.account) };
+  return { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store, pool: c.pool };
 }
 
 // What the ManageSieve-backed handlers need.

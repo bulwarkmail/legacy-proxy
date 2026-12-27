@@ -97,6 +97,15 @@ export function nextStoredAttemptAt(
   return row.cred_first_refusal + row.cred_refusals * spacing;
 }
 
+export interface InvitationMail {
+  uid: string;
+  messageId: string;
+  /** See the table: `sending` while it isn't known whether the server took it. */
+  state: "sending" | "sent" | "saved";
+  /** Epoch ms of the last step. */
+  at: number;
+}
+
 export interface MailboxRow {
   id: number;
   account_id: number;
@@ -332,6 +341,21 @@ CREATE TABLE IF NOT EXISTS discovered_provider (
 CREATE TABLE IF NOT EXISTS orphaned_kind (
   kind  TEXT    PRIMARY KEY,
   since INTEGER NOT NULL
+);
+
+-- Invitations and answers the proxy sent itself. The mail goes out before the
+-- event is saved, so a try that ends in between must not send it again. The
+-- row goes once a change is saved; that of a new event stays a while.
+CREATE TABLE IF NOT EXISTS invitation_mail (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  -- Hash of what the message says and whom it goes to.
+  key         TEXT    NOT NULL,
+  uid         TEXT    NOT NULL,
+  message_id  TEXT    NOT NULL,
+  -- sending: not known whether the server took it. sent: it did, and the event isn't saved. saved: both.
+  state       TEXT    NOT NULL,
+  at          INTEGER NOT NULL,
+  PRIMARY KEY (account_id, key)
 );
 
 -- What the proxy has to remember about itself, such as a step that is done
@@ -1348,6 +1372,37 @@ export class Store {
   }
 
   /** The id the message got when it was moved: null when it isn't known, undefined when it wasn't moved. */
+  /** An invitation or answer that went out, or may have. */
+  invitationMail(accountId: number, key: string): InvitationMail | undefined {
+    return this.prep(`SELECT uid, message_id AS messageId, state, at FROM invitation_mail WHERE account_id = ? AND key = ?`)
+      .get(accountId, key) as InvitationMail | undefined;
+  }
+
+  putInvitationMail(accountId: number, key: string, m: InvitationMail): void {
+    this.prep(`INSERT OR REPLACE INTO invitation_mail(account_id, key, uid, message_id, state, at) VALUES(?,?,?,?,?,?)`)
+      .run(accountId, key, m.uid, m.messageId, m.state, m.at);
+  }
+
+  /** The new event the messages were about is saved. */
+  invitationSaved(accountId: number, uid: string, now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'saved', at = ? WHERE account_id = ? AND uid = ? AND state = 'sent'`).run(now, accountId, uid);
+  }
+
+  /** Forgets one message, or with `keep` all of the event's but those. */
+  dropInvitationMail(accountId: number, which: { key: string } | { uid: string; keep?: string[] }): void {
+    if ("key" in which) {
+      this.prep(`DELETE FROM invitation_mail WHERE account_id = ? AND key = ?`).run(accountId, which.key);
+      return;
+    }
+    const keep = new Set(which.keep ?? []);
+    const rows = this.prep(`SELECT key FROM invitation_mail WHERE account_id = ? AND uid = ?`).all(accountId, which.uid) as { key: string }[];
+    for (const { key } of rows) if (!keep.has(key)) this.dropInvitationMail(accountId, { key });
+  }
+
+  pruneInvitationMail(before: number): void {
+    this.prep(`DELETE FROM invitation_mail WHERE at < ?`).run(before);
+  }
+
   movedEmail(accountId: number, oldId: string): string | null | undefined {
     const row = this.prep(`SELECT new_id FROM moved_email WHERE account_id = ? AND old_id = ?`).get(accountId, oldId) as
       | { new_id: string | null }
