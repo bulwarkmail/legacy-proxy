@@ -19,6 +19,12 @@ export const CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars";
  */
 export const KEYWORDS_CAPABILITY = "https://bulwarkmail.com/ns/jmap/keywords";
 /**
+ * Taking an organizer's newer version of a meeting over from a mail:
+ * `CalendarEvent/takeOver`. A calendar server that gets no mail can't do that
+ * by itself, so a client offers it where this is announced.
+ */
+export const INVITATION_UPDATES_CAPABILITY = "https://bulwarkmail.com/ns/jmap/invitation-updates";
+/**
  * Delivery notifications that name the mail (draft-ietf-jmap-emailpush): a
  * subscriber registers a filter and a property list on its PushSubscription
  * and every delivery that passes arrives as an `EmailPush` object. Without it
@@ -40,6 +46,7 @@ export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   SIEVE_SCRIPTS_CAPABILITY,
   CONTACTS_CAPABILITY,
   CALENDARS_CAPABILITY,
+  INVITATION_UPDATES_CAPABILITY,
 ]);
 
 export function coreCapabilityProps(cfg: AppConfig) {

@@ -166,6 +166,13 @@ describe("dispatch", () => {
     expect((out.methodResponses[0]![1] as { type: string }).type).toBe("unknownMethod");
   });
 
+  it("offers taking an invitation's newer version over only with its capability", async () => {
+    const ran = { ...ctx, methods: { "CalendarEvent/takeOver": async () => ({}) } };
+    const answers = await Promise.all([["urn:ietf:params:jmap:calendars"], ["https://bulwarkmail.com/ns/jmap/invitation-updates"]].map(async (using) =>
+      (await dispatch({ using, methodCalls: [["CalendarEvent/takeOver", {}, "a"]] }, ran)).methodResponses[0]![0]));
+    expect(answers).toEqual(["error", "CalendarEvent/takeOver"]);
+  });
+
   it("rejects an envelope over the call limit", async () => {
     const tiny = { ...ctx, maxCallsInRequest: 2 };
     await expect(

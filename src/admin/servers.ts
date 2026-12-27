@@ -4,7 +4,7 @@
 
 import net from "node:net";
 import { domainToASCII } from "node:url";
-import type { DavConfig, ProviderConfig } from "../util/config.js";
+import { INVITATION_SENDERS, type DavConfig, type InvitationSender, type ProviderConfig } from "../util/config.js";
 import { isLoopbackHost, transportOf, type ProviderService, type TransportEntry } from "../auth/providers.js";
 
 export const SERVICES = ["imap", "smtp", "sieve", "carddav", "caldav"] as const satisfies readonly ProviderService[];
@@ -18,6 +18,8 @@ export interface ServiceSettings {
   login: "address" | "name";
   /** carddav and caldav only. */
   path?: string;
+  /** caldav only: who sends invitations; missing means "auto". */
+  invitations?: InvitationSender;
 }
 
 export interface MailServer {
@@ -34,7 +36,7 @@ export type NewMailServer = Omit<MailServer, "id">;
 
 export interface FieldProblem {
   field: string;
-  code: "required" | "host" | "port" | "security" | "path" | "login" | "domain" | "address_blocked";
+  code: "required" | "host" | "port" | "security" | "path" | "login" | "domain" | "address_blocked" | "invitations";
 }
 
 const isDav = (service: ProviderService): service is "carddav" | "caldav" => service === "carddav" || service === "caldav";
@@ -90,6 +92,11 @@ function parseService(service: ProviderService, raw: unknown, problems: FieldPro
     if (path === null || !PATH.test(path)) at("path", "path");
     settings.path = path ?? "";
   }
+  if (service === "caldav" && v.invitations !== undefined) {
+    const who = INVITATION_SENDERS.find((s) => s === v.invitations);
+    if (!who) at("invitations", "invitations");
+    else if (who !== "auto") settings.invitations = who;
+  }
   return settings;
 }
 
@@ -127,7 +134,7 @@ export function toProvider(server: NewMailServer): ProviderConfig {
     ...(s.login === "name" ? { localPartLogin: true } : {}),
     checked: true,
   });
-  const dav = (s: ServiceSettings | null): DavConfig | null => (s ? { ...entry(s), host: urlHost(s.host), basePath: s.path } : null);
+  const dav = (s: ServiceSettings | null): DavConfig | null => (s ? { ...entry(s), host: urlHost(s.host), basePath: s.path, ...(s.invitations ? { invitations: s.invitations } : {}) } : null);
   return {
     domains: server.domains,
     imap: entry(server.imap),
@@ -164,7 +171,7 @@ export function fromProvider(id: string, p: ProviderConfig, domains: string[]): 
     };
   };
   const dav = (service: "carddav" | "caldav", d: DavConfig | null | undefined): ServiceSettings | null =>
-    d ? { ...entry(service, d), path: d.principalPath ?? d.basePath ?? defaultPath(service) } : null;
+    d ? { ...entry(service, d), path: d.principalPath ?? d.basePath ?? defaultPath(service), ...(d.invitations && d.invitations !== "auto" ? { invitations: d.invitations } : {}) } : null;
   return {
     id,
     domains,

@@ -446,7 +446,12 @@ function serviceRow(service, server, open) {
     const path = DAV.has(service) ? field(t("ui.settings.path"), input({ value: settings.path ?? `/.well-known/${service}`, autocomplete: "off" })) : null;
     if (path) path.classList.add("wide");
     fields.path = path;
-    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, clear);
+    fields.invitations = service === "caldav" ? field(t("ui.settings.invitations"), h("select", {}, ["auto", "proxy", "server"].map((k) => h("option", { value: k }, t(`ui.settings.invitations_${k}`))))) : null;
+    if (fields.invitations) {
+      fields.invitations.classList.add("wide");
+      fields.invitations.control.value = settings.invitations ?? "auto";
+    }
+    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, fields.invitations, clear);
   };
   const read = () => {
     if (!settings || !open) return settings;
@@ -457,6 +462,7 @@ function serviceRow(service, server, open) {
       port: /^\d+$/.test(port) ? Number(port) : null,
       security: fields.security.control.value,
       ...(fields.path ? { path: fields.path.control.value.trim() } : {}),
+      ...(fields.invitations ? { invitations: fields.invitations.control.value } : {}),
     };
   };
   draw();

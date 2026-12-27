@@ -40,6 +40,19 @@ describe("a mail server typed on the page", () => {
     expect(fromProvider("x", provider, server.domains)).toEqual({ id: "x", ...server });
   });
 
+  it("keeps who sends invitations, which only a calendar server has", () => {
+    const raw = { ...typed(), caldav: { ...typed().caldav, invitations: "server" }, carddav: { ...typed().carddav, invitations: "server" } };
+    const server = parsed(raw);
+    expect([server.caldav?.invitations, server.carddav?.invitations]).toEqual(["server", undefined]);
+    const cfg = { providers: { x: toProvider(server) }, defaultProvider: "x" } as unknown as AppConfig;
+    expect(resolveProvider(cfg, "x").caldav?.invitations).toBe("server");
+    expect(fromProvider("x", cfg.providers.x!, server.domains)).toEqual({ id: "x", ...server });
+    expect(parsed({ ...raw, caldav: { ...raw.caldav, invitations: "auto" } }).caldav).not.toHaveProperty("invitations");
+    expect(fields({ ...raw, caldav: { ...raw.caldav, invitations: "radicale" } })).toEqual(["caldav.invitations invitations"]);
+    const wrong = { ...cfg.providers.x!, caldav: { ...cfg.providers.x!.caldav!, invitations: "none" as never } };
+    expect(() => validateProviders({ x: wrong })).toThrow(/caldav: "invitations" must be one of/);
+  });
+
   it("is refused with the field that is wrong", () => {
     expect(fields({})).toEqual(["imap.host required", "smtp.host required"]);
     expect(fields({ ...typed(), imap: { host: "mail example", port: 70000, security: "ssl", login: "x" } })).toEqual([
