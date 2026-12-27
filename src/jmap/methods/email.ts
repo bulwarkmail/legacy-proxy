@@ -8,7 +8,7 @@ import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, liveMailboxStatus, noteOwnChange, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
 import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
@@ -1710,6 +1710,7 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
         );
       }
       noteOwnChange(ctx.account.id, destMbox.name, uids.length);
+      noteOwnRemoval(ctx.account.id, srcMbox.name);
       for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
@@ -1762,6 +1763,7 @@ async function applyEmailDestroysBatched(
       await withMailbox(ctx.client, g.mbox.name, async () => {
         if (!isFolderOf(ctx.client, g.uidvalidity)) throw notFound();
         await deleteMessages(ctx.client, uids);
+        noteOwnRemoval(ctx.account.id, g.mbox.name);
       });
       ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
       for (const e of g.entries) {
@@ -1784,11 +1786,12 @@ async function applyEmailDestroysBatched(
   }
 }
 
+/** Answers with the folders it changed, for refreshMailboxCounts. */
 export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
-): Promise<void> {
+): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
@@ -1824,8 +1827,7 @@ export async function applyEmailUpdate(
   if (newMailboxIds !== null) {
     if (newMailboxIds.length === 0) {
       // Empty mailboxIds = email removed from all mailboxes ⇒ destroy.
-      await applyEmailDestroy(id, ctx);
-      return;
+      return [await applyEmailDestroy(id, ctx)];
     }
     if (newMailboxIds.length > 1) {
       throw new JmapError(
@@ -1842,6 +1844,7 @@ export async function applyEmailUpdate(
 
   const { gone } = await runUpdate([{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }], ctx);
   if (gone.has(parts.uid)) throw notFound();
+  return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
 
 /**
@@ -2013,17 +2016,20 @@ async function deleteMessages(client: ImapFlow, uids: number[]): Promise<void> {
   if (deleted === false && exists !== 0) throw new JmapError("serverFail", "the mail server refused to delete the message");
 }
 
+/** Answers with the folder it was in. */
 async function applyEmailDestroy(
   id: string,
   ctx: MailCtx,
-): Promise<void> {
+): Promise<number> {
   const parts = locateEmail(id, ctx);
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
   await withMailbox(ctx.client, mbox.name, async () => {
     if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
     await deleteMessages(ctx.client, [parts.uid]);
+    noteOwnRemoval(ctx.account.id, mbox.name);
   });
+  return mbox.id;
 }
 
 /** Where the message with this id is now, also when it was moved since the client learned the id. */
@@ -2621,6 +2627,7 @@ async function applyEmailCopy(
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
     const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
     if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    noteOwnChange(ctx.account.id, target.name, 1);
     // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
     const uid = res.uidMap?.get(srcParts.uid);
     if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };

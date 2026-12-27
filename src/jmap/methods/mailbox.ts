@@ -93,6 +93,15 @@ export function noteOwnChange(accountId: number, path: string, added = 0): void 
   own.set(path, (own.get(path) ?? 0) + added);
 }
 
+/** Folders the proxy took mail out of since their counts were read, as `account|path`. */
+const ownRemovals = new Set<string>();
+/** Accounts where another program took mail out of a folder and only the counts after an own change showed it: the next LIST tells. */
+const removedElsewhere = new Set<number>();
+
+export function noteOwnRemoval(accountId: number, path: string): void {
+  ownRemovals.add(`${accountId}|${path}`);
+}
+
 /** Accounts whose INBOX an IDLE connection watches. It tells of every change there itself. */
 const watchedInbox = new Set<number>();
 
@@ -266,14 +275,16 @@ export async function listMailboxes(
   );
   const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
   // Another program's doing, which no client heard of yet.
-  const mailMoved = !!statusBefore && list.some((it) => {
+  const mailMoved = removedElsewhere.delete(account.id) || (!!statusBefore && list.some((it) => {
     const [was, now, row] = [statusBefore.get(it.path), statusByPath.get(it.path), known.get(it.path)];
     if (!was || !now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
     if (now.uidValidity !== was.uidValidity || now.uidNext - was.uidNext > (own.get(it.path) ?? 0)) return true;
     // On Gmail a change in one label shows in the others that have the message.
-    if (own.has(it.path) || (account.kind === "gmail" && own.size > 0)) return false;
-    return now.messages !== row?.total || (it.status?.unseen ?? row.unread) !== row.unread || now.highestModseq !== was.highestModseq;
-  });
+    if (account.kind === "gmail" && own.size > 0) return false;
+    // After an own change the counts were read again (refreshMailboxCounts): others are somebody else's doing.
+    if (now.messages !== row?.total || (it.status?.unseen ?? row.unread) !== row.unread) return true;
+    return !own.has(it.path) && now.highestModseq !== was.highestModseq;
+  }));
   const listBefore = listCache.get(account.id)?.list;
 
   const txn = store.db.transaction((items: typeof list) => {
@@ -393,6 +404,7 @@ export function forgetMailboxLists(accountId: number): void {
   listCache.delete(accountId);
   liveStatus.delete(accountId);
   ownChanges.delete(accountId);
+  removedElsewhere.delete(accountId);
 }
 
 /** Forget every account's cached folder list and statuses (tests start each from scratch). */
@@ -400,6 +412,8 @@ export function resetMailboxListCache(): void {
   listCache.clear();
   liveStatus.clear();
   ownChanges.clear();
+  ownRemovals.clear();
+  removedElsewhere.clear();
   watchedInbox.clear();
 }
 
@@ -432,10 +446,11 @@ export async function refreshMailboxCounts(
     );
     for (const idx of mailboxIdxs) {
       const row = store
-        .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
-        .get(idx, account.id) as { id: number; name: string } | undefined;
+        .prep(`SELECT id, name, total FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(idx, account.id) as { id: number; name: string; total: number } | undefined;
       if (!row) continue;
       noteOwnChange(account.id, row.name);
+      const isOurs = ownRemovals.delete(`${account.id}|${row.name}`);
       const st = await client.status(row.name, { messages: true, unseen: true });
       if (st === false) {
         invalidateListCache(account.id);
@@ -443,6 +458,7 @@ export async function refreshMailboxCounts(
       }
       const total = st.messages ?? 0;
       const unread = st.unseen ?? 0;
+      if (total < row.total && !isOurs && !(row.name.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) removedElsewhere.add(account.id);
       updateCounts.run(total, unread, idx, account.id);
       if (entry) {
         const encId = encodeMailboxId({ accountIdx: account.id, mailboxIdx: idx });

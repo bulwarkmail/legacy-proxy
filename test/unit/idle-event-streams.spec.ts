@@ -194,6 +194,26 @@ describe("the IDLE worker of an account without a push subscription", () => {
     await idle.closeAll();
   });
 
+  it("lists no folders on a connection that was lost or ended", async () => {
+    const { hub, idle, clients } = setup();
+    const reply = fakeReply();
+    hub.add(account, reply, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    clients[0].handlers.get("close")!({});
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS * 2);
+    expect(clients[0].list).not.toHaveBeenCalled();
+    // The next connection does it, and once each time.
+    expect(clients).toHaveLength(2);
+    const asked = clients[1].list.mock.calls.length;
+    expect(asked).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS);
+    expect(clients[1].list).toHaveBeenCalledTimes(asked + 1);
+    await idle.closeAll();
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS * 3);
+    expect(clients[1].list).toHaveBeenCalledTimes(asked + 1);
+    reply.raw.end();
+  });
+
   it("asks a server less often that takes long over its folders, and goes on when it fails", async () => {
     const { hub, idle, clients } = setup();
     hub.add(account, fakeReply(), null, { pingSec: 300 });

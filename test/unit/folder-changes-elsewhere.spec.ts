@@ -3,8 +3,9 @@
 // has to move the states, or no client asks. What the proxy did is no news.
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { emailSet } from "../../src/jmap/methods/email.js";
+import { emailCopy, emailSet } from "../../src/jmap/methods/email.js";
 import { listMailboxes, mailboxGet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { fileInSent } from "../../src/jmap/methods/scheduling.js";
 import { fakeFolders } from "./fake-folders.js";
 
 beforeEach(() => resetMailboxListCache());
@@ -36,6 +37,28 @@ describe("a LIST", () => {
     expect(await f.list()).toEqual(BOTH);
     expect(await f.list()).toEqual([]);
     f.deleteElsewhere("Lists", 1);
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
+  });
+
+  it("moves them for a flag that was set elsewhere, but not for one the proxy set", async () => {
+    const f = setup();
+    f.folders.Lists!.modseq = 5n;
+    await f.list();
+    f.folders.Lists!.modseq = 6n;
+    expect(await f.list()).toEqual(BOTH);
+    await f.set({ update: { [f.id]: { "keywords/$flagged": true } } });
+    f.folders.Lists!.modseq = 7n;
+    expect(await f.list()).toEqual([]);
+  });
+
+  it("moves them for mail that was read elsewhere, and for a folder that was made anew with as many mails", async () => {
+    const f = setup();
+    f.folders.Lists!.unseen = 1;
+    await f.list();
+    f.folders.Lists!.unseen = 0;
+    expect(await f.list()).toEqual(BOTH);
+    f.folders.Lists!.uidValidity = 999;
     expect(await f.list()).toEqual(BOTH);
     expect(await f.list()).toEqual([]);
   });
@@ -87,6 +110,58 @@ describe("a LIST", () => {
     expect(await f.list()).toEqual([]);
     // One was moved into Trash, and one came there from elsewhere.
     await f.set({ update: { [others[1]!]: { mailboxIds: f.in("Trash") } } });
+    f.add("Trash");
+    expect(await f.list()).toEqual(BOTH);
+  });
+
+  it("doesn't take a copy, or an invitation filed in Sent, for news", async () => {
+    const f = setup();
+    f.folders.Sent = { uidValidity: 500, next: 1, messages: [] };
+    await f.list();
+    for (const onSuccessDestroyOriginal of [false, true]) {
+      await emailCopy({ fromAccountId: f.accountId, accountId: f.accountId, create: { c: { id: f.id, mailboxIds: f.in("Trash") } }, onSuccessDestroyOriginal }, f.ctx);
+      expect(await f.list()).toEqual([]);
+    }
+    f.ctx.store.prep(`UPDATE mailbox SET role = 'sent' WHERE name = 'Sent'`).run();
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(f.ctx.client) };
+    await fileInSent([Buffer.from("a"), Buffer.from("b")], { ...f.ctx, pool } as never);
+    expect(f.folders.Sent.messages).toHaveLength(2);
+    expect(await f.list()).toEqual([]);
+    f.add("Trash");
+    expect(await f.list()).toEqual(BOTH);
+  });
+
+  it("sees what others do in a folder the proxy keeps changing", async () => {
+    const f = setup();
+    const other = f.add("Lists");
+    f.add("Lists");
+    f.add("Lists");
+    const mark = (id: string) => f.set({ update: { [id]: { "keywords/$flagged": true } } });
+    await f.list();
+    await mark(f.id);
+    f.deleteElsewhere("Lists", 3);
+    expect(await f.list()).toEqual(BOTH);
+    // The counts read after the own change have it already.
+    f.deleteElsewhere("Lists", 4);
+    await mark(f.id);
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
+    // Mail the proxy deleted or moved away itself is none of it.
+    await f.set({ destroy: [other] });
+    await f.set({ update: { [f.id]: { mailboxIds: f.in("Trash") } } });
+    expect(await f.list()).toEqual([]);
+  });
+
+  it("misses no mail after an own move that came while it was under way", async () => {
+    const f = setup();
+    await f.list();
+    const { list } = f.ctx.client;
+    f.ctx.client.list = (async (...a: never[]) => {
+      await f.set({ update: { [f.id]: { mailboxIds: f.in("Trash") } } });
+      return (list as (...x: never[]) => unknown)(...a);
+    }) as never;
+    await f.list();
+    f.ctx.client.list = list;
     f.add("Trash");
     expect(await f.list()).toEqual(BOTH);
   });
