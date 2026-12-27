@@ -1365,8 +1365,8 @@ export async function calendarEventTakeOver(
   const blob = await readBlob(args.blobId, ctx, MAX_PARSE_BYTES);
   if (!blob) throw new JmapError("blobNotFound", "no such mail part");
   const raw = await mailHeadersOf(args.blobId, ["from", "received", "authentication-results"], ctx);
-  // Without them nobody can say who sent it, which isn't the mail's fault.
-  if (!raw) throw new JmapError("serverUnavailable", "the mail server didn't say who sent this mail; try again later");
+  // Deleted or moved since; its part can still be in the cache.
+  if (!raw) throw new JmapError("blobNotFound", "this mail is no longer there");
   const headers = readHeaderBlock(raw) || [];
   const from = headers.filter((h) => h.name === "from").flatMap((h) => parseAddressList(h.value));
   const sender = from.length === 1 && from[0]!.address && isPlainAddress(from[0]!.address) ? from[0]!.address : null;

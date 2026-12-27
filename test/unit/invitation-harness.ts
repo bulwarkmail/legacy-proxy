@@ -58,6 +58,8 @@ const usual = {
   aliases: [] as string[],
   /** The mail server hands out no headers of a mail. */
   noHeaders: false,
+  /** Somebody deleted the mail. */
+  mailGone: false,
   /** The client is a webmail from before the proxy sent invitations. */
   oldClient: false,
 };
@@ -80,7 +82,7 @@ let provider: ProviderConfig;
 const client = {
   getMailboxLock: async () => ({ release: () => {} }),
   append: async (folder: string, raw: Buffer) => (filed.push({ folder, raw: raw.toString("utf8") }), { uid: 1 }),
-  fetchOne: async () => ({ headers: servers.noHeaders ? undefined : Buffer.from(`${inbox.more}From: ${inbox.from}\r\n\r\n`) }),
+  fetchOne: async () => !servers.mailGone && ({ headers: servers.noHeaders ? undefined : Buffer.from(`${inbox.more}From: ${inbox.from}\r\n\r\n`) }),
   download: async () => ({ content: Readable.from([Buffer.from(inbox.ics)]) }),
 };
 const pool = { withConnection: (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(client) } as unknown as ImapPool;

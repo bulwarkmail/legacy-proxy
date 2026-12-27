@@ -12,6 +12,12 @@ import { addressOf, dayOf, eventsOf, isCancelled, MAX_SEQUENCE, spanOf, takeOver
 /** On a guest's line: SEQUENCE and DTSTAMP of the answer it holds, so that an older mail opened later doesn't replace it. */
 const ANSWERED = "X-BULWARK-ANSWERED";
 const MAX_COMMENT = 2000;
+/**
+ * An answer dated further ahead than this was written by a clock that is
+ * wrong: later ones are taken all the same. One that is a little ahead still
+ * tells which of the guest's answers came first.
+ */
+const MAX_AHEAD_MS = 60 * 60_000;
 
 /** In the order that counts when a mail or several copies have more than one. */
 export const ANSWER_OUTCOMES = [
@@ -73,9 +79,7 @@ export function* readAnswer(sent: Component[], sender: string, same: (a: string,
     if (!line || !STATUSES.has(status) || !/^\d{1,10}$/.test(sequence) || Number(sequence) > MAX_SEQUENCE || (id && (id.params.RANGE || occurrenceKey(event, null) === null))) return null;
     if (guest && !same(guest.email, addressOf(line))) return null;
     guest ??= { email: line.value.replace(/^mailto:/i, ""), name: line.params.CN?.[0] || null };
-    const { sequence: to, stamp } = versionOf(event);
-    // With a clock that is ahead, all later answers would look older.
-    says.push({ event, status, comment: commentIn(event, line), sequence: to, stamp: Math.min(stamp, Date.now()) });
+    says.push({ event, status, comment: commentIn(event, line), ...versionOf(event) });
   }
   return guest && { guest, says };
 }
@@ -183,7 +187,7 @@ export function* takeAnswer(
       if (statusOn(line) === said.status && commentOn(line) === said.comment) return "current";
       // A day without an answer of its own has the one to the series.
       const last = answeredOn(line) ?? (day && master && lineIn(master) ? answeredOn(lineIn(master)!) : null);
-      if (last && said.stamp > 0 && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
+      if (last && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
       return isToThisTime(said, target, key !== null && !day ? whenOfSlot(target, key) : whenOf(target)) ? "newer" : "olderVersion";
     })();
     answers.push({ recurrenceId: key, status: said.status.toLowerCase(), oldStatus: line ? statusOn(line).toLowerCase() : null, comment: said.comment, outcome });

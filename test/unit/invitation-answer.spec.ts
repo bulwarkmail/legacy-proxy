@@ -105,17 +105,25 @@ describe("a guest's answer to the user's meeting", () => {
   });
 
   it("isn't stuck with one that was written by a clock ahead of time", async () => {
+    const minutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString().replace(/[-:]|\.\d{3}/g, "");
+    // A little ahead, the two mails still tell which is the newer one, also when they are opened the other way round.
+    keep("m1", calendar(null, meeting()));
+    expect(await outcome({ status: "DECLINED", stamp: minutes(6) })).toBe("updated");
+    expect(await outcome({ stamp: minutes(4) })).toBe("olderAnswer");
+    expect(await outcome({ status: "TENTATIVE", stamp: minutes(8) })).toBe("updated");
     keep("m1", calendar(null, meeting()));
     expect(await outcome({ stamp: "20990101T080000Z" })).toBe("updated");
-    await new Promise((r) => setTimeout(r, 1100));
-    expect(await outcome({ status: "DECLINED", stamp: new Date().toISOString().replace(/[-:]|\.\d{3}/g, "") })).toBe("updated");
+    expect(await outcome({ status: "DECLINED", stamp: minutes(0) })).toBe("updated");
   });
 
-  it("can be tried again when the mail server doesn't say who sent the mail", async () => {
+  it("can be tried again when the mail server doesn't say who sent the mail, but not once the mail is gone", async () => {
     keep("m1", calendar(null, meeting()));
     servers.noHeaders = true;
     await expect(answer()).rejects.toMatchObject({ type: "serverUnavailable" });
     servers.noHeaders = false;
+    servers.mailGone = true;
+    await expect(answer()).rejects.toMatchObject({ type: "blobNotFound" });
+    servers.mailGone = false;
     expect(await outcome()).toBe("updated");
   });
 
