@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { dispatch, SIDE_RESPONSES, type DispatchContext } from "../../src/jmap/router.js";
+import * as storedLogin from "../../src/auth/storedLogin.js";
+import * as calendars from "../../src/jmap/methods/calendars.js";
 import * as mailbox from "../../src/jmap/methods/mailbox.js";
 import { JmapError } from "../../src/jmap/errors.js";
 import { makeLegacyMethods, type LegacyContext } from "../../src/backends/legacy.js";
 
 const MAIL = "urn:ietf:params:jmap:mail";
 const SUBMISSION = "urn:ietf:params:jmap:submission";
+const CALENDARS = "urn:ietf:params:jmap:calendars";
 const context = (methods: DispatchContext["methods"]): DispatchContext => ({
   methods, maxCallsInRequest: 100, sessionState: "backend-state",
 });
@@ -20,7 +23,7 @@ describe("backend-independent dispatch", () => {
       "Email/query": async () => ({ ids: ["gmail-message"] }),
       "Email/get": get,
     }));
-    expect(get).toHaveBeenCalledWith({ ids: ["gmail-message"] });
+    expect(get).toHaveBeenCalledWith({ ids: ["gmail-message"] }, new Set([MAIL]));
     expect(result.methodResponses[1]).toEqual(["Email/get", { list: ["gmail-message"] }, "g"]);
     expect(result.sessionState).toBe("backend-state");
   });
@@ -84,6 +87,22 @@ describe("legacy method binding", () => {
       expect(result.methodResponses[0]).toEqual(["Mailbox/get", { accountId: "7", state: "m1", list: [], notFound: [] }, "m"]);
     } finally {
       get.mockRestore();
+    }
+  });
+
+  it.each([
+    [["https://bulwarkmail.com/ns/jmap/invitation-updates"], true],
+    [[], false],
+  ])("says of a client that names %j whether it explains refused changes of events: %s", async (names, explains) => {
+    const setEvents = vi.spyOn(calendars, "calendarEventSet").mockResolvedValue({} as never);
+    const login = vi.spyOn(storedLogin, "storedLogin").mockReturnValue({} as never);
+    try {
+      const methods = makeLegacyMethods({ account: { id: 7 }, cfg: {}, store: { getState: () => 0 } } as unknown as LegacyContext);
+      await dispatch({ using: [CALENDARS, ...names], methodCalls: [["CalendarEvent/set", {}, "e"]] }, context(methods));
+      expect(setEvents.mock.calls[0]![1].explainsRefusals).toBe(explains);
+    } finally {
+      setEvents.mockRestore();
+      login.mockRestore();
     }
   });
 

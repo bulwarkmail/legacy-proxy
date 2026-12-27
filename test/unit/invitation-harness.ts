@@ -40,11 +40,15 @@ const usual = {
   noSmtp: false,
   /** Closes the connection once it has the message, without an answer. */
   hangUp: false,
+  /** With a faked clock: how much later a refusal at RCPT TO or a hang-up comes. */
+  late: 0,
   /** Status of a PUT, when it isn't done, and of which file when only of one. */
   putFails: null as number | null,
   putFailsFor: null as string | null,
   /** The user's addresses on the calendar server. */
   aliases: [] as string[],
+  /** The client is a webmail from before the proxy sent invitations. */
+  oldClient: false,
 };
 export const servers = { ...usual };
 export const files = new Map<string, { data: string; etag: string }>();
@@ -70,7 +74,7 @@ const client = {
 };
 const pool = { withConnection: (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(client) } as unknown as ImapPool;
 export const ctx = () => ({
-  account, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool, invitationsPerHour: servers.perHour,
+  account, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool, invitationsPerHour: servers.perHour, explainsRefusals: !servers.oldClient,
   provider: { ...provider, ...(servers.noSmtp ? { smtp: null as never } : {}), caldav: { ...provider.caldav!, invitations: servers.sender } },
 });
 
@@ -133,7 +137,10 @@ export function useInvitationHarness(): void {
           if (data) {
             data = false;
             mails.push({ ...mail!, raw: line });
-            if (servers.hangUp) return sock.destroy();
+            if (servers.hangUp) {
+              if (servers.late) vi.setSystemTime(Date.now() + servers.late);
+              return sock.destroy();
+            }
             sock.write("250 queued\r\n");
             continue;
           }
@@ -144,6 +151,7 @@ export function useInvitationHarness(): void {
           else if (/^RCPT/i.test(line)) {
             const no = servers.refuse.get(address);
             if (!no) mail!.to.push(address);
+            else if (servers.late) vi.setSystemTime(Date.now() + servers.late);
             sock.write(`${no ?? "250 ok"}\r\n`);
           } else if (/^DATA/i.test(line)) (data = true), sock.write("354 go\r\n");
           else sock.write("250 ok\r\n");
