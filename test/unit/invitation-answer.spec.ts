@@ -95,6 +95,51 @@ describe("a guest's answer to the user's meeting", () => {
     expect(statuses()[0]).toBe("tentative");
   });
 
+  describe("that is taken back while SEQUENCE stays", () => {
+    const reset = () => Object.fromEntries(Object.entries(event().participants).map(([k, p]) => [k, p.email === ME ? p : { ...p, participationStatus: "needs-action" }]));
+    const change = (patch: Record<string, unknown>) => set({ update: { [idOf("m1")]: patch } });
+    it.each<[string, boolean, () => Promise<unknown>]>([
+      ["by a client that sends the status alone", false, () => change(Object.fromEntries(Object.keys(event().participants).map((k) => [`participants/${k}/participationStatus`, "needs-action"])))],
+      ["by a client that sends the SEQUENCE it had, and moves the meeting back later", false, async () => {
+        await change({ start: "2027-01-04T12:00:00", sequence: 2, participants: reset() });
+        await change({ start: "2027-01-04T10:00:00", sequence: 2 });
+      }],
+      ["by another program that leaves the note", true, async () => void keep("m1", stored("m1")!.replace("PARTSTAT=DECLINED", "PARTSTAT=NEEDS-ACTION"))],
+    ])("%s, doesn't let an older one count as new", async (_how, keepsComment, takeBack) => {
+      keep("m1", calendar(null, meeting()));
+      const held = { status: "DECLINED", stamp: "20261205T080000Z", more: ["COMMENT:On holiday"] };
+      await answer(held);
+      await takeBack();
+      expect(statuses()[0]).toBe("needs-action");
+      expect(stored("m1")).toContain("SEQUENCE:2");
+      expect(stored("m1")!.includes("On holiday")).toBe(keepsComment);
+      expect(await outcome({ stamp: "20261203T080000Z" })).toBe("olderAnswer");
+      expect(await outcome(held, { onlyCheck: true })).toBe("newer");
+      expect(await outcome({ stamp: "20261206T080000Z" })).toBe("updated");
+    });
+
+    it("for one day of a series, neither", async () => {
+      keep("m1", calendar(null, meeting("RRULE:FREQ=WEEKLY;COUNT=4")));
+      const on11 = (stamp: string, status = "ACCEPTED") => calendar("REPLY", says({ status, stamp, when: ["DTSTART;TZID=Europe/Berlin:20270111T100000"], more: [id("11")] }));
+      await open(on11("20261205T080000Z", "DECLINED"));
+      await change({ [`recurrenceOverrides/${MON}`]: { participants: reset() } });
+      expect(stored("m1")).not.toContain("PARTSTAT=DECLINED");
+      expect(await open(on11("20261203T080000Z"))).toMatchObject({ outcome: "olderAnswer" });
+      expect(await open(on11("20261206T080000Z"))).toMatchObject({ outcome: "updated" });
+    });
+  });
+
+  it("counts when the guest's clock is five minutes slow and the meeting was just moved", async () => {
+    keep("m1", calendar(null, meeting()));
+    await answer();
+    await set({ update: { [idOf("m1")]: { start: "2027-01-04T12:00:00", participants: Object.fromEntries(Object.entries(event().participants).map(([k, p]) => [k, p.email === ME ? p : { ...p, participationStatus: "needs-action" }])) } } });
+    expect(statuses()[0]).toBe("needs-action");
+    const stamp = new Date(Date.now() - 5 * 60_000).toISOString().replace(/[-:]|\.\d{3}/g, "");
+    expect(await outcome({ seq: 3, stamp, when: ["DTSTART;TZID=Europe/Berlin:20270104T120000"] })).toBe("updated");
+    // A last one from before the move, opened after it, changes nothing.
+    expect(await outcome({ status: "DECLINED", stamp: "20261204T080000Z" })).toBe("olderAnswer");
+  });
+
   it("doesn't replace a newer one, whichever mail is opened last", async () => {
     keep("m1", calendar(null, meeting()));
     await answer({ status: "DECLINED", stamp: "20261205T080000Z" });
