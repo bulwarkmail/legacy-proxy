@@ -168,10 +168,10 @@ describe("a series, where the calendar holds days of it", () => {
   });
 
   it("gets the days the mail changes too in their newer version", async () => {
-    keep("m1", file(null, [id("11"), ...day("11", "09", ...people("ACCEPTED"))]));
+    keep("m1", file(null, [id("11"), ...day("11", "09", ...people("ACCEPTED"))], [id("18"), ...day("18", "09", ...people("ACCEPTED"))]));
     const changed = (d: string, sequence: number) => [...version(sequence, "20261203T080000Z"), id(d), `DTSTART:202701${d}T090000Z`, `DTEND:202701${d}T093000Z`, "SUMMARY:With slides", ...people("NEEDS-ACTION")];
-    await add(series([], changed("11", 4), changed("25", 1)));
-    expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { title: "With slides" }, "2027-01-25T10:00:00": { title: "With slides" } });
+    await add(series([], changed("11", 4), changed("18", 2), changed("25", 1)));
+    expect(event().recurrenceOverrides).toMatchObject({ "2027-01-11T10:00:00": { title: "With slides" }, "2027-01-18T10:00:00": { title: "Review" }, "2027-01-25T10:00:00": { title: "With slides" } });
     expect(answer(event().recurrenceOverrides!["2027-01-11T10:00:00"]!)).toBe("accepted");
   });
 
@@ -197,7 +197,10 @@ describe("a series, where the calendar holds days of it", () => {
       expect(days!["2027-01-11T10:00:00"]).toHaveProperty("alerts");
     });
 
-    it("has no day of its own when nothing in it is the user's", async () => {
+    it("keeps the answer to that day also without a reminder, and has no day of its own when nothing in it is the user's", async () => {
+      keep("m1", file(null, day("11", "09", ...people("DECLINED"))));
+      await open(series());
+      expect(answer(event().recurrenceOverrides!["2027-01-11T10:00:00"]!)).toBe("declined");
       keep("m1", file(null, day("11", "09", ...people("NEEDS-ACTION"), "TRANSP:OPAQUE", "CLASS:PUBLIC")));
       expect(await open(series())).toBe("updated");
       expect(event().recurrenceOverrides).toBeNull();
@@ -226,6 +229,7 @@ describe("a series, where the calendar holds days of it", () => {
       const single = (d: string, hour: string) => file("REQUEST", [id(d), ...day(d, hour, ...people("NEEDS-ACTION"))].map((l) => l.replace("SEQUENCE:3", "SEQUENCE:4")));
       keep("m1", file(null, day("11", "09", ...people("ACCEPTED"))));
       expect(await open(single("18", "09"))).toBe("otherDays");
+      expect(await open(single("11", "09").replace("SEQUENCE:4", "SEQUENCE:3"))).toBe("current");
       expect(await add(single("18", "09"))).toBe("otherDays");
       expect(await open(single("11", "15"))).toBe("updated");
       expect(stored("m1")!.match(/BEGIN:VEVENT/g)).toHaveLength(1);

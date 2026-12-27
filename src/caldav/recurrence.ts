@@ -49,6 +49,11 @@ export function hasOccurrence(rule: Rule, start: string, at: string): boolean {
   const months = rule.byMonth?.map((m) => Number.parseInt(m, 10) - 1) ?? null;
   const byDay = rule.byDay ?? null;
   const inMonths = (day: number) => !months || months.includes(partsOf(day).month);
+  /** BYMONTHDAY, counted from the first or, below 0, from the last day of the month. */
+  const onMonthDay = (day: number) => {
+    const { year, month, day: d } = partsOf(day);
+    return !rule.byMonthDay || rule.byMonthDay.includes(d) || rule.byMonthDay.includes(day - dayOf(year, month + 1, 1));
+  };
   const onWeekday = (day: number) => !byDay || byDay.some((d) => d.day === WEEKDAYS[partsOf(day).weekday]);
 
   /** The days of `days` that BYDAY names, with "2MO" counted among them. */
@@ -59,7 +64,7 @@ export function hasOccurrence(rule: Rule, start: string, at: string): boolean {
     });
   const monthDays = (year: number, month: number) => {
     const days = range(dayOf(year, month, 1), dayOf(year, month + 1, 1));
-    if (rule.byMonthDay) return rule.byMonthDay.flatMap((n) => days.at(n > 0 ? n - 1 : n) ?? []).filter(onWeekday);
+    if (rule.byMonthDay) return days.filter((d) => onMonthDay(d) && onWeekday(d));
     return byDay ? weekdaysIn(days) : days.slice(from.day - 1, from.day);
   };
   /** The occurrences of the period `n` periods after the first. */
@@ -67,8 +72,7 @@ export function hasOccurrence(rule: Rule, start: string, at: string): boolean {
     switch (rule.frequency) {
       case "daily": {
         const day = first + n * interval;
-        const fits = inMonths(day) && onWeekday(day) && (!rule.byMonthDay || monthDays(partsOf(day).year, partsOf(day).month).includes(day));
-        return { begins: day, days: fits ? [day] : [] };
+        return { begins: day, days: inMonths(day) && onWeekday(day) && onMonthDay(day) ? [day] : [] };
       }
       case "weekly": {
         const opens = Math.max(0, WEEKDAYS.indexOf(String(rule.firstDayOfWeek ?? "mo")));
