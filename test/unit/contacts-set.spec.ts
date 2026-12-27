@@ -4,6 +4,9 @@
 // DELETE / MKCOL / PROPPATCH to exercise the real client + handlers.
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   addressBookChanges,
@@ -17,7 +20,7 @@ import {
   applyPatch,
   type ContactCtx,
 } from "../../src/jmap/methods/contacts.js";
-import type { AccountRow } from "../../src/state/store.js";
+import { Store, type AccountRow } from "../../src/state/store.js";
 import type { ProviderConfig } from "../../src/util/config.js";
 import { CardDavClient, cachedBody, rememberVCard, resetCardDavCaches, vcardCacheLimits } from "../../src/carddav/client.js";
 
@@ -922,13 +925,84 @@ describe("AddressBook/set", () => {
     expect(pp.body).toContain("<D:displayname>Renamed</D:displayname>");
   });
 
-  it("refuses to make another book the default, and accepts the one that is", async () => {
-    const first = Buffer.from(dav.addBook("personal", "Personal")).toString("base64url");
-    const second = Buffer.from(dav.addBook("work", "Work")).toString("base64url");
-    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: second }, ctx)).rejects.toMatchObject({
-      type: "invalidArguments",
+  describe("onSuccessSetIsDefault", () => {
+    const idOf = (href: string) => Buffer.from(href).toString("base64url");
+    let dir: string;
+    let store: Store;
+    let own: ContactCtx;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "contacts-"));
+      store = new Store(dir);
+      own = { ...ctx, account: store.upsertAccount({ slug: "test:u", kind: "test", host: "dav.example", username: "u", vault: Buffer.alloc(0) }), store };
     });
-    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: first }, ctx)).resolves.toMatchObject({ notUpdated: null });
+    afterEach(() => {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const setBooks = (args: Record<string, unknown>) => addressBookSet({ accountId: String(own.account.id), ...args }, own);
+    const chosen = async () => (await addressBookGet({ accountId: String(own.account.id), ids: null }, own)).list.filter((b) => b.isDefault).map((b) => b.name);
+
+    it("makes another book the default, for the account and for new contacts", async () => {
+      const personal = dav.addBook("personal", "Personal");
+      const work = dav.addBook("work", "Work");
+      expect(await chosen()).toEqual(["Personal"]);
+      const res = await setBooks({ onSuccessSetIsDefault: idOf(work) });
+      expect(res.updated).toEqual({ [idOf(work)]: { isDefault: true }, [idOf(personal)]: { isDefault: false } });
+      // Other clients are told: the state moved, and an older one is no longer current.
+      const accountId = String(own.account.id);
+      expect(res.newState).not.toBe(res.oldState);
+      expect((await addressBookGet({ accountId, ids: null }, own)).state).toBe(res.newState);
+      await expect(addressBookChanges({ accountId, sinceState: res.oldState }, own)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+      expect(await addressBookChanges({ accountId, sinceState: res.newState }, own)).toMatchObject({ newState: res.newState, updated: [] });
+      // The cards have a state of their own, which the choice doesn't move.
+      const cards = (await contactCardGet({ accountId, ids: [] }, own)).state;
+      expect(await contactCardChanges({ accountId, sinceState: cards }, own)).toMatchObject({ newState: cards, updated: [] });
+      expect(await chosen()).toEqual(["Work"]);
+      const card = await contactCardSet({ accountId: String(own.account.id), create: { c: { name: { full: "Bob" } } } }, own);
+      expect(card.notCreated).toBeNull();
+      expect(dav.books.get(work)!.resources.size).toBe(1);
+      expect((await setBooks({ onSuccessSetIsDefault: idOf(work) })).updated).toBeNull();
+      // Another account keeps its own.
+      const other = (await addressBookGet({ accountId: "7", ids: null }, ctx)).list.find((b) => b.isDefault);
+      expect(other?.name).toBe("Personal");
+    });
+
+    it("takes a book created in the same call, and falls back once the chosen one is deleted", async () => {
+      const personal = dav.addBook("personal", "Personal");
+      const res = await setBooks({ create: { n: { name: "Family" } }, onSuccessSetIsDefault: "#n" });
+      expect(res.created?.["n"]?.isDefault).toBe(true);
+      expect(res.updated).toEqual({ [idOf(personal)]: { isDefault: false } });
+      expect(await chosen()).toEqual(["Family"]);
+      await setBooks({ destroy: [res.created!["n"]!.id] });
+      expect(await chosen()).toEqual(["Personal"]);
+    });
+
+    it("ignores an unknown and a read-only book, and changes nothing when a write failed", async () => {
+      dav.addBook("personal", "Personal");
+      const work = dav.addBook("work", "Work");
+      const shared = dav.addBook("shared", "Shared");
+      dav.books.get(shared)!.privileges = ["read"];
+      expect((await setBooks({ onSuccessSetIsDefault: idOf("/nope/") })).updated).toBeNull();
+      expect((await setBooks({ onSuccessSetIsDefault: idOf(shared) })).updated).toBeNull();
+      const failed = await setBooks({ create: { x: { name: " " } }, onSuccessSetIsDefault: idOf(work) });
+      expect(failed.notCreated?.["x"]).toBeDefined();
+      expect(await chosen()).toEqual(["Personal"]);
+    });
+
+    it("refuses what is no id before anything is written", async () => {
+      dav.addBook("personal", "Personal");
+      await expect(setBooks({ create: { n: { name: "Family" } }, onSuccessSetIsDefault: 5 })).rejects.toMatchObject({ type: "invalidArguments" });
+      expect(dav.books.size).toBe(1);
+    });
+
+    it("passes over the chosen book while it can't be written to", async () => {
+      dav.addBook("personal", "Personal");
+      const work = dav.addBook("work", "Work");
+      await setBooks({ onSuccessSetIsDefault: idOf(work) });
+      dav.books.get(work)!.privileges = ["read"];
+      resetCardDavCaches();
+      expect(await chosen()).toEqual(["Personal"]);
+    });
   });
 
   it("rejects unsupported properties and empty names", async () => {

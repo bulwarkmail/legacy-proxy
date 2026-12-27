@@ -151,15 +151,15 @@ function makeMethodTable(): Record<string, Handler> {
           notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
         };
       }
-      return addressBookGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
+      return addressBookGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store });
     },
     "AddressBook/set": async (a, c) => {
       const { provider, creds } = storedLogin(c.cfg, c.account);
-      return addressBookSet(a as never, { account: c.account, provider, creds });
+      return addressBookSet(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "AddressBook/changes": async (a, c) => {
       const { provider, creds } = storedLogin(c.cfg, c.account);
-      return addressBookChanges(a as never, { account: c.account, provider, creds });
+      return addressBookChanges(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "ContactCard/get": async (a, c) => {
       const provider = resolveProvider(c.cfg, c.account.kind);
@@ -171,7 +171,7 @@ function makeMethodTable(): Record<string, Handler> {
           notFound: ((a as { ids?: string[] | null }).ids ?? []) as string[],
         };
       }
-      return contactCardGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
+      return contactCardGet(a as never, { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store });
     },
     "ContactCard/query": async (a, c) => {
       const provider = resolveProvider(c.cfg, c.account.kind);
@@ -185,19 +185,19 @@ function makeMethodTable(): Record<string, Handler> {
           ids: [],
         };
       }
-      return contactCardQuery(a as never, { account: c.account, ...storedLogin(c.cfg, c.account) });
+      return contactCardQuery(a as never, { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store });
     },
     "ContactCard/set": async (a, c) => {
       const { provider, creds } = storedLogin(c.cfg, c.account);
-      return contactCardSet(a as never, { account: c.account, provider, creds });
+      return contactCardSet(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "ContactCard/changes": async (a, c) => {
       const { provider, creds } = storedLogin(c.cfg, c.account);
-      return contactCardChanges(a as never, { account: c.account, provider, creds });
+      return contactCardChanges(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "ContactCard/queryChanges": async (a, c) => {
       const { provider, creds } = storedLogin(c.cfg, c.account);
-      return contactCardQueryChanges(a as never, { account: c.account, provider, creds });
+      return contactCardQueryChanges(a as never, { account: c.account, provider, creds, store: c.store });
     },
     "Calendar/get": async (a, c) => {
       const provider = resolveProvider(c.cfg, c.account.kind);

@@ -34,7 +34,7 @@ export interface CalendarCtx {
   account: AccountRow;
   provider: ProviderConfig;
   creds: Credentials;
-  /** For the invitations the proxy sends itself; without them it sends none. */
+  /** For the default calendar the account chose and, with `pool`, the invitations the proxy sends itself. */
   store?: Store;
   pool?: ImapPool;
   /** Recipients of invitations in an hour. */
@@ -75,8 +75,9 @@ function splitEventId(id: string): { calHref: string; href: string } | null {
   return i < 0 ? null : { calHref: d.slice(0, i), href: d.slice(i + 1) };
 }
 
-function state(cals: CalendarInfo[]): string {
-  const h = crypto.createHash("sha1");
+/** Calendar state. The default calendar is part of it: the proxy keeps it, so no ctag moves with it. */
+function state(ctx: CalendarCtx, cals: CalendarInfo[]): string {
+  const h = crypto.createHash("sha1").update(`${defaultCalendar(ctx, cals)?.href ?? ""}\u0000`);
   for (const c of cals) h.update(`${c.href}\u0000${c.ctag ?? ""}\u0000`);
   return h.digest("base64url").slice(0, 16);
 }
@@ -153,12 +154,20 @@ function checkAccount(accountId: string, ctx: CalendarCtx): void {
 
 // -- Calendar/get ------------------------------------------------------------------
 
-/** The first calendar the server lists that can be written to, so that an event without a calendar has somewhere to go. */
-function defaultCalendar(cals: CalendarInfo[]): CalendarInfo | undefined {
-  return cals.find((c) => canWriteContent(c.privileges)) ?? cals[0];
+const DEFAULT_CALENDAR = "calendar:default";
+
+/**
+ * The default calendar, so that an event without a calendar has somewhere to
+ * go: of those that can be written to the one the account chose, else the
+ * first the server lists.
+ */
+function defaultCalendar(ctx: CalendarCtx, cals: CalendarInfo[]): CalendarInfo | undefined {
+  const writable = cals.filter((c) => canWriteContent(c.privileges));
+  const chosen = ctx.store?.getPref<string>(ctx.account.id, DEFAULT_CALENDAR);
+  return writable.find((c) => encodeId(c.href) === chosen) ?? writable[0] ?? cals[0];
 }
 
-function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
+function projectCalendar(c: CalendarInfo, i: number, isDefault: boolean) {
   return {
     id: encodeId(c.href),
     name: c.displayName,
@@ -167,7 +176,7 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
     sortOrder: c.order ?? i,
     isSubscribed: true,
     isVisible: true,
-    isDefault: c === defaultCalendar(cals),
+    isDefault,
     includeInAvailability: "all",
     defaultAlertsWithTime: null,
     defaultAlertsWithoutTime: null,
@@ -180,11 +189,12 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
 export async function calendarGet(args: { accountId: string; ids?: string[] | null }, ctx: CalendarCtx) {
   checkAccount(args.accountId, ctx);
   const cals = await makeClient(ctx).listCalendars();
-  const all = cals.map(projectCalendar);
+  const preferred = defaultCalendar(ctx, cals);
+  const all = cals.map((c, i) => projectCalendar(c, i, c === preferred));
   const ids = args.ids ?? null;
   return {
     accountId: args.accountId,
-    state: state(cals),
+    state: state(ctx, cals),
     list: ids ? all.filter((c) => ids.includes(c.id)) : all,
     notFound: ids ? ids.filter((id) => !all.some((c) => c.id === id)) : [],
   };
@@ -256,15 +266,11 @@ export async function calendarSet(
 ) {
   checkAccount(args.accountId, ctx);
   const client = makeClient(ctx);
+  if (args.onSuccessSetIsDefault != null && typeof args.onSuccessSetIsDefault !== "string") throw invalidArguments("onSuccessSetIsDefault must be an id");
   let cals = await client.listCalendars(true);
-  const oldState = state(cals);
+  const oldState = state(ctx, cals);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
-  // CalDAV has no portable way to change which calendar is the default.
-  const preferred = defaultCalendar(cals);
-  const defaultId = preferred ? encodeId(preferred.href) : null;
-  if (args.onSuccessSetIsDefault != null && args.onSuccessSetIsDefault !== defaultId) {
-    throw new JmapError("invalidArguments", "the default calendar can't be changed on this server");
-  }
+  const previousDefault = defaultCalendar(ctx, cals);
 
   const out = {
     accountId: args.accountId,
@@ -355,7 +361,7 @@ export async function calendarSet(
   if (attempted) {
     try {
       cals = await client.listCalendars(true);
-      out.newState = state(cals);
+      out.newState = state(ctx, cals);
     } catch (e) {
       if (succeeded) throw e;
     }
@@ -367,7 +373,7 @@ export async function calendarSet(
     const kept = (id: string) => {
       const i = cals.findIndex((c) => encodeId(c.href) === id);
       if (i < 0) return {};
-      const now = projectCalendar(cals[i]!, i, cals) as Record<string, unknown>;
+      const now = projectCalendar(cals[i]!, i, false) as Record<string, unknown>;
       const asked = requested.get(id) ?? {};
       return Object.fromEntries(
         [...CALENDAR_WRITABLE].filter((k) => k in asked && JSON.stringify(normalise(k, asked[k])) !== JSON.stringify(normalise(k, now[k]))).map((k) => [k, now[k]]),
@@ -379,6 +385,25 @@ export async function calendarSet(
     for (const id of Object.keys(out.updated ?? {})) {
       const diff = kept(id);
       if (Object.keys(diff).length) out.updated![id] = diff as never;
+    }
+  }
+
+  // JMAP Calendars, Calendar/set: once every other change went through. An id
+  // that names no calendar, or one that can't be written to, is ignored.
+  if (args.onSuccessSetIsDefault != null && ctx.store && !out.notCreated && !out.notUpdated && !out.notDestroyed) {
+    const tempId = args.onSuccessSetIsDefault.startsWith("#") ? args.onSuccessSetIsDefault.slice(1) : null;
+    const href = tempId === null ? decodeId(args.onSuccessSetIsDefault) : createdHref.get(tempId);
+    const chosen = cals.find((c) => c.href === href && canWriteContent(c.privileges));
+    if (chosen) {
+      const id = encodeId(chosen.href);
+      ctx.store.setPref(ctx.account.id, DEFAULT_CALENDAR, id);
+      if (tempId !== null) (out.created![tempId] as Record<string, unknown>).isDefault = true;
+      if (chosen.href !== previousDefault?.href) {
+        const report = (key: string, isDefault: boolean) => ((out.updated ??= {})[key] = { ...out.updated?.[key], isDefault });
+        if (tempId === null) report(id, true);
+        if (previousDefault && cals.some((c) => c.href === previousDefault.href)) report(encodeId(previousDefault.href), false);
+        out.newState = state(ctx, cals);
+      }
     }
   }
   return out;
@@ -1095,7 +1120,7 @@ export async function calendarEventSet(
   for (const [cid, ev] of Object.entries(args.create ?? {})) {
     try {
       const wanted = Object.keys((ev.calendarIds ?? {}) as Record<string, boolean>);
-      const cal = wanted.length ? calById.get(wanted[0]!) : defaultCalendar(cals);
+      const cal = wanted.length ? calById.get(wanted[0]!) : defaultCalendar(ctx, cals);
       if (!cal) throw new JmapError("invalidProperties", "unknown calendar in calendarIds");
       // An imported invitation keeps the organizer's SEQUENCE and its CREATED.
       const event: JsEvent = {

@@ -3,12 +3,15 @@
 // provider's own DAV credentials rather than the mail ones. CalendarEvent/parse
 // reads blobs, not CalDAV, so it gets a fake store and IMAP pool instead.
 
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { isMember, calendarEventChanges, calendarSet, calendarUserAddresses, calendarEventGet, calendarEventParse, calendarEventQuery, calendarEventSet, calendarGet, type CalendarCtx } from "../../src/jmap/methods/calendars.js";
 import { cardDavLimits, resetCardDavCaches } from "../../src/carddav/client.js";
 import { resetCalDavCaches } from "../../src/caldav/client.js";
 import { Readable } from "node:stream";
-import type { AccountRow, Store } from "../../src/state/store.js";
+import { Store, type AccountRow } from "../../src/state/store.js";
 import type { ImapPool } from "../../src/imap/pool.js";
 import { encodeBlobId, encodeEmailId } from "../../src/mapping/ids.js";
 import type { ProviderConfig } from "../../src/util/config.js";
@@ -534,8 +537,6 @@ it("creates, renames, recolours, reorders and deletes calendars", async () => {
   expect(gone.destroyed).toEqual([id]);
   expect(gone.notDestroyed).toMatchObject({ nope: { type: "notFound" } });
   expect((await calendarGet({ accountId: "1" }, ctx)).list.map((c) => c.name)).toEqual(["Work"]);
-
-  await expect(calendarSet({ accountId: "1", onSuccessSetIsDefault: "other" }, ctx)).rejects.toMatchObject({ type: "invalidArguments" });
 });
 
 it("reports what a server kept when it drops description and order", async () => {
@@ -1061,4 +1062,36 @@ it("returns empty without querying CalDAV when after is not before before", asyn
   );
   expect(res.ids).toEqual([]);
   expect(reports).toEqual([]);
+});
+
+it("keeps the default calendar the account chooses, and creates events there", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "calendars-"));
+  const db = new Store(dir);
+  onTestFinished(() => {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const ctx: CalendarCtx = { ...plainCtx(), account: db.upsertAccount({ slug: "test:u", kind: "test", host: "dav.example", username: "u", vault: Buffer.alloc(0) }), store: db };
+  collections.set("/cal/u/home/", { name: "Home" });
+  const byName = async () => Object.fromEntries((await calendarGet({ accountId: String(ctx.account.id) }, ctx)).list.map((c) => [c.name, c]));
+  const { Work, Home } = await byName();
+  expect([Work!.isDefault, Home!.isDefault]).toEqual([true, false]);
+
+  const moved = await calendarSet({ accountId: String(ctx.account.id), onSuccessSetIsDefault: Home!.id }, ctx);
+  expect(moved.updated).toEqual({ [Home!.id]: { isDefault: true }, [Work!.id]: { isDefault: false } });
+  expect(moved.newState).not.toBe(moved.oldState);
+  expect((await byName()).Home!.isDefault).toBe(true);
+  const made = await calendarEventSet({ accountId: String(ctx.account.id), create: { e: { title: "x", start: "2026-10-08T10:00:00", duration: "PT1H" } } }, ctx);
+  expect(made.notCreated).toBeNull();
+  expect([...store.keys()].some((h) => h.startsWith("/cal/u/home/"))).toBe(true);
+
+  const fresh = await calendarSet({ accountId: String(ctx.account.id), create: { n: { name: "Fresh" } }, onSuccessSetIsDefault: "#n" }, ctx);
+  expect(fresh.created?.n).toMatchObject({ isDefault: true });
+  expect(fresh.updated).toEqual({ [Home!.id]: { isDefault: false } });
+  const failed = await calendarSet({ accountId: String(ctx.account.id), create: { x: { name: " " } }, onSuccessSetIsDefault: Work!.id }, ctx);
+  expect(failed.notCreated?.x).toBeDefined();
+  expect((await byName()).Fresh!.isDefault).toBe(true);
+  // An id that names no calendar is ignored.
+  expect((await calendarSet({ accountId: String(ctx.account.id), onSuccessSetIsDefault: "other" }, ctx)).updated).toBeNull();
+  expect((await byName()).Fresh!.isDefault).toBe(true);
 });
