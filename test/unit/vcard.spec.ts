@@ -244,6 +244,7 @@ describe("serializeVCard", () => {
     ["BDAY:20000229T003000+0200", { "@type": "PartialDate", year: 2000, month: 2, day: 29 }, "BDAY:20000229"],
     ["BDAY:20001329", "20001329", "BDAY;VALUE=text:20001329"],
     ["BDAY;VALUE=text:circa 1800\\, May", "circa 1800, May"],
+    ["BDAY;VALUE=text:1943 (vermutlich)", "1943 (vermutlich)"],
     // As a 3.0 card has it, see below.
     ["BDAY;VALUE=text:2000-02", { "@type": "PartialDate", year: 2000, month: 2 }, "BDAY:2000-02"],
   ])("hands out %s as a date of JSContact", (line, date, after = line) => {

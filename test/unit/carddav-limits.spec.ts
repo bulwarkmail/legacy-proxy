@@ -97,7 +97,9 @@ describe("the contacts server gets a deadline and a size bound", () => {
     expect((await get()).list).toHaveLength(8);
     expect(lots).toHaveLength(n);
     const large = Buffer.from(`${BOOK}\n${BOOK}6.vcf`).toString("base64url");
-    expect((await contactCardSet({ accountId: "7", update: { [large]: { "name/full": "x" } } }, ctx)).notUpdated).toEqual({ [large]: { type: "notFound" } });
+    expect((await contactCardSet({ accountId: "7", update: { [large]: { "name/full": "x" } } }, ctx)).notUpdated).toMatchObject({ [large]: { type: "tooLarge" } });
+    // It is there: a client that keeps contacts would delete it.
+    expect(await contactCardGet({ accountId: "7", ids: [large] }, ctx)).toMatchObject({ list: [], notFound: [] });
     // Any other failure isn't the size.
     huge = null;
     resetCardDavCaches();

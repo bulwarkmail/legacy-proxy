@@ -1221,7 +1221,7 @@ export function settleDates(card: Record<string, unknown>, text: string): void {
   }
 }
 
-const DATE = /^(?:(\d{4})(?:-?(\d{2})-?(\d{2})|-(\d{2}))?|--(\d{2})(?:-?(\d{2}))?|---(\d{2}))(?:[T ].*)?$/;
+const DATE = /^(?:(\d{4})(?:-?(\d{2})-?(\d{2})|-(\d{2}))?|--(\d{2})(?:-?(\d{2}))?|---(\d{2}))(?:[T ]\d.*)?$/;
 
 /**
  * The date of a BDAY, ANNIVERSARY or DEATHDATE (RFC 6350 §4.3) as RFC 9553

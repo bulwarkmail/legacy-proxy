@@ -70,6 +70,7 @@ export interface VCardResource {
   /** Server path of the .vcf resource. */
   href: string;
   etag: string | null;
+  /** The card; "" for one that is there but too large to be read. */
   data: string;
 }
 
@@ -543,7 +544,6 @@ export class CardDavClient {
       const etag = etags?.get(href);
       const hit = etag ? cachedBody(this.vcardKey(href, etag)) : undefined;
       const running = underWay.get(cardKey(href)) as Promise<VCardResource[]> | undefined;
-      if (hit === "") continue;
       if (etag && hit !== undefined) out.push({ href, etag, data: hit });
       else if (running) awaited.set(running, (awaited.get(running) ?? new Set()).add(href));
       else hrefsToFetch.push(href);
@@ -583,7 +583,7 @@ export class CardDavClient {
         // Not asked for again until it changes: finding it takes several large answers.
         const etag = etags?.get(href);
         if (etag) rememberVCard(this.vcardKey(href, etag), "");
-        return [];
+        return [{ href, etag: etag ?? null, data: "" }];
       }
       const half = hrefsToFetch.length >> 1;
       return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];

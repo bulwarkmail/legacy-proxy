@@ -371,12 +371,15 @@ export async function contactCardGet(
 
   const list: ContactCardJson[] = [];
   const seenIds = new Set<string>();
+  // They are there: a client that keeps contacts deletes what is notFound.
+  const tooLarge = new Set<string>();
   for (const { job, resources } of await fetchCards(client, jobs.values())) {
     // Cards with photos take a while to convert: other requests get their turn in between.
     await new Promise<void>((resolve) => setImmediate(resolve));
     for (const r of resources) {
       const cards = parseVCards(r.data);
       const id = job.idByHref.get(r.href) ?? cardId(job.book.href, r.href);
+      if (!r.data) tooLarge.add(id);
       for (const card of cards) {
         // One vCard resource = one ContactCard. If a server packs more than
         // one VCARD per resource, only the first is exposed under the id.
@@ -397,7 +400,7 @@ export async function contactCardGet(
 
   const notFound = requestedAll
     ? []
-    : requested.filter((id) => !seenIds.has(id));
+    : requested.filter((id) => !seenIds.has(id) && !tooLarge.has(id));
   return { accountId: args.accountId, state: combinedState(books), list, notFound };
 }
 
@@ -565,6 +568,10 @@ export async function contactCardSet(
       const [existing] = await client.multiGet(book.href, [parts.resourceHref]);
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
+        continue;
+      }
+      if (!existing.data) {
+        (out.notUpdated ??= {})[id] = setError("tooLarge", "the contact is too large to be changed");
         continue;
       }
       const [current] = parseVCards(existing.data);
