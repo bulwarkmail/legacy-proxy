@@ -10,6 +10,7 @@ import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilt
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
+import { uidsByDate } from "../dateOrder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -56,7 +57,7 @@ export interface EmailQueryArgs {
 }
 
 // We honor any of the JMAP-defined sort properties: receivedAt (the fast
-// path; equivalent to UID order in single-mailbox queries) plus size, from,
+// path, see jmap/dateOrder.ts) plus size, from,
 // to, subject, sentAt, hasKeyword. Anything else falls through to
 // unsupportedSort. Non-receivedAt sorts trigger a per-match FETCH; that's
 // fine for the v0.1 scale but a server-side SORT extension would be the
@@ -139,26 +140,7 @@ function openModseq(client: ImapFlow): number {
   return Number((status as { highestModseq?: bigint } | null)?.highestModseq ?? 0n);
 }
 
-// UID SEARCH through the search cache. A pooled connection that already had
-// the folder selected learns about new mail, and the new HIGHESTMODSEQ, only
-// with its next command, so the modseq guard alone kept serving the old list.
-// A hit therefore also needs the Email state unchanged (IDLE bumps it when
-// mail arrives), and a miss on such a connection NOOPs before searching.
-async function cachedSearch(
-  client: ImapFlow,
-  store: Store,
-  accountId: number,
-  cacheKey: string,
-  imapFilter: ReturnType<typeof compileFilter>,
-  wasOpen: boolean,
-  onSearched?: (uids: number[]) => void,
-): Promise<number[]> {
-  const emailState = store.getState(accountId, "email");
-  const cached = searchCache.get(cacheKey);
-  if (cached && cached.modseq === openModseq(client) && cached.emailState === emailState && cached.expiresAt > Date.now()) {
-    return cached.uids;
-  }
-  if (wasOpen) await client.noop();
+async function searchUids(client: ImapFlow, imapFilter: ReturnType<typeof compileFilter>): Promise<number[]> {
   let searchResult;
   try {
     searchResult = await client.search(imapFilter, { uid: true });
@@ -173,7 +155,30 @@ async function cachedSearch(
   if (!Array.isArray(searchResult)) {
     throw new JmapError("serverUnavailable", "the mail server refused the search; try again later");
   }
-  const uids = searchResult as number[];
+  return searchResult as number[];
+}
+
+// `search` through the search cache. A pooled connection that already had
+// the folder selected learns about new mail, and the new HIGHESTMODSEQ, only
+// with its next command, so the modseq guard alone kept serving the old list.
+// A hit therefore also needs the Email state unchanged (IDLE bumps it when
+// mail arrives), and a miss on such a connection NOOPs before searching.
+async function cachedSearch(
+  client: ImapFlow,
+  store: Store,
+  accountId: number,
+  cacheKey: string,
+  search: () => Promise<number[]>,
+  wasOpen: boolean,
+  onSearched?: (uids: number[]) => void,
+): Promise<number[]> {
+  const emailState = store.getState(accountId, "email");
+  const cached = searchCache.get(cacheKey);
+  if (cached && cached.modseq === openModseq(client) && cached.emailState === emailState && cached.expiresAt > Date.now()) {
+    return cached.uids;
+  }
+  if (wasOpen) await client.noop();
+  const uids = await search();
   onSearched?.(uids);
   searchCache.set(cacheKey, {
     uids,
@@ -248,6 +253,7 @@ export function rememberFolderSearch(key: string, live: LiveMailboxStatus, uids:
 
 /** Forget every folder search result (tests start each from scratch). */
 export function resetFolderSearchCache(): void {
+  searchCache.clear();
   folderSearchCache.clear();
   folderSearchCacheUids = 0;
 }
@@ -418,13 +424,13 @@ export async function emailQuery(
     ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
     : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
 
-  let orderedIds = full.ids;
+  let orderedIds: IdList = full.ids;
 
   const wantsHasAttachment = findHasAttachment(filter);
   // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
   // BODYSTRUCTURE for every hit walks All Mail a second time.
   if (wantsHasAttachment !== null && ctx.account.kind !== "gmail") {
-    orderedIds = await postFilterByHasAttachment(ctx, orderedIds, wantsHasAttachment);
+    orderedIds = await postFilterByHasAttachment(ctx, orderedIds.slice(), wantsHasAttachment);
   }
 
   const noneKw = findNoneInThreadHaveKeyword(filter);
@@ -447,7 +453,7 @@ export async function emailQuery(
       }
       threadHasKeyword.set(tid, any);
     }
-    orderedIds = orderedIds.filter((id) => {
+    orderedIds = orderedIds.slice().filter((id) => {
       const tid = indexed.byEmail.get(id);
       if (!tid) return true; // unknown thread → don't drop
       return !threadHasKeyword.get(tid);
@@ -458,7 +464,7 @@ export async function emailQuery(
     const indexed = await buildThreadIndex(ctx);
     const seen = new Set<string>();
     const dedup: string[] = [];
-    for (const id of orderedIds) {
+    for (const id of orderedIds.slice()) {
       const tid = indexed.byEmail.get(id) ?? id;
       if (seen.has(tid)) continue;
       seen.add(tid);
@@ -469,8 +475,8 @@ export async function emailQuery(
 
   // A client anchors on the copy it was shown, which may not be the All Mail id.
   const anchor =
-    searchScope && args.anchor != null && !orderedIds.includes(args.anchor)
-      ? orderedIds.find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
+    searchScope && args.anchor != null && orderedIds.indexOf(args.anchor) < 0
+      ? orderedIds.slice().find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
       : args.anchor;
   const start = resolveQueryStart(orderedIds, { ...args, anchor });
   const page = orderedIds.slice(start, start + lim);
@@ -720,6 +726,46 @@ function bodyStructureHasAttachment(bs: unknown): boolean {
   return selectBodies(structureToBodyParts(bs, () => null)).hasAttachment;
 }
 
+/** The ids of a result in its order. */
+interface IdList {
+  readonly length: number;
+  indexOf(id: string): number;
+  slice(start?: number, end?: number): string[];
+}
+
+/** The ids of one folder's messages. Only those asked for are made: a list needs 50 of them, whatever the folder holds. */
+class FolderIds implements IdList {
+  constructor(
+    /** Oldest first. */
+    private readonly uids: number[],
+    private readonly oldestFirst: boolean,
+    private readonly folder: { accountIdx: number; mailboxIdx: number; uidvalidity: number },
+  ) {}
+
+  get length(): number {
+    return this.uids.length;
+  }
+
+  indexOf(id: string): number {
+    let at: ReturnType<typeof decodeEmailId>;
+    try {
+      at = decodeEmailId(id);
+    } catch {
+      return -1;
+    }
+    const { accountIdx, mailboxIdx, uidvalidity } = this.folder;
+    if (at.accountIdx !== accountIdx || at.mailboxIdx !== mailboxIdx || at.uidvalidity !== uidvalidity) return -1;
+    const i = this.uids.indexOf(at.uid);
+    return i < 0 || this.oldestFirst ? i : this.uids.length - 1 - i;
+  }
+
+  slice(start = 0, end = this.uids.length): string[] {
+    const n = this.uids.length;
+    const page = this.oldestFirst ? this.uids.slice(start, end) : this.uids.slice(Math.max(0, n - end), Math.max(0, n - start)).reverse();
+    return page.map((uid) => encodeEmailId({ ...this.folder, uid }));
+  }
+}
+
 async function emailQuerySingleMailboxFull(
   ctx: MailCtx,
   filter: Filter,
@@ -728,7 +774,7 @@ async function emailQuerySingleMailboxFull(
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
-): Promise<{ ids: string[]; queryState: string }> {
+): Promise<{ ids: IdList; queryState: string }> {
   const m = decodeMailboxId(inMailbox);
   const mboxRow = ctx.store
     .prep(`SELECT * FROM mailbox WHERE id = ? AND account_id = ?`)
@@ -750,20 +796,24 @@ async function emailQuerySingleMailboxFull(
     );
 
     const cacheKey = searchCacheKey(ctx.account.id, m.mailboxIdx, uidvalidity, filter);
-    const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen);
-    let orderedUids: number[];
-    // Fast path: a pure receivedAt sort (or no sort) is UID order in a single
-    // mailbox — SEARCH already returned UIDs ascending, so no FETCH at all.
-    // Virtually every client sends `[{property:"receivedAt",isAscending:false}]`,
-    // so this is the path folder listing takes.
+    const search = () => searchUids(ctx.client, imapFilter);
+    let ids: IdList;
+    // Fast path: a pure receivedAt sort (or no sort) needs no FETCH, the
+    // server or the UIDs give the order. Virtually every client sends
+    // `[{property:"receivedAt",isAscending:false}]`, so this is the path
+    // folder listing takes.
     const pureReceivedAt =
       sort.length === 0 || (sort.length === 1 && sort[0]!.property === "receivedAt");
     if (pureReceivedAt) {
       // Explicit comparator: RFC 8620 defaults isAscending to true. No
       // comparator at all: keep the legacy newest-first default.
-      const uidAscending = sort.length > 0 ? sort[0]!.isAscending !== false : ascending;
-      orderedUids = uidAscending ? uids : uids.slice().reverse();
+      const oldestFirst = sort.length > 0 ? sort[0]!.isAscending !== false : ascending;
+      const folder = { id: m.mailboxIdx, name: mboxRow.name, uidvalidity };
+      const byDate = () => uidsByDate(ctx.client, folder, imapFilter, search, ctx);
+      const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, `${cacheKey}|by date`, byDate, wasOpen);
+      ids = new FolderIds(uids, oldestFirst, { accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity });
     } else {
+      const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, search, wasOpen);
       const meta = await fetchSortMetadata(ctx.client, uids, needsFetch);
       const hits: SortableHit[] = uids.map((uid) => ({
         mailboxIdx: m.mailboxIdx,
@@ -772,13 +822,10 @@ async function emailQuerySingleMailboxFull(
         ...meta.get(uid),
       }));
       hits.sort((a, b) => compareHits(a, b, sort));
-      orderedUids = hits.map((h) => h.uid);
+      ids = hits.map((h) => encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity, uid: h.uid }));
     }
-    const orderedIds = orderedUids.map((uid) =>
-      encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity, uid }),
-    );
     return {
-      ids: orderedIds,
+      ids,
       // queryState is intentionally the account-wide counter rather than the
       // per-mailbox (uidvalidity, modseq) tuple. Email/queryChanges has only
       // the account state to compare against — tying them together lets the
@@ -815,7 +862,7 @@ async function emailQueryAccountWideFull(
   ascending: boolean,
   needsFetch: boolean,
   scope: Set<number> | null = null,
-): Promise<{ ids: string[]; queryState: string }> {
+): Promise<{ ids: IdList; queryState: string }> {
   const otherThan = findInMailboxOtherThan(filter);
   const excludedIdxs = new Set<number>();
   if (otherThan) {
@@ -910,7 +957,7 @@ async function emailQueryAccountWideFull(
       const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
       // Only a SEARCH that just ran vouches for the modseq read before it; a
       // searchCache hit may be older than that.
-      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen, (found) => {
+      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, () => searchUids(client, imapFilter), wasOpen, (found) => {
         if (liveBefore && liveBefore.uidValidity === uidvalidity) rememberFolderSearch(cacheKey, liveBefore, found);
       });
       if (uids.length === 0) return;

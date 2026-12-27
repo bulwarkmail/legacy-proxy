@@ -203,7 +203,7 @@ async function syncMailboxScan(
     const answered = Array.isArray(searchResult);
     if (!answered) messages = cachedUids.length;
     const live = new Set(answered ? (searchResult as number[]) : cachedUids);
-    const stale = cachedUids.filter((uid) => !live.has(uid));
+    const stale = answered ? store.getEmailCacheUids(account.id, mailboxId, true).filter((uid) => !live.has(uid)) : [];
     store.deleteEmailCacheUids(account.id, mailboxId, stale);
     const cachedSet = new Set(cachedUids);
     const gaps = [...live].filter((uid) => !cachedSet.has(uid));

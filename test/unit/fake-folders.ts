@@ -62,8 +62,8 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
 
   /** The commands that change something, in order. */
   const calls: string[] = [];
-  /** Makes the server refuse to delete. */
-  const server = { refuseDelete: false };
+  /** Makes the server refuse to delete, or to sort. */
+  const server = { refuseDelete: false, refuseSort: false };
   const caps = new Map<string, boolean>(capabilities.map((c) => [c, true]));
   let mailbox: { path: string; exists: number; uidValidity: bigint; permanentFlags?: Set<string>; readOnly?: boolean } = {
     path: "",
@@ -126,17 +126,44 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       uidNext: folders[name]!.next,
       uidValidity: BigInt(folders[name]!.uidValidity),
     }),
-    search: async (q: { uid?: string; header?: Record<string, string> }) => [
+    search: async (q: { uid?: string; header?: Record<string, string>; seen?: boolean; unseen?: boolean }) => [
       ...open()
         .messages.filter((m) => (q.uid ? uidsOf(q.uid).includes(m.uid) : true))
+        .filter((m) => !(q.seen && !m.flags.has("\\Seen")) && !(q.unseen && m.flags.has("\\Seen")))
         .filter((m) => (q.header ? m.messageId.toLowerCase().includes(q.header["message-id"]!.toLowerCase()) : true))
         .map((m) => m.uid),
       ...(open().unsynced ?? []).filter((uid) => q.uid && uidsOf(q.uid).includes(uid)),
     ],
-    fetch: async function* (range: string) {
+    // UID SORT (ARRIVAL), with RETURN (ALL) answered as a sequence set in that order.
+    exec: async (command: string, attributes: unknown[], options: { untagged: Record<string, (a: { attributes: unknown[] }) => Promise<void>> }) => {
+      const said = JSON.stringify(attributes);
+      calls.push(`${command}${said.includes("RETURN") ? " RETURN" : ""}`);
+      if (server.refuseSort) throw new Error("Command failed");
+      const found = open().messages.filter((m) => !(said.includes("UNSEEN") && m.flags.has("\\Seen")));
+      const uids = found.sort((a, b) => a.internalDate.getTime() - b.internalDate.getTime() || a.uid - b.uid).map((m) => m.uid);
+      const atom = (value: string) => ({ type: "ATOM", value });
+      if (said.includes("RETURN")) {
+        const sets: string[] = [];
+        for (let i = 0; i < uids.length; i++) {
+          const from = uids[i]!;
+          while (uids[i + 1] === uids[i]! + 1) i++;
+          sets.push(from === uids[i] ? `${from}` : `${from}:${uids[i]}`);
+        }
+        await options.untagged.ESEARCH!({ attributes: [[atom("TAG"), atom("a")], atom("UID"), ...(sets.length ? [atom("ALL"), atom(sets.join(","))] : [])] });
+      } else await options.untagged.SORT!({ attributes: uids.map((u) => atom(String(u))) });
+      return { next: () => {} };
+    },
+    list: async () =>
+      Object.entries(folders).map(([path, f]) => ({
+        path, name: path, delimiter: "/", flags: new Set<string>(), subscribed: true, listed: true,
+        ...(path === "Trash" ? { specialUse: "\\Trash" } : {}),
+        status: { path, messages: f.messages.length, unseen: 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity) },
+      })),
+    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean } = {}) {
+      if (query.internalDate && !query.envelope) calls.push(`DATES ${range}`);
       const last = Math.max(0, ...open().messages.map((m) => m.uid));
       for (const m of pick(range.replace("*", String(last)))) {
-        yield { uid: m.uid, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate };
+        yield { uid: m.uid, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
       }
     },
     fetchOne: async (range: string) => {
@@ -188,8 +215,8 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       (f.unsynced ??= []).push(uid);
     },
     /** Puts a message into a folder and returns its email id. */
-    add: (name: string, messageId = `<m${folders[name]!.next}@test>`) => {
-      const uid = put(name, { flags: new Set(), messageId, size: 100, internalDate: new Date("2026-12-14T10:00:00Z") });
+    add: (name: string, messageId = `<m${folders[name]!.next}@test>`, internalDate = new Date("2026-12-14T10:00:00Z"), flags: string[] = []) => {
+      const uid = put(name, { flags: new Set(flags), messageId, size: 100, internalDate });
       return encodeEmailId({ accountIdx: account.id, mailboxIdx: idx[name]!, uidvalidity: folders[name]!.uidValidity, uid });
     },
     emailId: (name: string, uid: number, uidvalidity = folders[name]!.uidValidity) =>

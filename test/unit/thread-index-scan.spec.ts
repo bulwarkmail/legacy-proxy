@@ -96,6 +96,32 @@ describe("thread index scan", () => {
     expect(uids()).toEqual([1, 3]);
   });
 
+  it("indexes a message of which only the date is kept, and drops the date of one that is gone", async () => {
+    const folders: Record<string, Status> = { INBOX: { messages: 3, uidNext: 4, uidValidity: 1n } };
+    const { client } = fakeServer(folders);
+    const account = store.upsertAccount({ slug: "d", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+    const ctx = { account, client, store };
+    await buildThreadIndex(ctx);
+    const { id } = store.prep(`SELECT id FROM mailbox WHERE account_id = ?`).get(account.id) as { id: number };
+    const row = (uid: number) => ({ accountId: account.id, mailboxId: id, uidvalidity: 1, uid, internaldate: 1000 * uid });
+    store.upsertEmailCacheRows([{ ...row(1), threadId: "T1" }, row(2), row(3)]);
+
+    folders.INBOX = { messages: 2, uidNext: 4, uidValidity: 1n };
+    const fetched: string[] = [];
+    Object.assign(client, {
+      search: async () => [1, 2],
+      fetch: async function* (range: string) {
+        fetched.push(range);
+        if (range === "2") yield { uid: 2, envelope: { messageId: "<two@test>" }, internalDate: new Date(2000) };
+      },
+    });
+    store.bumpState(account.id, "email");
+    const index = await buildThreadIndex(ctx);
+    expect(fetched).toContain("2");
+    expect(index.byEmail.size).toBe(2);
+    expect([...store.emailDates(account.id, id, 1, [1, 2, 3]).keys()]).toEqual([1, 2]);
+  });
+
   it("shares one build between requests that arrive together", async () => {
     const { client, log } = fakeServer({ INBOX: { messages: 1, uidNext: 2, uidValidity: 1n } });
     const account = store.upsertAccount({ slug: "b", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });

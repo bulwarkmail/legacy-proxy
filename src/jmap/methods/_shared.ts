@@ -17,7 +17,7 @@ export interface ChangesResponse {
 // against an ordered id list. Throws `anchorNotFound` per RFC 8620 §5.5
 // when an anchor is provided but doesn't appear in the result list.
 export function resolveQueryStart(
-  orderedIds: string[],
+  orderedIds: { readonly length: number; indexOf(id: string): number },
   args: { position?: number; anchor?: string | null; anchorOffset?: number },
 ): number {
   if (args.anchor != null) {
