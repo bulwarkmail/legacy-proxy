@@ -23,7 +23,20 @@ export interface DavConfig {
   username?: string;
   password?: string;
   forUser?: string;
+  /** caldav only; missing means "auto". */
+  invitations?: InvitationSender;
 }
+
+/**
+ * Who sends invitations and answers for the events of a calendar server:
+ * - `auto`: the server when it says it does (RFC 6638), else the proxy.
+ * - `proxy`: the proxy, whatever the server says.
+ * - `server`: the server, for one that sends invitations without saying so,
+ *   such as Radicale with its email hook. Such a server sends no answers, so
+ *   those are the proxy's all the same, and so are people stored as such.
+ */
+export const INVITATION_SENDERS = ["auto", "proxy", "server"] as const;
+export type InvitationSender = (typeof INVITATION_SENDERS)[number];
 
 export interface ProviderConfig {
   /**
@@ -115,6 +128,8 @@ export interface AppConfig {
     maxUploadStoragePerAccount: number;
     maxSizeRequest: number;
     maxCallsInRequest: number;
+    /** Recipients of invitations the proxy sends for one account in an hour. */
+    maxInvitationsPerHour: number;
   };
   /** Bounds of the SQLite cache of mail parts (downloads, parts a new message is built from). */
   blobCache: { maxTotalBytes: number; maxPartBytes: number; ttlMs: number };
@@ -397,6 +412,7 @@ export function loadConfig(): AppConfig {
       maxUploadStoragePerAccount: Number(process.env.MAX_UPLOAD_STORAGE_PER_ACCOUNT ?? 100_000_000),
       maxSizeRequest: Number(process.env.MAX_SIZE_REQUEST ?? 10_000_000),
       maxCallsInRequest: Number(process.env.MAX_CALLS_IN_REQUEST ?? 64),
+      maxInvitationsPerHour: Number(process.env.MAX_INVITATIONS_PER_HOUR ?? 1000),
     },
     blobCache: {
       maxTotalBytes: Number(process.env.BLOB_CACHE_MAX_BYTES ?? 256 * 1024 * 1024),

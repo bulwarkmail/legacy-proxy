@@ -501,9 +501,9 @@ export class CardDavClient {
   async putResource(
     href: string,
     vcard: string,
-    opts: { ifMatch?: string | null; contentType?: string; overwrite?: boolean } = {},
+    opts: { ifMatch?: string | null; contentType?: string; overwrite?: boolean; headers?: Record<string, string> } = {},
   ): Promise<{ etag: string | null }> {
-    const headers: Record<string, string> = { "Content-Type": opts.contentType ?? "text/vcard; charset=utf-8" };
+    const headers: Record<string, string> = { "Content-Type": opts.contentType ?? "text/vcard; charset=utf-8", ...opts.headers };
     if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
     else if (!opts.overwrite) headers["If-None-Match"] = "*";
     const res = await this.raw("PUT", href, vcard, headers);

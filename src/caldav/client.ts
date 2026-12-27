@@ -117,6 +117,20 @@ export class CalDavClient extends CardDavClient {
     return addrs;
   }
 
+  /**
+   * Whether the server sends invitations and answers by itself: RFC 6638 §2
+   * has it say `calendar-auto-schedule` in the DAV header of an OPTIONS
+   * answer. Asked anew each time, as sending depends on it. Throws when the
+   * server doesn't answer or sends no such header.
+   */
+  async schedulesItself(calHref: string): Promise<boolean> {
+    const res = await this.raw("OPTIONS", calHref, null);
+    await res.body?.cancel().catch(() => {});
+    const dav = res.headers.get("dav");
+    if (!res.ok || !dav) throw new Error(`CalDAV OPTIONS ${res.status}: ${dav ? "refused" : "no DAV header"}`);
+    return dav.split(",").some((t) => t.trim().toLowerCase() === "calendar-auto-schedule");
+  }
+
   // -- calendar collections (RFC 4791 MKCALENDAR, PROPPATCH, DELETE) ----------
 
   /** Where a new calendar goes: a fresh UUID under the calendar home. */
@@ -296,10 +310,14 @@ export class CalDavClient extends CardDavClient {
    * PUT an iCalendar resource. `ifMatch` makes the write conditional on the stored version. Without it a
    * create sends `If-None-Match: *`; `overwrite` is for an update whose
    * resource came without an etag, which can only be written unconditionally.
+   * `noReply` asks a server that schedules by itself to send no answer for this write (RFC 6638 §8.1).
    */
-  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean } = {}): Promise<{ etag: string | null }> {
+  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean; noReply?: boolean } = {}): Promise<{ etag: string | null }> {
     this.forget(href);
-    return this.putResource(href, ics, { ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite });
+    return this.putResource(href, ics, {
+      ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite,
+      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+    });
   }
 
   /** Throws notFound when the server has no such resource. */

@@ -97,6 +97,17 @@ export function nextStoredAttemptAt(
   return row.cred_first_refusal + row.cred_refusals * spacing;
 }
 
+export interface InvitationMail {
+  uid: string;
+  messageId: string;
+  method: string;
+  sequence: number;
+  /** See the table: `sending` while it isn't known whether the server took it. */
+  state: "sending" | "sent" | "saved" | "past";
+  /** Epoch ms of the last step. */
+  at: number;
+}
+
 export interface MailboxRow {
   id: number;
   account_id: number;
@@ -333,6 +344,37 @@ CREATE TABLE IF NOT EXISTS orphaned_kind (
   kind  TEXT    PRIMARY KEY,
   since INTEGER NOT NULL
 );
+
+-- Invitations and answers the proxy sent itself. The mail goes out before the
+-- event is saved, so a try that ends in between, or another proxy on the same
+-- data folder, must not send it again.
+CREATE TABLE IF NOT EXISTS invitation_mail (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  -- Hash of what the message says and whom it goes to.
+  key         TEXT    NOT NULL,
+  uid         TEXT    NOT NULL,
+  message_id  TEXT    NOT NULL,
+  method      TEXT    NOT NULL,
+  -- The event's SEQUENCE in it.
+  sequence    INTEGER NOT NULL,
+  -- sending: not known whether the server took it. sent: it did, and the event
+  -- isn't saved. saved: both. past: something newer was sent since.
+  state       TEXT    NOT NULL,
+  at          INTEGER NOT NULL,
+  PRIMARY KEY (account_id, key)
+);
+
+-- The guests the proxy invited, by hashes of the event's UID and their
+-- address: only they are told when it is cancelled. The rows go with the
+-- event, or a while after its last day.
+CREATE TABLE IF NOT EXISTS invited_guest (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  event       TEXT    NOT NULL,
+  guest       TEXT    NOT NULL,
+  -- End of the event's last day (epoch ms), NULL when it has none.
+  ends        INTEGER,
+  PRIMARY KEY (account_id, event, guest)
+) WITHOUT ROWID;
 
 -- What the proxy has to remember about itself, such as a step that is done
 -- once for a database.
@@ -1345,6 +1387,104 @@ export class Store {
          (SELECT rowid FROM moved_email WHERE account_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?)`,
       ).run(accountId, accountId, max);
     })();
+  }
+
+  /** An invitation or answer that went out, or may have. */
+  invitationMail(accountId: number, key: string): InvitationMail | undefined {
+    return this.prep(`SELECT uid, message_id AS messageId, method, sequence, state, at FROM invitation_mail WHERE account_id = ? AND key = ?`)
+      .get(accountId, key) as InvitationMail | undefined;
+  }
+
+  /**
+   * Takes a message for sending: null when it is the caller's to send, else
+   * the row of whoever had it before. A try that has been `sending` since
+   * before `stale`, and a finished row still as it was at `seen`, can be
+   * taken over. One statement decides, so of two proxies only one gets it.
+   */
+  claimInvitationMail(accountId: number, key: string, m: Omit<InvitationMail, "state">, stale: number, seen?: number): InvitationMail | null {
+    const values = [m.uid, m.messageId, m.method, m.sequence, m.at] as const;
+    const taken = this.prep(
+      `INSERT INTO invitation_mail(uid, message_id, method, sequence, at, state, account_id, key) VALUES(?,?,?,?,?,'sending',?,?)
+       ON CONFLICT(account_id, key) DO NOTHING`,
+    ).run(...values, accountId, key).changes === 1;
+    if (taken) return null;
+    const again = this.prep(
+      `UPDATE invitation_mail SET uid = ?, message_id = ?, method = ?, sequence = ?, at = ?, state = 'sending'
+       WHERE account_id = ? AND key = ? AND ((state = 'sending' AND at < ?) OR (state IN ('sent', 'saved') AND at = ?))`,
+    ).run(...values, accountId, key, stale, seen ?? -1).changes === 1;
+    return again ? null : this.invitationMail(accountId, key) ?? null;
+  }
+
+  /** The server took the message. */
+  invitationSent(accountId: number, key: string, now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'sent', at = ? WHERE account_id = ? AND key = ?`).run(now, accountId, key);
+  }
+
+  /** The change the event's messages were about is saved, or was saved without them. */
+  invitationSaved(accountId: number, uid: string, now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'saved', at = ? WHERE account_id = ? AND uid = ? AND state IN ('sent', 'sending')`).run(now, accountId, uid);
+  }
+
+  /** The message didn't go out. */
+  dropInvitationMail(accountId: number, key: string): void {
+    this.prep(`DELETE FROM invitation_mail WHERE account_id = ? AND key = ?`).run(accountId, key);
+  }
+
+  /** The event's messages but those in `keep` are out of date. What a cancellation went out with stays known. */
+  invitationsPast(accountId: number, uid: string, keep: string[]): void {
+    const kept = new Set(keep);
+    const rows = this.prep(`SELECT key, method FROM invitation_mail WHERE account_id = ? AND uid = ? AND state <> 'past'`).all(accountId, uid) as { key: string; method: string }[];
+    for (const { key, method } of rows) {
+      if (kept.has(key)) continue;
+      if (method !== "CANCEL") this.dropInvitationMail(accountId, key);
+      else this.prep(`UPDATE OR REPLACE invitation_mail SET state = 'past', key = ? WHERE account_id = ? AND key = ?`).run(`past ${key}`, accountId, key);
+    }
+  }
+
+  /** The highest SEQUENCE a cancellation of the event went out with, null when none did. */
+  cancelledSequence(accountId: number, uid: string): number | null {
+    const row = this.prep(`SELECT MAX(sequence) AS n FROM invitation_mail WHERE account_id = ? AND uid = ? AND method = 'CANCEL'`).get(accountId, uid) as { n: number | null };
+    return row.n;
+  }
+
+  /** Whether a message of a new event may be waiting for its event. */
+  hasUnsavedInvitations(accountId: number): boolean {
+    return this.prep(`SELECT 1 FROM invitation_mail WHERE account_id = ? AND state IN ('sending', 'sent') LIMIT 1`).get(accountId) !== undefined;
+  }
+
+  pruneInvitationMail(before: number): void {
+    this.prep(`DELETE FROM invitation_mail WHERE at < ?`).run(before);
+  }
+
+  /** An event by its UID, or by its file without `.ics`, which the proxy names after the UID. */
+  private static eventKey(uid: string): string {
+    return Store.shortHash(uid.replace(/[^\w.@-]/g, "_"));
+  }
+  private static shortHash(s: string): string {
+    return crypto.createHash("sha256").update(s).digest("base64url").slice(0, 22);
+  }
+
+  /** Remembers whom the proxy invited to an event that is over at `ends`, and forgets meetings long over. */
+  putInvitedGuests(accountId: number, uid: string, emails: string[], ends: number | null, now = Date.now()): void {
+    const event = Store.eventKey(uid);
+    this.db.transaction(() => {
+      const put = this.prep(`INSERT OR IGNORE INTO invited_guest(account_id, event, guest) VALUES(?,?,?)`);
+      for (const e of emails) put.run(accountId, event, Store.shortHash(e.toLowerCase()));
+      this.prep(`UPDATE invited_guest SET ends = ? WHERE account_id = ? AND event = ?`).run(ends, accountId, event);
+      this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND ends < ?`).run(accountId, now - 30 * 24 * 60 * 60_000);
+    })();
+  }
+
+  isInvitedGuest(accountId: number, uid: string, email: string): boolean {
+    return this.prep(`SELECT 1 FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`)
+      .get(accountId, Store.eventKey(uid), Store.shortHash(email.toLowerCase())) !== undefined;
+  }
+
+  /** Forgets the guests of an event that is gone, or those in `emails` who were taken off it. */
+  dropInvitedGuests(accountId: number, uid: string, emails?: string[]): void {
+    const event = Store.eventKey(uid);
+    if (!emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ?`).run(accountId, event);
+    else for (const e of emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`).run(accountId, event, Store.shortHash(e.toLowerCase()));
   }
 
   /** The id the message got when it was moved: null when it isn't known, undefined when it wasn't moved. */

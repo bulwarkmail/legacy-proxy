@@ -57,6 +57,7 @@ import {
   calendarEventParse,
   calendarEventQuery,
   calendarEventSet,
+  calendarEventTakeOver,
   calendarsAvailable,
   calendarEventChanges,
   calendarUserAddresses,
@@ -82,7 +83,7 @@ type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<un
 // What the CalDAV-backed handlers need: the account, its provider and the
 // mail credentials (davOptions picks a separate DAV login from them).
 async function calendarCtx(c: LegacyContext): Promise<CalendarCtx> {
-  return { account: c.account, ...storedLogin(c.cfg, c.account) };
+  return { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store, pool: c.pool, invitationsPerHour: c.cfg.limits?.maxInvitationsPerHour };
 }
 
 // What the ManageSieve-backed handlers need.
@@ -210,6 +211,7 @@ function makeMethodTable(): Record<string, Handler> {
     "CalendarEvent/set": async (a, c) => calendarEventSet(a as never, await calendarCtx(c)),
     "CalendarEvent/parse": async (a, c) =>
       calendarEventParse(a as never, { account: c.account, store: c.store, pool: c.pool }),
+    "CalendarEvent/takeOver": async (a, c) => calendarEventTakeOver(a as never, { ...(await calendarCtx(c)), store: c.store, pool: c.pool }),
     "CalendarEventNotification/query": async (a, c) => calendarEventNotificationQuery(a as never, c.account),
     "CalendarEventNotification/get": async (a, c) => calendarEventNotificationGet(a as never, c.account),
     "ParticipantIdentity/get": async (a, c) =>

@@ -42,6 +42,8 @@ Every image carries a signed build provenance attestation: `gh attestation verif
 - An email is in one folder at a time, as on IMAP.
 - IMAP reports new mail at once for the inbox only. Counts of other folders follow within 30 seconds.
 - Contacts and calendars can't be shared, and recurring events are passed on as rules.
+- Invitations, cancellations and answers are sent by the proxy, from the user's own address and with an English text, when the calendar server doesn't send them (Radicale, for one). A server that says it does (`calendar-auto-schedule` in its `DAV` header) is left to it. If yours sends without saying so, such as Radicale with its email hook, set "Who sends invitations" for its calendars to the calendar server; answers to invitations then still go out from the proxy, as such servers send none (`"invitations": "server"` under `caldav` in `providers.json`; `"proxy"` and `"auto"` are the others). An account can invite 1,000 people an hour, or as many as `MAX_INVITATIONS_PER_HOUR` says.
+- A newer version of an invitation is taken over from its mail when the webmail asks for it. The calendar server never sees that mail.
 - Microsoft 365 and Outlook.com don't work, because they no longer accept passwords from mail programs.
 - There is no third-party security audit.
 

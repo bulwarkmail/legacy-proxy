@@ -117,6 +117,7 @@ const METHOD_CAPABILITY: Record<string, string> = {
   "SearchSnippet/get": "urn:ietf:params:jmap:mail",
   "Thread/get": "urn:ietf:params:jmap:mail",
   "Keyword/get": "https://bulwarkmail.com/ns/jmap/keywords",
+  "CalendarEvent/takeOver": "https://bulwarkmail.com/ns/jmap/invitation-updates",
   "Thread/changes": "urn:ietf:params:jmap:mail",
   "Identity/get": "urn:ietf:params:jmap:submission",
   "Identity/set": "urn:ietf:params:jmap:submission",
