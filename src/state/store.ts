@@ -364,12 +364,16 @@ CREATE TABLE IF NOT EXISTS invitation_mail (
   PRIMARY KEY (account_id, key)
 );
 
--- The guests the proxy invited, by a hash of the event's UID and their
--- address: only they are told when it is cancelled.
+-- The guests the proxy invited, by hashes of the event's UID and their
+-- address: only they are told when it is cancelled. The rows go with the
+-- event, or a while after its last day.
 CREATE TABLE IF NOT EXISTS invited_guest (
   account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  event       TEXT    NOT NULL,
   guest       TEXT    NOT NULL,
-  PRIMARY KEY (account_id, guest)
+  -- End of the event's last day (epoch ms), NULL when it has none.
+  ends        INTEGER,
+  PRIMARY KEY (account_id, event, guest)
 ) WITHOUT ROWID;
 
 -- What the proxy has to remember about itself, such as a step that is done
@@ -1394,8 +1398,8 @@ export class Store {
   /**
    * Takes a message for sending: null when it is the caller's to send, else
    * the row of whoever had it before. A try that has been `sending` since
-   * before `stale`, and the row as it was at `seen`, can be taken over. One
-   * statement decides, so of two proxies only one gets it.
+   * before `stale`, and a finished row still as it was at `seen`, can be
+   * taken over. One statement decides, so of two proxies only one gets it.
    */
   claimInvitationMail(accountId: number, key: string, m: Omit<InvitationMail, "state">, stale: number, seen?: number): InvitationMail | null {
     const values = [m.uid, m.messageId, m.method, m.sequence, m.at] as const;
@@ -1406,7 +1410,7 @@ export class Store {
     if (taken) return null;
     const again = this.prep(
       `UPDATE invitation_mail SET uid = ?, message_id = ?, method = ?, sequence = ?, at = ?, state = 'sending'
-       WHERE account_id = ? AND key = ? AND ((state = 'sending' AND at < ?) OR (state = 'saved' AND at = ?))`,
+       WHERE account_id = ? AND key = ? AND ((state = 'sending' AND at < ?) OR (state IN ('sent', 'saved') AND at = ?))`,
     ).run(...values, accountId, key, stale, seen ?? -1).changes === 1;
     return again ? null : this.invitationMail(accountId, key) ?? null;
   }
@@ -1452,19 +1456,35 @@ export class Store {
     this.prep(`DELETE FROM invitation_mail WHERE at < ?`).run(before);
   }
 
-  private static guestKey(uid: string, email: string): string {
-    return crypto.createHash("sha256").update(`${uid}\n${email.toLowerCase()}`).digest("base64url");
+  /** An event by its UID, or by its file without `.ics`, which the proxy names after the UID. */
+  private static eventKey(uid: string): string {
+    return Store.shortHash(uid.replace(/[^\w.@-]/g, "_"));
+  }
+  private static shortHash(s: string): string {
+    return crypto.createHash("sha256").update(s).digest("base64url").slice(0, 22);
   }
 
-  putInvitedGuests(accountId: number, uid: string, emails: string[]): void {
+  /** Remembers whom the proxy invited to an event that is over at `ends`, and forgets meetings long over. */
+  putInvitedGuests(accountId: number, uid: string, emails: string[], ends: number | null, now = Date.now()): void {
+    const event = Store.eventKey(uid);
     this.db.transaction(() => {
-      const put = this.prep(`INSERT OR IGNORE INTO invited_guest(account_id, guest) VALUES(?,?)`);
-      for (const e of emails) put.run(accountId, Store.guestKey(uid, e));
+      const put = this.prep(`INSERT OR IGNORE INTO invited_guest(account_id, event, guest) VALUES(?,?,?)`);
+      for (const e of emails) put.run(accountId, event, Store.shortHash(e.toLowerCase()));
+      this.prep(`UPDATE invited_guest SET ends = ? WHERE account_id = ? AND event = ?`).run(ends, accountId, event);
+      this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND ends < ?`).run(accountId, now - 30 * 24 * 60 * 60_000);
     })();
   }
 
   isInvitedGuest(accountId: number, uid: string, email: string): boolean {
-    return this.prep(`SELECT 1 FROM invited_guest WHERE account_id = ? AND guest = ?`).get(accountId, Store.guestKey(uid, email)) !== undefined;
+    return this.prep(`SELECT 1 FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`)
+      .get(accountId, Store.eventKey(uid), Store.shortHash(email.toLowerCase())) !== undefined;
+  }
+
+  /** Forgets the guests of an event that is gone, or those in `emails` who were taken off it. */
+  dropInvitedGuests(accountId: number, uid: string, emails?: string[]): void {
+    const event = Store.eventKey(uid);
+    if (!emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ?`).run(accountId, event);
+    else for (const e of emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`).run(accountId, event, Store.shortHash(e.toLowerCase()));
   }
 
   /** The id the message got when it was moved: null when it isn't known, undefined when it wasn't moved. */

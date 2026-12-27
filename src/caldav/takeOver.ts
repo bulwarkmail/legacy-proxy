@@ -48,11 +48,17 @@ function merge(sent: Component, kept: Component, mine: Set<string>, asked: boole
   const answer = asked ? "NEEDS-ACTION" : me?.params.PARTSTAT?.[0] ?? "NEEDS-ACTION";
   const names = new Set(sent.props.map((p) => p.name));
   const agent = prop(kept, "ORGANIZER")?.params["SCHEDULE-AGENT"];
+  const answers = new Map(kept.props.filter((p) => p.name === "ATTENDEE").map((p) => [addressOf(p), p.params.PARTSTAT?.[0]]));
   const props = sent.props.filter((p) => !OWN.has(p.name) && p.name !== "LAST-MODIFIED").map((p) => {
     if (p.name === "ORGANIZER") return { ...p, params: { ...withoutScheduling(p.params), ...(agent ? { "SCHEDULE-AGENT": agent } : {}) } };
     if (p.name !== "ATTENDEE") return p;
     const params = withoutScheduling(p.params);
-    return { ...p, params: mine.has(addressOf(p)) ? { ...params, PARTSTAT: [answer] } : params };
+    if (mine.has(addressOf(p))) return { ...p, params: { ...params, PARTSTAT: [answer] } };
+    // Many programs leave out what the other guests answered. In a calendar
+    // several people share, their answers are stored here.
+    const told = params.PARTSTAT?.[0]?.toUpperCase() ?? "NEEDS-ACTION";
+    const stored = asked || told !== "NEEDS-ACTION" ? undefined : answers.get(addressOf(p));
+    return { ...p, params: stored ? { ...params, PARTSTAT: [stored] } : params };
   });
   // Invited through a list, or forwarded: the organizer doesn't name them.
   if (me && !mineIn(sent, mine)) props.push({ ...me, params: { ...me.params, PARTSTAT: [answer] } });

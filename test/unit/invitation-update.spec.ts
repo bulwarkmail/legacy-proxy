@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import { calendarEventParse, calendarEventSet, calendarEventTakeOver } from "../../src/jmap/methods/calendars.js";
-import { account, ctx, idOf, inbox, keep, mailPart, mails, ME, puts, set, store, stored, useInvitationHarness } from "./invitation-harness.js";
+import { account, ctx, guest, idOf, inbox, keep, mailPart, mails, ME, puts, read, servers, set, store, stored, useInvitationHarness } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -54,6 +54,23 @@ describe("from the organizer", () => {
     expect(stored("m1")).toMatch(new RegExp(`PARTSTAT=ACCEPTED[^\\r]*:mailto:${ME}`));
   });
 
+  it("keeps what the other guests answered when the mail doesn't know, and asks them again for another time", async () => {
+    const others = (partstat: string) => ["ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ben@corp.example", `ATTENDEE;PARTSTAT=${partstat}:mailto:ben@corp.example`] as const;
+    keep("m1", copy().replace(...others("DECLINED")));
+    await open(file("REQUEST", [...version(2), ...at("09"), "SUMMARY:Review", ...people("NEEDS-ACTION")]));
+    expect(stored("m1")).toContain("PARTSTAT=DECLINED:mailto:ben");
+    await open(file("REQUEST", [...version(3), ...at("09"), "SUMMARY:Review", ...people("NEEDS-ACTION")]).replace(...others("TENTATIVE")));
+    expect(stored("m1")).toContain("PARTSTAT=TENTATIVE:mailto:ben");
+    await open(moved(4));
+    expect(stored("m1")).toContain("PARTSTAT=NEEDS-ACTION:mailto:ben");
+  });
+
+  it("keeps the user in it when they joined and the organizer doesn't name them", async () => {
+    keep("m1", copy());
+    await open(moved().replace(/ATTENDEE[^\r]*anna[^\r]*\r\n/, ""));
+    expect(stored("m1")).toMatch(new RegExp(`PARTSTAT=NEEDS-ACTION[^\\r]*:mailto:${ME}`));
+  });
+
   it("takes only a higher SEQUENCE, or the same one written later", async () => {
     keep("m1", copy());
     const before = stored("m1");
@@ -97,6 +114,15 @@ describe("what the calendar holds", () => {
     keep("m1-copy", copy());
     expect(await result(moved())).toMatchObject({ outcome: "updated", ids: [idOf("m1-copy")] });
     expect(await result(moved(3))).toMatchObject({ outcome: "updated", ids: [idOf("m1"), idOf("m1-copy")] });
+  });
+
+  it("may be a copy that can't be changed, which doesn't keep the others from it", async () => {
+    keep("m1", copy());
+    keep("m1-copy", copy());
+    Object.assign(servers, { putFails: 403, putFailsFor: "m1.ics" });
+    expect(await result(moved())).toMatchObject({ outcome: "updated", ids: [idOf("m1-copy")] });
+    servers.putFailsFor = null;
+    await expect(result(moved(3))).rejects.toThrow("403");
   });
 
   it("stays comparable when a guest who was invited through a list changes it", async () => {
@@ -181,6 +207,15 @@ describe("an invitation added without its version", () => {
     await add(invitation);
     expect(stored("m1")).toMatch(/DTSTAMP:20261205T080000Z[\s\S]*SEQUENCE:4/);
     expect(await open(moved(4, "20261205T080000Z"))).toBe("current");
+  });
+
+  it("gets it also when the user joins an invitation that doesn't name them", async () => {
+    const invitation = await parse(moved(7).replace("SUMMARY:Review", "SUMMARY:For the list").replace(/ATTENDEE[^\r]*anna[^\r]*\r\n/, ""));
+    const participants = { ...(invitation.participants as object), joined: guest(ME, { participationStatus: "accepted" }) };
+    const { uid, title, start, duration, timeZone } = invitation;
+    await set({ create: { n: { uid, title, start, duration, timeZone, participants } } });
+    expect(stored("m1")).toContain("SEQUENCE:7");
+    expect((await read(mails[0]!)).ics).toMatch(/METHOD:REPLY[\s\S]*SEQUENCE:7/);
   });
 
   it("isn't given one by another file with its UID", async () => {

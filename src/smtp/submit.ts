@@ -105,10 +105,13 @@ class AllOrNobody extends SMTPConnection {
   }
 }
 
+const refusedIn = (x: unknown) =>
+  ((x as { rejectedErrors?: { recipient?: string; response?: string }[] }).rejectedErrors ?? []).map((r) => ({ email: r.recipient ?? "", reply: r.response ?? "" }));
+
 /**
  * Sends one message to all of `rcptTo` or to nobody. Recipients whose refusal
- * passes `mayMiss` are left out; when that leaves nobody, nothing is sent and
- * that is no error. Throws NotSentError otherwise.
+ * passes `mayMiss` are left out and named in `missed`; when that leaves nobody,
+ * nothing is sent and that is no error. Throws NotSentError otherwise.
  */
 export async function submitToAll(opts: {
   provider: ProviderConfig;
@@ -117,7 +120,7 @@ export async function submitToAll(opts: {
   rcptTo: string[];
   raw: Buffer;
   mayMiss?: (reply: string) => boolean;
-}): Promise<{ sentTo: number; response: string }> {
+}): Promise<{ sentTo: number; missed: { email: string; reply: string }[] }> {
   // The transport's own settings and sign-in, with another connection class.
   const transport = (await smtpTransport(opts.provider, opts.creds)).transporter as unknown as {
     options: SMTPConnection.Options;
@@ -136,7 +139,7 @@ export async function submitToAll(opts: {
         const send = () =>
           smtp.send({ from: opts.envelopeFrom, to: opts.rcptTo }, opts.raw, (e, info) => {
             if (e) reject(e);
-            else resolve({ sentTo: info.accepted.length, response: info.response });
+            else resolve({ sentTo: info.accepted.length, missed: refusedIn(info) });
           });
         smtp.connect((e) => {
           if (e) return reject(e);
@@ -148,9 +151,9 @@ export async function submitToAll(opts: {
     });
   } catch (e) {
     if (e instanceof NotSentError) throw e;
-    const { response, responseCode, rejectedErrors } = e as { response?: string; responseCode?: number; rejectedErrors?: { recipient?: string; response?: string }[] };
-    const refused = (rejectedErrors ?? []).map((r) => ({ email: r.recipient ?? "", reply: r.response ?? "" }));
-    if (refused.length && opts.mayMiss && refused.every((r) => opts.mayMiss!(r.reply))) return { sentTo: 0, response: "" };
+    const { response, responseCode } = e as { response?: string; responseCode?: number };
+    const refused = refusedIn(e);
+    if (refused.length && opts.mayMiss && refused.every((r) => opts.mayMiss!(r.reply))) return { sentTo: 0, missed: refused };
     throw new NotSentError((e as Error).message, !!connection?.handedOver && !responseCode, refused, (responseCode && response) || null);
   } finally {
     connection?.close();

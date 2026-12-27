@@ -31,8 +31,9 @@ export interface DavConfig {
  * Who sends invitations and answers for the events of a calendar server:
  * - `auto`: the server when it says it does (RFC 6638), else the proxy.
  * - `proxy`: the proxy, whatever the server says.
- * - `server`: never the proxy, for a server that sends without saying so, such
- *   as Radicale with its email hook.
+ * - `server`: the server, for one that sends invitations without saying so,
+ *   such as Radicale with its email hook. Such a server sends no answers, so
+ *   those are the proxy's all the same, and so are people stored as such.
  */
 export const INVITATION_SENDERS = ["auto", "proxy", "server"] as const;
 export type InvitationSender = (typeof INVITATION_SENDERS)[number];

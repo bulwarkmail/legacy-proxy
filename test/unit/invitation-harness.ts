@@ -40,8 +40,11 @@ const usual = {
   noSmtp: false,
   /** Closes the connection once it has the message, without an answer. */
   hangUp: false,
-  /** Status of a PUT, when it isn't done. */
+  /** Status of a PUT, when it isn't done, and of which file when only of one. */
   putFails: null as number | null,
+  putFailsFor: null as string | null,
+  /** The user's addresses on the calendar server. */
+  aliases: [] as string[],
 };
 export const servers = { ...usual };
 export const files = new Map<string, { data: string; etag: string }>();
@@ -89,7 +92,7 @@ async function dav(url: string, init: RequestInit): Promise<Response> {
       return new Response(null, { status: 200, headers: servers.dav === null ? {} : { DAV: servers.dav } });
     case "PROPFIND":
       if (pathname === "/cal/") return ms(answer("/cal/work/", `<D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname>${servers.readOnly ? "<D:current-user-privilege-set><D:privilege><D:read/></D:privilege></D:current-user-privilege-set>" : ""}<D:sync-token>t${etag}</D:sync-token>`));
-      return ms(answer("/dav/", `<D:current-user-principal><D:href>/dav/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/cal/</D:href></C:calendar-home-set>`));
+      return ms(answer("/dav/", `<D:current-user-principal><D:href>/dav/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/cal/</D:href></C:calendar-home-set><C:calendar-user-address-set>${servers.aliases.map((a) => `<D:href>mailto:${a}</D:href>`).join("")}</C:calendar-user-address-set>`));
     case "REPORT": {
       const wanted = body.includes("calendar-multiget") ? [...body.matchAll(/<D:href>([^<]+)</g)].map((m) => decodeURIComponent(m[1]!)) : [...files.keys()];
       return ms(wanted.filter((h) => files.has(h)).map((h) => {
@@ -99,7 +102,7 @@ async function dav(url: string, init: RequestInit): Promise<Response> {
     }
     case "PUT":
       puts.push(headers);
-      if (servers.putFails) return new Response("", { status: servers.putFails });
+      if (servers.putFails && (!servers.putFailsFor || pathname.includes(servers.putFailsFor))) return new Response("", { status: servers.putFails });
       if ((headers["If-None-Match"] === "*" && file) || (headers["If-Match"] && headers["If-Match"] !== file?.etag)) return new Response("", { status: 412 });
       files.set(pathname, { data: body, etag: `"${++etag}"` });
       return new Response(null, { status: 201 });
@@ -181,7 +184,11 @@ export function useInvitationHarness(): void {
 }
 
 /** The guests of the event `uid` got their invitation from here. */
-export const wereInvited = (uid: string, ...guests: string[]) => store.putInvitedGuests(account.id, uid, guests);
+export const wereInvited = (uid: string, ...guests: string[]) => store.putInvitedGuests(account.id, uid, guests, null);
+/** How many guests of all events are remembered. */
+export const remembered = () => (store.db.prepare("SELECT COUNT(*) AS n FROM invited_guest").get() as { n: number }).n;
+/** Sets the time of all remembered messages back. */
+export const wait = (ms: number) => store.db.prepare("UPDATE invitation_mail SET at = at - ?").run(ms);
 
 type SetArgs = Omit<Parameters<typeof calendarEventSet>[0], "accountId">;
 export const set = (args: SetArgs, asked = true) => calendarEventSet({ accountId: String(account.id), sendSchedulingMessages: asked, ...args }, ctx());

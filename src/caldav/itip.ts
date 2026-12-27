@@ -39,8 +39,12 @@ export interface ItipMessage {
   to: { name: string; email: string }[];
   kind: "invitation" | "update" | "cancellation" | Answer;
   sequence: number;
-  /** A decline because the user takes the event out of their calendar, which goes ahead without it. */
+  /** When the event's last day is over, see lastEnd. */
+  ends: number | null;
+  /** About the user taking the event out of their calendar, which goes ahead without it. */
   courtesy: boolean;
+  /** A cancellation of the whole event for its recipients. */
+  off: boolean;
   /** The same for the same message about the same change of the same stored event. */
   fingerprint: string;
   /** For a new event: what it says and whom it goes to, without the event's UID. */
@@ -60,8 +64,10 @@ export interface ItipData {
 /** What a change calls for. */
 export interface ItipPlan {
   messages: ItipMessage[];
-  /** Guests a cancellation is due to who were never invited from here, or have no email address. */
+  /** Guests a cancellation is due to who were never invited from here. */
   untold: string[];
+  /** Guests with something else than an email address, such as rooms, who should have heard. */
+  unreachable: string[];
 }
 
 /** Whom a plan may reach. */
@@ -155,7 +161,14 @@ export const MAX_GUESTS = 1000;
 /** Different messages one change may call for: guests who come on different days get one each. */
 export const MAX_MESSAGES = 50;
 /** Guests times days with guests of their own that are looked at for one change. */
-const MAX_PAIRS = 1_000_000;
+export const MAX_PAIRS = 1_000_000;
+/**
+ * What is written for one change, all messages together: guests of all days,
+ * and characters. That much takes some seconds, and the webmail waits 30 for
+ * its answer.
+ */
+export const MAX_LINES = 150_000;
+const MAX_CHARS = 150_000_000;
 
 interface Draft {
   method: "REQUEST" | "CANCEL";
@@ -170,7 +183,7 @@ interface Draft {
 }
 
 /** What `before` becoming `after` has to tell the guests of a meeting the user organizes. */
-function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organizer: string, reach: Reach): { drafts: Draft[]; untold: string[] } {
+function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organizer: string, reach: Reach): Omit<ItipPlan, "messages"> & { drafts: Draft[] } {
   const live = (ev: JsEvent | null) => (ev && ev.status !== "cancelled" ? ev : null);
   const was = live(before);
   const is = live(after);
@@ -220,8 +233,13 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   // A cancellation goes only to those who were invited from here. A file can
   // name anybody as a guest of the user's.
   const untold = new Set<string>();
+  const unreachable = new Set<string>();
+  // Without an @ it is no mistyped address but another kind of name, as
+  // calendar servers give rooms. Mistyped ones are refused when sending.
+  const hasAddress = (p: Person) => p.email.includes("@") || (unreachable.add(p.email), false);
   const cancels = (p: Person) => {
-    if (reach.invited(p.email) && isPlainAddress(p.email)) return true;
+    if (!hasAddress(p)) return false;
+    if (reach.invited(p.email)) return true;
     untold.add(p.email);
     return false;
   };
@@ -236,7 +254,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const changed = !!was && !!is && (seriesTold(was) !== seriesTold(is) || addedDaysDiffer(wasDays, isDays));
   const drafts = new Map<string, Draft>();
   const add = (p: Person, d: Omit<Draft, "to">) => {
-    if (d.method === "CANCEL" && !cancels(p)) return;
+    if (d.method === "CANCEL" ? !cancels(p) : !hasAddress(p)) return;
     const id = JSON.stringify([d.method, d.keys, d.without, d.fresh, d.last]);
     const draft = drafts.get(id);
     if (draft) draft.to.push(p);
@@ -254,7 +272,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     }
     if (isIn && (!wasIn || changed)) {
       const without = [...own].filter(([key, s]) => !s.is.has(email) && !isGone(isDays[key])).map(([key]) => key).sort();
-      add(p, { method: "REQUEST", keys: null, without, fresh: !wasIn, last: false });
+      add(p, { method: "REQUEST", keys: null, without, fresh: !was || !reach.invited(email), last: false });
       continue;
     }
     if (wasIn && !isIn) add(p, { method: "CANCEL", keys: null, without: [], fresh: false, last: false });
@@ -267,13 +285,13 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
       if (b && (!a || changedDays.has(key))) ask.push(key);
       else if (a && !b) cancel.push(key);
     }
-    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => s.was.has(email)), last: wasIn && !isIn });
+    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !reach.invited(email), last: wasIn && !isIn });
     if (cancel.length) add(p, { method: "CANCEL", keys: cancel.sort(), without: [], fresh: false, last: false });
   }
   // Those who are to come hear of it first: when that can't be sent, nobody has
   // been told anything yet.
   const rank = (d: Draft) => (d.last ? 2 : d.method === "CANCEL" ? 1 : 0);
-  return { drafts: [...drafts.values()].sort((a, b) => rank(a) - rank(b)), untold: [...untold] };
+  return { drafts: [...drafts.values()].sort((a, b) => rank(a) - rank(b)), untold: [...untold], unreachable: [...unreachable] };
 }
 
 const GUEST_LINES = new Set([
@@ -349,7 +367,7 @@ function digest(ev: JsEvent): string {
 function messageMaker(uid: unknown, before: StoredEvent | null) {
   const base = before ? sha(before.ics) : null;
   return (m: Omit<ItipMessage, "fingerprint" | "content">, says: unknown): ItipMessage => {
-    const content = sha(m.method, lower(m.from), m.to.map((p) => lower(p.email)).sort(), m.kind, m.sequence, says);
+    const content = sha(m.method, lower(m.from), m.to.map((p) => lower(p.email)).sort(), m.method === "REPLY" ? m.kind : null, m.sequence, says);
     return { ...m, content, fingerprint: sha(content, uid, base) };
   };
 }
@@ -362,7 +380,11 @@ function messageMaker(uid: unknown, before: StoredEvent | null) {
 export function messagesToGuests(before: StoredEvent | null, after: StoredEvent | null, organizer: string, sequence: number, reach: Reach): ItipPlan {
   const over = after === null || after.event.status === "cancelled";
   const make = messageMaker((after ?? before)!.event.uid, before);
-  const { drafts, untold } = draftsForGuests(before?.event ?? null, after?.event ?? null, organizer, reach);
+  const ends = lastEnd((after ?? before)!.event);
+  const { drafts, ...others } = draftsForGuests(before?.event ?? null, after?.event ?? null, organizer, reach);
+  if (after && (drafts.length * everybody(after.event).length > MAX_LINES || drafts.length * after.ics.length > MAX_CHARS)) {
+    throw new JmapError("forbidden", "the event is too large for that many different messages");
+  }
   const digests = new Map<StoredEvent, string>();
   const messages = drafts.map((d) => {
     const src = d.method === "REQUEST" ? after! : before!;
@@ -401,9 +423,9 @@ export function messagesToGuests(before: StoredEvent | null, after: StoredEvent 
       return { ics, about, repeats };
     };
     const kind = d.method === "CANCEL" ? "cancellation" : d.fresh ? "invitation" : "update";
-    return make({ method: d.method, from: organizer, to, kind, sequence, courtesy: false, build }, [digests.get(src), d.keys, d.without]);
+    return make({ method: d.method, from: organizer, to, kind, sequence, ends, courtesy: after === null, off: d.method === "CANCEL" && !d.keys, build }, [digests.get(src), d.keys, d.without]);
   });
-  return { messages, untold };
+  return { messages, ...others };
 }
 
 const isAnswer = (s: string): s is Answer => s === "accepted" || s === "tentative" || s === "declined";
@@ -470,7 +492,7 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
         };
       };
       out.push(make(
-        { method: "REPLY", from: me.email, to: [{ name: organizer.name, email: organizer.email }], kind: answer, sequence: Number(src.event.sequence) || 0, courtesy, build },
+        { method: "REPLY", from: me.email, to: [{ name: organizer.name, email: organizer.email }], kind: answer, sequence: Number(src.event.sequence) || 0, ends: null, courtesy, off: false, build },
         [says, keys],
       ));
     }
@@ -492,20 +514,23 @@ function lastStart(rule: Record<string, unknown>, start: string, zone: string): 
   return endOf(start, zone, "PT0S") + count * (Number(rule.interval) || 1) * period * DAY_MS;
 }
 
-/** Whether the last day of an event is over. False when that isn't certain. */
-export function isOver(ev: JsEvent, now: number): boolean {
+/** When the last day of an event is over, null when that isn't certain. */
+export function lastEnd(ev: JsEvent): number | null {
   const start = String(ev.start ?? "").slice(0, 19);
   const zone = floating(ev) ? "Etc/UTC" : String(ev.timeZone);
   // Whole days and times without a zone end latest twelve hours behind UTC.
   const slack = (e: Record<string, unknown>) => (floating(e) ? DAY_MS / 2 : 0);
   const from = ev.recurrenceRule ? lastStart(ev.recurrenceRule as Record<string, unknown>, start, zone) : endOf(start, zone, "PT0S");
-  if (from === null || !(from + length(ev, start) + slack(ev) < now)) return false;
-  return Object.entries(overridesOf(ev)).every(([key, o]) => {
-    if (o.excluded) return true;
+  if (from === null) return null;
+  let last = from + length(ev, start) + slack(ev);
+  // Days that were moved behind the others.
+  for (const [key, o] of Object.entries(overridesOf(ev))) {
+    if (o.excluded) continue;
     const day = { ...ev, ...o };
     const at = String(o.start ?? key).slice(0, 19);
-    return endOf(at, floating(day) ? "Etc/UTC" : String(day.timeZone), String(day.duration ?? "")) + slack(day) < now;
-  });
+    last = Math.max(last, endOf(at, floating(day) ? "Etc/UTC" : String(day.timeZone), String(day.duration ?? "")) + slack(day));
+  }
+  return Number.isFinite(last) ? last : null;
 }
 
 /** Whether `after` names people `before` doesn't. */
