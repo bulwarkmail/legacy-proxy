@@ -81,6 +81,7 @@
   "field.security": "Wählen Sie die Verschlüsselung.",
   "field.path": "Der Pfad muss mit / beginnen und darf keine Leerzeichen enthalten.",
   "field.login": "Wählen Sie den Anmeldenamen.",
+  "field.invitations": "Wählen Sie, wer Einladungen verschickt.",
   "field.domain": "Das ist keine Domain, oder ein anderer Server hat sie schon.",
   "field.address_blocked": "Mit dieser Adresse verbindet sich der Proxy nie.",
 
@@ -139,6 +140,10 @@
   "ui.settings.port": "Port",
   "ui.settings.security": "Verschlüsselung",
   "ui.settings.path": "Pfad",
+  "ui.settings.invitations": "Wer Einladungen verschickt",
+  "ui.settings.invitations_auto": "Automatisch",
+  "ui.settings.invitations_proxy": "Dieser Proxy",
+  "ui.settings.invitations_server": "Der Kalenderserver",
   "ui.settings.summary": "{host}, Port {port}, {security}",
   "ui.settings.off": "Aus",
   "ui.security.none": "Keine",

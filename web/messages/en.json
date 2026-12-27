@@ -81,6 +81,7 @@
   "field.security": "Choose how the connection is encrypted.",
   "field.path": "The path must start with / and have no spaces.",
   "field.login": "Choose the sign-in name.",
+  "field.invitations": "Choose who sends invitations.",
   "field.domain": "This is not a domain, or another server has it.",
   "field.address_blocked": "The proxy never connects to this address.",
 
@@ -140,6 +141,10 @@
   "ui.settings.port": "Port",
   "ui.settings.security": "Encryption",
   "ui.settings.path": "Path",
+  "ui.settings.invitations": "Who sends invitations",
+  "ui.settings.invitations_auto": "Automatic",
+  "ui.settings.invitations_proxy": "This proxy",
+  "ui.settings.invitations_server": "The calendar server",
   "ui.settings.summary": "{host}, port {port}, {security}",
   "ui.settings.off": "Off",
   "ui.security.tls": "TLS",

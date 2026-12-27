@@ -1,5 +1,5 @@
 import net from "node:net";
-import type { AppConfig, DavConfig, ProviderConfig } from "../util/config.js";
+import { INVITATION_SENDERS, type AppConfig, type DavConfig, type ProviderConfig } from "../util/config.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav" | "caldav";
 
@@ -130,6 +130,12 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
         // An unset $DAV_PASSWORD interpolates to "" and lands here too.
         problems.push(`provider "${name}", ${service}: username, password and forUser must be set together`);
       }
+    }
+  }
+  for (const [name, p] of Object.entries(providers)) {
+    const who = p?.caldav?.invitations;
+    if (who !== undefined && !INVITATION_SENDERS.includes(who)) {
+      problems.push(`provider "${name}", caldav: "invitations" must be one of ${INVITATION_SENDERS.map((s) => `"${s}"`).join(", ")}`);
     }
   }
   if (problems.length) throw new Error(`providers file: ${problems.join("; ")}`);

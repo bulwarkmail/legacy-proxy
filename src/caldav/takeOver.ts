@@ -11,6 +11,9 @@ import { occurrenceKey, prop, rawComponent, versionOf, whenOf, whenOfSlot, zoneO
 const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
 const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
 
+/** RFC 5545 §3.3.8: an INTEGER goes no higher. */
+export const MAX_SEQUENCE = 2 ** 31 - 1;
+
 /** RFC 5546 §2.1.5: a higher SEQUENCE, or the same one written later. */
 function isNewer(a: Component, b: Component): boolean {
   const x = versionOf(a);

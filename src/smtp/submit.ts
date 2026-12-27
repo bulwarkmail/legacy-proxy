@@ -65,6 +65,16 @@ interface ConnectionInternals {
   _actionRCPT(reply: string, callback: (err: Error | null, info?: unknown) => void): void;
   _actionDATA(reply: string, callback: (err: Error | null, info?: unknown) => void): void;
 }
+// A calendar change waits for its messages, and the webmail waits 30 seconds
+// for the answer to the change. A server that stops answering has to end that
+// sooner, or nobody learns why it wasn't saved.
+const PATIENCE = { connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 20_000 };
+let patience = PATIENCE;
+/** For tests. */
+export function setPatience(ms: number | null): void {
+  patience = ms === null ? PATIENCE : { connectionTimeout: ms, greetingTimeout: ms, socketTimeout: ms };
+}
+
 const base = SMTPConnection.prototype as unknown as ConnectionInternals;
 
 /**
@@ -119,7 +129,7 @@ export async function submitToAll(opts: {
     return await new Promise((resolve, reject) => {
       transport.getSocket(transport.options, (err, opened) => {
         if (err) return reject(err);
-        const smtp = (connection = new AllOrNobody({ ...transport.options, ...(opened || {}) }));
+        const smtp = (connection = new AllOrNobody({ ...transport.options, ...patience, ...(opened || {}) }));
         smtp.mayMiss = opts.mayMiss ?? smtp.mayMiss;
         smtp.once("error", reject);
         smtp.once("end", () => reject(new Error("the mail server closed the connection")));

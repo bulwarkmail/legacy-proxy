@@ -14,8 +14,9 @@ import { resetCalDavCaches } from "../../src/caldav/client.js";
 import { calendarEventSet } from "../../src/jmap/methods/calendars.js";
 import { encodeBlobId, encodeEmailId } from "../../src/mapping/ids.js";
 import type { ImapPool } from "../../src/imap/pool.js";
+import { setPatience } from "../../src/smtp/submit.js";
 import { Store, type AccountRow } from "../../src/state/store.js";
-import type { ProviderConfig } from "../../src/util/config.js";
+import type { InvitationSender, ProviderConfig } from "../../src/util/config.js";
 
 export const ME = "anna@corp.example";
 
@@ -27,6 +28,16 @@ const usual = {
   refuse: new Map<string, string>(),
   /** Closes every connection at once. */
   down: false,
+  /** Takes connections and says nothing. */
+  silent: false,
+  /** The calendar can only be read. */
+  readOnly: false,
+  /** caldav.invitations of the provider. */
+  sender: undefined as InvitationSender | undefined,
+  /** Recipients in an hour. */
+  perHour: undefined as number | undefined,
+  /** The account has no mail server for sending. */
+  noSmtp: false,
   /** Closes the connection once it has the message, without an answer. */
   hangUp: false,
   /** Status of a PUT, when it isn't done. */
@@ -36,9 +47,11 @@ export const servers = { ...usual };
 export const files = new Map<string, { data: string; etag: string }>();
 export const puts: Record<string, string>[] = [];
 export const mails: { from: string; to: string[]; raw: string }[] = [];
+/** Connections the mail server took. */
+export const connections = { n: 0 };
 export const filed: { folder: string; raw: string }[] = [];
-/** The mail CalendarEvent/takeOver and /parse read: its From header and its calendar part. */
-export const inbox = { from: "", ics: "" };
+/** The mail CalendarEvent/takeOver and /parse read: its From header, the lines above that, and its calendar part. */
+export const inbox = { from: "", ics: "", more: "" };
 
 let smtp: net.Server;
 let dir: string;
@@ -49,11 +62,14 @@ let provider: ProviderConfig;
 const client = {
   getMailboxLock: async () => ({ release: () => {} }),
   append: async (folder: string, raw: Buffer) => (filed.push({ folder, raw: raw.toString("utf8") }), { uid: 1 }),
-  fetchOne: async () => ({ headers: Buffer.from(`From: ${inbox.from}\r\n\r\n`) }),
+  fetchOne: async () => ({ headers: Buffer.from(`${inbox.more}From: ${inbox.from}\r\n\r\n`) }),
   download: async () => ({ content: Readable.from([Buffer.from(inbox.ics)]) }),
 };
 const pool = { withConnection: (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(client) } as unknown as ImapPool;
-export const ctx = () => ({ account, provider, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool });
+export const ctx = () => ({
+  account, creds: { mech: "PLAIN" as const, username: ME, password: "pw" }, store, pool, invitationsPerHour: servers.perHour,
+  provider: { ...provider, ...(servers.noSmtp ? { smtp: null as never } : {}), caldav: { ...provider.caldav!, invitations: servers.sender } },
+});
 
 /** A new blobId each time, as a mail part's bytes are cached. */
 let uid = 0;
@@ -72,7 +88,7 @@ async function dav(url: string, init: RequestInit): Promise<Response> {
     case "OPTIONS":
       return new Response(null, { status: 200, headers: servers.dav === null ? {} : { DAV: servers.dav } });
     case "PROPFIND":
-      if (pathname === "/cal/") return ms(answer("/cal/work/", `<D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname><D:sync-token>t${etag}</D:sync-token>`));
+      if (pathname === "/cal/") return ms(answer("/cal/work/", `<D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname>${servers.readOnly ? "<D:current-user-privilege-set><D:privilege><D:read/></D:privilege></D:current-user-privilege-set>" : ""}<D:sync-token>t${etag}</D:sync-token>`));
       return ms(answer("/dav/", `<D:current-user-principal><D:href>/dav/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/cal/</D:href></C:calendar-home-set>`));
     case "REPORT": {
       const wanted = body.includes("calendar-multiget") ? [...body.matchAll(/<D:href>([^<]+)</g)].map((m) => decodeURIComponent(m[1]!)) : [...files.keys()];
@@ -100,7 +116,9 @@ export function useInvitationHarness(): void {
       let mail: { from: string; to: string[]; raw: string } | null = null;
       let data = false;
       sock.on("error", () => {});
+      connections.n++;
       if (servers.down) return sock.destroy();
+      if (servers.silent) return;
       sock.write("220 test ESMTP\r\n");
       sock.on("data", (chunk) => {
         buf += chunk.toString("utf8");
@@ -144,11 +162,13 @@ export function useInvitationHarness(): void {
     store.db.prepare(`INSERT INTO mailbox(account_id, name, role) VALUES(?, 'INBOX', 'inbox'), (?, 'Sent', 'sent')`).run(account.id, account.id);
   });
   beforeEach(() => {
+    setPatience(null);
     Object.assign(servers, usual, { refuse: new Map() });
     resetCardDavCaches();
     resetCalDavCaches();
     files.clear();
-    store.db.exec("DELETE FROM invitation_mail; DELETE FROM identity_extra");
+    store.db.exec("DELETE FROM invitation_mail; DELETE FROM invited_guest; DELETE FROM identity_extra");
+    connections.n = 0;
     puts.length = mails.length = filed.length = 0;
     vi.stubGlobal("fetch", dav);
   });
@@ -159,6 +179,9 @@ export function useInvitationHarness(): void {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 }
+
+/** The guests of the event `uid` got their invitation from here. */
+export const wereInvited = (uid: string, ...guests: string[]) => store.putInvitedGuests(account.id, uid, guests);
 
 type SetArgs = Omit<Parameters<typeof calendarEventSet>[0], "accountId">;
 export const set = (args: SetArgs, asked = true) => calendarEventSet({ accountId: String(account.id), sendSchedulingMessages: asked, ...args }, ctx());

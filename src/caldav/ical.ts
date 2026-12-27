@@ -634,9 +634,19 @@ export function occurrenceKey(v: Component, tz: string | null): string | null {
   return d ? inZone(d, tz) : null;
 }
 
-/** The zone of a VEVENT's start, null for a whole day or floating time. */
-export function zoneOfStart(v: Component): string | null {
-  return parseDate(prop(v, "DTSTART"))?.tz ?? null;
+/** The zone of a VEVENT's start, or of another of its dates; null for a whole day or floating time. */
+export function zoneOfStart(v: Component, name = "DTSTART"): string | null {
+  return parseDate(prop(v, name))?.tz ?? null;
+}
+
+/** The year a VEVENT starts in, this year when it doesn't say. */
+export function yearOfStart(v: Component): number {
+  return Number(parseDate(prop(v, "DTSTART"))?.local.slice(0, 4)) || new Date().getUTCFullYear();
+}
+
+/** The VTIMEZONE of an IANA zone for an event of that year, null for any other name. */
+export function generatedZone(tz: string, year: number): string[] | null {
+  return validZone(tz) ? vtimezone(tz, year) : null;
 }
 
 /** When a VEVENT takes place, written the same way for the same times, whatever zone they are given in. */
@@ -790,6 +800,9 @@ function endMs(local: string, tz: string, duration: string): number {
   const day = days ? utcToLocal(Date.parse(local + "Z") + days * 86_400_000, "Etc/UTC") : local;
   return localToUtc(day, tz) + seconds * 1000;
 }
+
+/** The instant an event that starts at `local` in `tz` is over. */
+export const endOf = (local: string, tz: string, duration: string): number => endMs(local, tz, duration);
 
 function parseDuration(d: string): { days: number; seconds: number } {
   const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(d);
@@ -1137,6 +1150,11 @@ function vtimezone(tz: string, year: number): string[] {
     const nth = day + 7 > dim ? -1 : Math.ceil(day / 7);
     const wd = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][wall.getUTCDay()];
     const kind = o > prev ? "DAYLIGHT" : "STANDARD";
+    // What holds from January until then: before its first entry a VTIMEZONE says nothing.
+    if (!found) {
+      const now = kind === "DAYLIGHT" ? "STANDARD" : "DAYLIGHT";
+      out.push(`BEGIN:${now}`, "DTSTART:19700101T000000", `TZOFFSETFROM:${fmtOff(prev)}`, `TZOFFSETTO:${fmtOff(prev)}`, `END:${now}`);
+    }
     out.push(`BEGIN:${kind}`, `DTSTART:${wall.toISOString().slice(0, 19).replace(/[-:]/g, "")}`,
       `TZOFFSETFROM:${fmtOff(prev)}`, `TZOFFSETTO:${fmtOff(o)}`,
       `RRULE:FREQ=YEARLY;BYMONTH=${wall.getUTCMonth() + 1};BYDAY=${nth}${wd}`, `END:${kind}`);

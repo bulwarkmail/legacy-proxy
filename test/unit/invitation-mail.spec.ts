@@ -2,9 +2,10 @@
 // calendar server doesn't send it, and that nobody gets one twice, from
 // somebody else, or without the user knowing that it failed.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { participantId } from "../../src/caldav/ical.js";
-import { files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, servers, set, store, account, stored, useInvitationHarness, withGuests } from "./invitation-harness.js";
+import { setPatience } from "../../src/smtp/submit.js";
+import { connections, ctx, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -284,7 +285,6 @@ describe("never twice", () => {
     keep("m1", invited());
     for (const s of ["accepted", "accepted", "declined", "accepted"]) await answer(s);
     expect(await Promise.all(mails.map(async (m) => (await read(m)).subject))).toEqual(["Accepted: Review", "Declined: Review", "Accepted: Review"]);
-    expect(store.invitationMail(account.id, "x")).toBeUndefined();
   });
 });
 
@@ -294,4 +294,283 @@ it("sends nothing without being asked to", async () => {
   await set({ destroy: [idOf("m1")] }, false);
   expect(mails).toEqual([]);
   expect(puts).toHaveLength(2);
+});
+
+describe("a guest who takes the meeting out of their calendar", () => {
+  const remove = () => set({ destroy: [idOf("m1")] });
+  const olga = "olga@other.example";
+
+  it.each<[string, () => void]>([
+    ["the organizer doesn't exist", () => servers.refuse.set(olga, "550 5.1.1 no such user")],
+    ["the mail server refuses it for now", () => servers.refuse.set(olga, "451 4.7.1 try later")],
+    ["the mail server can't be reached", () => (servers.down = true)],
+    ["there is no mail server for sending", () => (servers.noSmtp = true)],
+    ["the calendar server doesn't say who sends", () => (servers.dav = null)],
+    ["the organizer has no email address", () => keep("m1", invited("", "ACCEPTED").replace(`mailto:${olga}`, "urn:uuid:4711"))],
+  ])("can do so when %s, and is told", async (_why, set) => {
+    keep("m1", invited("", "ACCEPTED"));
+    set();
+    const res = await remove();
+    expect(res.destroyed).toEqual([idOf("m1")]);
+    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.any(String));
+    expect([mails.length, files.size]).toEqual([0, 0]);
+  });
+
+  it("can do so for one day", async () => {
+    keep("m1", invited("RRULE:FREQ=WEEKLY;COUNT=3", "ACCEPTED"));
+    servers.refuse.set(olga, "550 5.1.1 no such user");
+    expect((await update({ "recurrenceOverrides/2027-01-11T09:00:00": { excluded: true } })).updated).toHaveProperty(idOf("m1"));
+    expect(stored("m1")).toContain("EXDATE:20270111T090000Z");
+  });
+
+  it("declines nothing for a meeting that is over", async () => {
+    const past = invited("RRULE:FREQ=DAILY;COUNT=3", "ACCEPTED").replaceAll("202701", "202001");
+    keep("m1", past);
+    expect(await remove()).not.toHaveProperty("notTold");
+    expect(mails).toEqual([]);
+    // Without an end it goes on.
+    keep("m1", past.replace(";COUNT=3", ""));
+    await remove();
+    expect(mails).toHaveLength(1);
+  });
+});
+
+describe("a calendar server that sends by itself", () => {
+  it("leaves those to the proxy who are stored as its own, and only those", async () => {
+    // Moved here from a server without scheduling; Cara was added since.
+    await create();
+    servers.dav = "1, calendar-access, calendar-auto-schedule";
+    keep("m1", files.get("/cal/work/m1.ics")!.data.replace(/SCHEDULE-AGENT=CLIENT(?=[^:]*:mailto:cara)/, "SCHEDULE-AGENT=SERVER"));
+    mails.length = 0;
+    // The webmail writes "server" for everybody.
+    await update({ start: "2027-01-04T14:00:00", ...withGuests([BEN, CARA]) });
+    expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+    expect(stored("m1")).toMatch(/SCHEDULE-AGENT=CLIENT[^\r]*:mailto:ben/);
+    expect(stored("m1")).not.toMatch(/SCHEDULE-AGENT=CLIENT[^\r]*:mailto:cara/);
+    await set({ destroy: [idOf("m1")] });
+    expect(mails.map((m) => m.to)).toEqual([[BEN], [BEN]]);
+
+    keep("m1", invited().replace("ORGANIZER;", "ORGANIZER;SCHEDULE-AGENT=CLIENT;"));
+    await answer("accepted");
+    keep("m1", invited());
+    await answer("accepted");
+    expect(mails.slice(2).map((m) => m.to)).toEqual([["olga@other.example"]]);
+  });
+
+  it("isn't one that only speaks of a schedule", async () => {
+    servers.dav = "1, calendar-access, calendar-schedule";
+    await create();
+    expect(mails).toHaveLength(1);
+  });
+
+  it("is left alone when the operator says so, though it doesn't announce it", async () => {
+    servers.sender = "server";
+    await create();
+    await update({ start: "2027-01-04T14:00:00" });
+    expect(mails).toEqual([]);
+    expect(stored("m1")).not.toContain("SCHEDULE-AGENT=CLIENT");
+  });
+
+  it("is told to be silent for new guests when the operator wants the proxy to send", async () => {
+    Object.assign(servers, { sender: "proxy", dav: "1, calendar-access, calendar-auto-schedule" });
+    await create();
+    expect(mails).toHaveLength(1);
+    expect(stored("m1")!.match(/SCHEDULE-AGENT=CLIENT/g)).toHaveLength(2);
+    // Stored by the server's own rules before: it cancels that guest itself when they are renamed to CLIENT.
+    keep("m1", files.get("/cal/work/m1.ics")!.data.replaceAll("SCHEDULE-AGENT=CLIENT", "SCHEDULE-AGENT=SERVER"));
+    await update({ start: "2027-01-04T14:00:00" });
+    expect(mails).toHaveLength(1);
+    // Nothing said is no obstacle then.
+    servers.dav = null;
+    expect((await create(meeting([BEN], { uid: "m2" }))).created).toHaveProperty("n");
+    expect(mails).toHaveLength(2);
+  });
+});
+
+describe("an invitation saved without sending", () => {
+  it("keeps the meeting the guests may have, after a try that wasn't confirmed", async () => {
+    servers.hangUp = true;
+    await create();
+    expect((await set({ create: { n: meeting([BEN, CARA], { uid: "m2" }) } }, false)).created).toHaveProperty("n.uid", "m1");
+    expect(mails).toHaveLength(1);
+    // That was it: the next one like it is another meeting.
+    expect((await set({ create: { n: meeting([BEN, CARA], { uid: "m3" }) } }, false)).created).toHaveProperty("n.uid", "m3");
+  });
+
+  it("does so when only some were told, who are named", async () => {
+    const event = meeting([BEN], { recurrenceRule: { frequency: "weekly", count: 5 } });
+    const day = { "2027-01-11T10:00:00": { participants: { ...event.participants, x: guest(CARA) } } };
+    servers.refuse.set(CARA, "550 5.7.1 rejected");
+    const first = await create({ ...event, recurrenceOverrides: day });
+    expect(first.notCreated!.n!.description).toMatch(/cara.*; ben@corp\.example already got the message$/);
+    expect((await set({ create: { n: { ...event, uid: "m2", recurrenceOverrides: day } } }, false)).created).toHaveProperty("n.uid", "m1");
+  });
+});
+
+describe("what guests hear of a change", () => {
+  const DAY = "2027-01-11T10:00:00";
+  const series = (more: Record<string, unknown> = {}) => meeting([BEN], { recurrenceRule: { frequency: "weekly", count: 5 }, ...more });
+  const with_ = (...guests: string[]) => ({ participants: { o: meeting([]).participants.o, ...Object.fromEntries(guests.map((g) => [participantId(g), guest(g)])) } });
+
+  it("nothing, when the length is written another way or an added day gets an alarm", async () => {
+    await create(meeting([BEN]));
+    keep("m1", files.get("/cal/work/m1.ics")!.data.replace(/DTEND.*\r\n/, "DURATION:PT60M\r\nRDATE;TZID=Europe/Berlin:20270120T100000\r\n"));
+    await update({ duration: "PT1H" });
+    await update({ "recurrenceOverrides/2027-01-20T10:00:00/alerts": { a: { trigger: { "@type": "OffsetTrigger", offset: "-PT5M" } } } });
+    expect(stored("m1")).toContain("TRIGGER:-PT5M");
+    expect(mails).toHaveLength(1);
+    await update({ "recurrenceOverrides/2027-01-21T10:00:00": {} });
+    expect(mails).toHaveLength(2);
+  });
+
+  it("each about the days they come on", async () => {
+    await create(series({ recurrenceOverrides: { [DAY]: with_(CARA) } }));
+    const [toBen, toCara] = await Promise.all(mails.map(read));
+    expect(mails.map((m) => m.to)).toEqual([[BEN], [CARA]]);
+    expect(toBen!.ics).toMatch(/RRULE[\s\S]*EXDATE;TZID=Europe\/Berlin:20270111T100000/);
+    expect(toBen!.ics).not.toContain(CARA);
+    expect(toCara!.ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+    expect(toCara!.ics.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+  });
+
+  it("invitations before cancellations, but for somebody who stays on single days", async () => {
+    await create(series());
+    mails.length = 0;
+    await update({ ...with_(CARA), [`recurrenceOverrides/${DAY}`]: with_(BEN, CARA) });
+    const got = await Promise.all(mails.map(async (m) => [m.to[0], /METHOD:(\w+)/.exec((await read(m)).ics)![1]]));
+    expect(got).toEqual([[CARA, "REQUEST"], [BEN, "CANCEL"], [BEN, "REQUEST"]]);
+  });
+
+  it("nothing at all, when there are too many guests or too many different messages", async () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `g${i}@corp.example`);
+    expect((await create(meeting(many(1001)))).notCreated!.n!.description).toContain("more than 1000 guests");
+    const guests = many(60);
+    const days = Object.fromEntries(guests.map((g, i) => [new Date(Date.UTC(2027, 0, 5 + i, 10)).toISOString().slice(0, 19), with_(...guests.filter((x) => x !== g))]));
+    const event = { ...meeting([]), ...with_(...guests), recurrenceRule: { frequency: "daily", count: 100 }, recurrenceOverrides: days };
+    expect((await create(event)).notCreated!.n!.description).toContain("more than 50 different messages");
+    expect(mails).toEqual([]);
+  });
+
+  it("nothing of a meeting that is over, unless it is moved ahead", async () => {
+    await create(meeting([BEN], { start: "2020-01-04T10:00:00" }));
+    await update({ title: "Notes" });
+    expect(mails).toEqual([]);
+    await update({ start: "2027-01-04T10:00:00" });
+    expect(mails).toHaveLength(1);
+  });
+});
+
+describe("a cancellation", () => {
+  it("goes to nobody who was never invited from here, whatever an imported file says", async () => {
+    const event = meeting([BEN, CARA]);
+    Object.assign(event.participants.g0!, { participationStatus: "accepted", scheduleAgent: "client" });
+    await set({ create: { n: event } }, false);
+    const res = await set({ destroy: [idOf("m1")] });
+    expect(res.destroyed).toHaveLength(1);
+    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(BEN));
+    expect(mails).toEqual([]);
+  });
+
+  it("skips a room without an email address", async () => {
+    keep("m1", invited().replaceAll("olga@other.example", ME).replace(/ATTENDEE[^\r]*anna[^\r]*/, "ATTENDEE;CUTYPE=ROOM:urn:uuid:room"));
+    wereInvited("m1", BEN, "urn:uuid:room");
+    expect((await set({ destroy: [idOf("m1")] })).destroyed).toHaveLength(1);
+    expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  });
+
+  it("names the day when the calendar holds only that one", async () => {
+    keep("m1", invited("RECURRENCE-ID:20270104T090000Z").replaceAll("olga@other.example", ME).replace(/ATTENDEE[^\r]*anna[^\r]*\r\n/, ""));
+    wereInvited("m1", BEN);
+    await set({ destroy: [idOf("m1")] });
+    expect((await read(mails[0]!)).ics).toMatch(/BEGIN:VEVENT[\s\S]*RECURRENCE-ID:20270104T090000Z[\s\S]*STATUS:CANCELLED/);
+  });
+
+  it("is followed by a higher version when the event is made again under its UID", async () => {
+    await create();
+    await set({ destroy: [idOf("m1")] });
+    await create();
+    const sequences = await Promise.all(mails.map(async (m) => Number(/SEQUENCE:(\d+)/.exec((await read(m)).ics)![1])));
+    expect(sequences).toEqual([0, 1, 2]);
+  });
+});
+
+describe("before anybody is written to", () => {
+  it("the calendar has to take the change", async () => {
+    await create();
+    servers.readOnly = true;
+    const { resetCalDavCaches } = await import("../../src/caldav/client.js");
+    resetCalDavCaches();
+    for (const res of [await create(meeting([BEN], { uid: "m2", title: "x" })), await update({ title: "y" }), await set({ destroy: [idOf("m1")] })]) {
+      expect(Object.values(res.notCreated ?? res.notUpdated ?? res.notDestroyed ?? {})).toEqual([expect.objectContaining({ description: "this calendar can only be read" })]);
+    }
+    expect(mails).toHaveLength(1);
+  });
+
+  it("the event must not be there already", async () => {
+    keep("m1", invited());
+    expect((await create()).notCreated!.n!.type).toBe("stateMismatch");
+    expect(mails).toEqual([]);
+  });
+
+  it("the account must have some of its hour's share left", async () => {
+    servers.perHour = 0;
+    expect((await create()).notCreated!.n!.description).toContain("at most 0 people in an hour");
+    expect(mails).toEqual([]);
+  });
+});
+
+it("doesn't hold up an event without people while the mail server doesn't answer", async () => {
+  servers.silent = true;
+  setPatience(400);
+  let invitedAt = 0;
+  const slow = create().then((r) => ((invitedAt = performance.now()), r));
+  await vi.waitFor(() => expect(connections.n).toBe(1));
+  await set({ create: { p: { uid: "p1", title: "Dentist", start: "2027-01-05T10:00:00", timeZone: "Etc/UTC", duration: "PT1H" } } });
+  const privateAt = performance.now();
+  expect((await slow).notCreated!.n!.description).toBe("the mail server for sending can't be reached");
+  expect(privateAt).toBeLessThan(invitedAt);
+});
+
+it("sends once when two proxies on one data folder get the same change", async () => {
+  await create();
+  vi.resetModules();
+  const other = await import("../../src/jmap/methods/calendars.js");
+  const change = { accountId: String(account.id), sendSchedulingMessages: true, update: { [idOf("m1")]: { title: "Budget" } } };
+  await Promise.all([set(change), other.calendarEventSet(change, ctx())]);
+  expect(mails).toHaveLength(2);
+});
+
+it("sends both of two invitations that say the same but are different meetings", async () => {
+  const forwarded = (uid: string) => {
+    const event = meeting([BEN], { uid });
+    event.participants.o = { ...event.participants.o!, email: "olga@other.example" };
+    return { ...event, participants: { ...event.participants, joined: guest(ME, { participationStatus: "accepted" }) } };
+  };
+  await create(forwarded("a1"));
+  expect((await create(forwarded("a2"))).created).toHaveProperty("n.uid", "a2");
+  expect([mails.length, files.size]).toEqual([2, 2]);
+});
+
+describe("an event another program left incomplete", () => {
+  it("can be answered and moved when it names no organizer, and its guests are invited once it has one", async () => {
+    keep("m1", invited().replace(/ORGANIZER.*\r\n/, ""));
+    expect((await answer("accepted")).updated).toHaveProperty(idOf("m1"));
+    expect((await update({ start: "2027-01-05T09:00:00" })).updated).toHaveProperty(idOf("m1"));
+    expect(mails).toEqual([]);
+    await update(withGuests([BEN]));
+    expect(await Promise.all(mails.map(async (m) => [m.to, (await read(m)).subject]))).toEqual([[[BEN], "Invitation: Review"]]);
+  });
+
+  it("can get its people back with the answer", async () => {
+    keep("m1", invited().replace(/(ORGANIZER|ATTENDEE).*\r\n/g, ""));
+    const participants = { o: { ...guest("olga@other.example"), roles: { owner: true } }, me: guest(ME, { participationStatus: "accepted" }), b: guest(BEN) };
+    expect((await update({ participants })).updated).toHaveProperty(idOf("m1"));
+    expect(mails.map((m) => m.to)).toEqual([["olga@other.example"]]);
+  });
+});
+
+it("describes the zone from the start of the year on", async () => {
+  await create();
+  const zone = /BEGIN:VTIMEZONE[\s\S]*END:VTIMEZONE/.exec((await read(mails[0]!)).ics)![0];
+  expect(zone).toMatch(/BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:\+0100\r\nTZOFFSETTO:\+0100\r\nEND:STANDARD[\s\S]*BEGIN:DAYLIGHT/);
 });
