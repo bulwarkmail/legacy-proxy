@@ -288,7 +288,10 @@ describe("the admin API", () => {
     expect(listed.find((s) => s.id === id)?.caldav.invitations).toBe("server");
     expect(await saved(id, { ...caldav, host: "127.0.0.2" })).toBeUndefined();
     expect(await saved(id, { ...caldav, invitations: "proxy" })).toBe("proxy");
+    // Automatic is a choice too, and no server says so by itself.
     expect(await saved(id, { ...caldav, invitations: "auto" })).toBeUndefined();
+    expect(await saved(id, caldav)).toBeUndefined();
+    expect((await api("GET", "/state")).json().invitationSenders).toEqual(["auto", "proxy", "server"]);
     expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
   });
 
@@ -297,7 +300,7 @@ describe("the admin API", () => {
     expect(saved.statusCode).toBe(201);
     expect((await signIn("uma@test.local", "pw")).statusCode).toBe(200);
     expect((await signIn("max@other.test", "pw2")).statusCode).toBe(401);
-    expect(Object.keys((await api("GET", "/state")).json())).toEqual(["api", "version", "configured", "adminPassword", "servers", "publicUrl"]);
+    expect(Object.keys((await api("GET", "/state")).json())).toEqual(["api", "version", "configured", "adminPassword", "servers", "publicUrl", "invitationSenders"]);
     expect((await api("POST", "/change-password", { current: PASSWORD, next: "x".repeat(20) })).statusCode).toBe(404);
   });
 });
