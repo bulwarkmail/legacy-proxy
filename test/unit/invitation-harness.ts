@@ -40,6 +40,8 @@ const usual = {
   noSmtp: false,
   /** Closes the connection once it has the message, without an answer. */
   hangUp: false,
+  /** The reply to a message, when it isn't taken. */
+  rejects: null as string | null,
   /** With a faked clock: how much later a refusal at RCPT TO or a hang-up comes. */
   late: 0,
   /** Status of a PUT, when it isn't done, and of which file when only of one. */
@@ -136,6 +138,10 @@ export function useInvitationHarness(): void {
           buf = buf.slice(end + (data ? 5 : 2));
           if (data) {
             data = false;
+            if (servers.rejects) {
+              sock.write(`${servers.rejects}\r\n`);
+              continue;
+            }
             mails.push({ ...mail!, raw: line });
             if (servers.hangUp) {
               if (servers.late) vi.setSystemTime(Date.now() + servers.late);
@@ -200,6 +206,8 @@ export const wait = (ms: number) => store.db.prepare("UPDATE invitation_mail SET
 
 type SetArgs = Omit<Parameters<typeof calendarEventSet>[0], "accountId">;
 export const set = (args: SetArgs, asked = true) => calendarEventSet({ accountId: String(account.id), sendSchedulingMessages: asked, ...args }, ctx());
+/** What `notTold` says, in English. */
+export const said = (reasons: { description: string }[] | undefined) => (reasons ?? []).map((r) => r.description).join("; ");
 /** The id of the event in the calendar's file `name`. */
 export const idOf = (name: string) => Buffer.from(`/cal/work/\n/cal/work/${name}.ics`).toString("base64url");
 export const stored = (name: string) => files.get(`/cal/work/${name}.ics`)?.data.replace(/\r\n /g, "");

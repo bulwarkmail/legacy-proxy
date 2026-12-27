@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { participantId } from "../../src/caldav/ical.js";
 import { messagesToGuests } from "../../src/caldav/itip.js";
 import { setPatience } from "../../src/smtp/submit.js";
-import { remembered, wait, connections, ctx, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
+import { remembered, wait, connections, ctx, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, said, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -14,7 +14,7 @@ const BEN = "ben@corp.example";
 const CARA = "cara@other.example";
 const create = (event: Record<string, unknown> = meeting([BEN, CARA])) => set({ create: { n: event } });
 const update = (patch: Record<string, unknown>, asked = true) => set({ update: { [idOf("m1")]: patch } }, asked);
-const refusal = { type: "forbidden", description: expect.any(String) };
+const refusal = { type: "forbidden", description: expect.any(String), reason: expect.any(Object) };
 
 /** An invitation from Olga in ME's calendar. */
 const invited = (more = "", partstat = "NEEDS-ACTION") =>
@@ -206,7 +206,7 @@ describe("a mail that can't be sent", () => {
 
   it("says that the mail server can't be reached, without its address", async () => {
     servers.down = true;
-    expect((await create()).notCreated!.n).toEqual({ type: "forbidden", description: "the mail server for sending can't be reached" });
+    expect((await create()).notCreated!.n).toEqual({ type: "forbidden", description: "the mail server for sending can't be reached", reason: { code: "unreachable", emails: expect.any(Array) } });
     // Nothing went out, so the next try sends.
     servers.down = false;
     expect((await create()).created).toHaveProperty("n");
@@ -230,14 +230,14 @@ describe("a mail that can't be sent", () => {
     breaks();
     const res = await set({ destroy: [idOf("m1")] });
     expect(res.destroyed).toHaveLength(1);
-    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(why));
+    expect(said(res.notTold?.[idOf("m1")])).toContain(why);
     expect(mails).toHaveLength(sent);
   });
 
   it("keeps the meeting while the mail server can't be reached, as nobody could cancel it afterwards", async () => {
     await create();
     servers.down = true;
-    expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toEqual({ [idOf("m1")]: { type: "forbidden", description: "the mail server for sending can't be reached" } });
+    expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toEqual({ [idOf("m1")]: { type: "forbidden", description: "the mail server for sending can't be reached", reason: { code: "unreachable", emails: expect.any(Array) } } });
     expect(files.size).toBe(1);
     expect((await set({ destroy: [idOf("m1")] }, false)).destroyed).toHaveLength(1);
   });
@@ -249,7 +249,7 @@ describe("a mail that can't be sent", () => {
     servers.refuse.set(CARA, "550 Unrouteable address");
     const res = await update(withGuests([BEN]));
     expect(res.updated).toHaveProperty(idOf("m1"));
-    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(CARA));
+    expect(said(res.notTold?.[idOf("m1")])).toContain(CARA);
   });
 
   it("doesn't claim that a message went out when the server took it for nobody", async () => {
@@ -258,7 +258,7 @@ describe("a mail that can't be sent", () => {
     servers.putFails = 503;
     expect((await update(withGuests([]))).notUpdated![idOf("m1")]!.description).not.toContain("went out");
     servers.putFails = null;
-    expect((await update(withGuests([]))).notTold![idOf("m1")]).toContain(BEN);
+    expect(said((await update(withGuests([]))).notTold![idOf("m1")])).toContain(BEN);
   });
 
   it("says so for an answer, which stays as it was", async () => {
@@ -357,7 +357,7 @@ describe("a guest who takes the meeting out of their calendar", () => {
     set();
     const res = await remove();
     expect(res.destroyed).toEqual([idOf("m1")]);
-    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.any(String));
+    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.any(Array));
     expect([mails.length, files.size]).toEqual([0, 0]);
   });
 
@@ -521,7 +521,7 @@ describe("what guests hear of a change", () => {
   });
 
   it("nothing of a meeting that is over, unless it is moved ahead", async () => {
-    const over = "the meeting is over, so nobody was written to";
+    const over = [{ code: "over", description: "the meeting is over, so nobody was written to" }];
     expect(await create(meeting([BEN], { start: "2020-01-04T10:00:00" }))).toMatchObject({ created: { n: {} }, notTold: { n: over } });
     expect(await update({ title: "Notes" })).toMatchObject({ notTold: { [idOf("m1")]: over } });
     expect(await update({ alerts: null })).not.toHaveProperty("notTold");
@@ -538,7 +538,7 @@ describe("a cancellation", () => {
     await set({ create: { n: event } }, false);
     const res = await set({ destroy: [idOf("m1")] });
     expect(res.destroyed).toHaveLength(1);
-    expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(BEN));
+    expect(said(res.notTold?.[idOf("m1")])).toContain(BEN);
     expect(mails).toEqual([]);
   });
 
@@ -711,7 +711,7 @@ it("leaves stored guests alone when the server doesn't answer, also when the pro
   servers.dav = null;
   const res = await update({ start: "2027-01-04T14:00:00", ...withGuests([BEN, CARA]) });
   expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN]]);
-  expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining("didn't say"));
+  expect(said(res.notTold?.[idOf("m1")])).toContain("didn't say");
   expect(stored("m1")).toMatch(/SCHEDULE-AGENT=SERVER[^\r]*:mailto:cara/);
 });
 
@@ -730,7 +730,7 @@ describe("guests who are no people with a mailbox", () => {
 
   it("such as a room are left out of the message and named", async () => {
     const res = await create(meeting([BEN, ROOM]));
-    expect(res).toMatchObject({ created: { n: {} }, notTold: { n: expect.stringContaining(ROOM) } });
+    expect(res).toMatchObject({ created: { n: {} }, notTold: { n: [{ code: "noAddress", emails: [ROOM], description: expect.stringContaining(ROOM) }] } });
     expect((await update({ start: "2027-01-04T14:00:00" })).updated).toHaveProperty(idOf("m1"));
     expect(mails.map((m) => m.to)).toEqual([[BEN], [BEN]]);
   });
