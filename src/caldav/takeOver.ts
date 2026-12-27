@@ -1,11 +1,11 @@
 // An organizer's newer version of a meeting, put over the copy in a guest's
-// calendar (RFC 5546 §3.2.2.3). The calendar data is the organizer's; the
-// guest's own answer, alarms, categories and notes stay.
+// calendar (RFC 5546 §3.2.2.3). The calendar data is the organizer's, its text
+// included; the guest's own answer, alarms and categories stay.
 //
 // Works on the lines of both files rather than on converted events, so that
 // SEQUENCE, DTSTAMP and everything the conversion doesn't know arrive as sent.
 
-import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
+import { fold, type ParsedLine } from "../carddav/vcard.js";
 import { occurrenceKey, prop, rawComponent, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 
 const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
@@ -13,6 +13,15 @@ const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCas
 
 /** RFC 5545 §3.3.8: an INTEGER goes no higher. */
 export const MAX_SEQUENCE = 2 ** 31 - 1;
+
+/** Whether every VEVENT says when it is and which version it is, in numbers that can be compared. */
+export function isUsable(tree: Component[]): boolean {
+  const events = eventsOf(tree);
+  return events.length > 0 && events.every((v) => {
+    const sequence = prop(v, "SEQUENCE")?.value.trim() ?? "0";
+    return /^\d{1,10}$/.test(sequence) && Number(sequence) <= MAX_SEQUENCE && whenOf(v) !== "" && (!prop(v, "RECURRENCE-ID") || occurrenceKey(v, null) !== null);
+  });
+}
 
 /** RFC 5546 §2.1.5: a higher SEQUENCE, or the same one written later. */
 function isNewer(a: Component, b: Component): boolean {
@@ -48,13 +57,6 @@ function merge(sent: Component, kept: Component, mine: Set<string>, asked: boole
   // Invited through a list, or forwarded: the organizer doesn't name them.
   if (me && !mineIn(sent, mine)) props.push({ ...me, params: { ...me.params, PARTSTAT: [answer] } });
 
-  // Notes a guest added to the text stay while the organizer's own is in it.
-  const text = (c: Component) => unescapeValue(prop(c, "DESCRIPTION")?.value ?? "").replace(/\r\n?/g, "\n").trim();
-  if (text(kept) !== text(sent) && text(kept).includes(text(sent))) {
-    const at = props.findIndex((p) => p.name === "DESCRIPTION");
-    if (at >= 0) props.splice(at, 1);
-    props.push(prop(kept, "DESCRIPTION")!);
-  }
   props.push(...kept.props.filter((p) => OWN.has(p.name) || (p.name.startsWith("X-") && !names.has(p.name) && !ORGANIZERS_X.test(p.name))));
   props.push({ name: "LAST-MODIFIED", params: {}, value: new Date().toISOString().replace(/[-:]|\.\d{3}/g, "") });
   return {
@@ -66,17 +68,19 @@ function merge(sent: Component, kept: Component, mine: Set<string>, asked: boole
 
 /**
  * The stored file `stored` with what is newer in `sent`, a REQUEST from its
- * organizer for the same UID; null when nothing in it is. `mine` holds the
- * guest's addresses in lower case.
+ * organizer for the same UID; `current` when nothing in it is, `otherDays`
+ * when the calendar holds single days of a series and what was sent is about
+ * the series or another day. `mine` holds the guest's addresses in lower case.
  */
-export function takeOver(stored: Component[], sent: Component[], mine: Set<string>): string | null {
+export function takeOver(stored: Component[], sent: Component[], mine: Set<string>): { ics: string } | "current" | "otherDays" {
   const have = eventsOf(stored);
   const master = have.find((v) => !prop(v, "RECURRENCE-ID"));
-  const zone = master ? zoneOfStart(master) : null;
+  const zone = master ? zoneOfStart(master) : have[0] ? zoneOfStart(have[0], "RECURRENCE-ID") : null;
   const keyOf = (v: Component) => occurrenceKey(v, zone);
   const byKey = new Map(have.map((v) => [keyOf(v), v]));
   const came = eventsOf(sent);
   const newMaster = came.find((v) => !prop(v, "RECURRENCE-ID"));
+  if (!master && (newMaster || !came.some((v) => byKey.has(keyOf(v))))) return "otherDays";
   const takesMaster = !!newMaster && !!master && isNewer(newMaster, master);
   const sameTimes = !takesMaster || whenOf(newMaster) === whenOf(master!);
 
@@ -111,7 +115,7 @@ export function takeOver(stored: Component[], sent: Component[], mine: Set<strin
     out.set(key, merge(v, base, mine, whenOf(v) !== usual));
     changed = true;
   }
-  if (!changed) return null;
+  if (!changed) return "current";
 
   for (const [key, v] of byKey) {
     if (key === null || out.has(key)) continue;
@@ -132,7 +136,7 @@ export function takeOver(stored: Component[], sent: Component[], mine: Set<strin
   const nameOf = (z: Component) => prop(z, "TZID")?.value.trim();
   const zones = new Map([...children(stored, "VTIMEZONE"), ...children(sent, "VTIMEZONE")].map((z) => [nameOf(z), z]));
   const calendarLines = (stored.find((c) => c.type === "VCALENDAR")?.props ?? []).filter((p) => p.name.startsWith("X-"));
-  return rawComponent({
+  const ics = rawComponent({
     type: "VCALENDAR",
     props: [
       { name: "VERSION", params: {}, value: "2.0" },
@@ -142,4 +146,5 @@ export function takeOver(stored: Component[], sent: Component[], mine: Set<strin
     ],
     children: [...zones.values(), ...out.values()],
   }).map((l) => fold(l.replace(/[\r\n]+/g, " "))).join("\r\n") + "\r\n";
+  return { ics };
 }

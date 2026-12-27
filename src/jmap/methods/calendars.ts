@@ -21,9 +21,9 @@ import { everybody, organizerOf, type ItipPlan, type StoredEvent } from "../../c
 import { accountTurns } from "../../sieve/turns.js";
 import { deliver, earlierTry, fileInSent, isMine, listed, planFor, withoutAddresses, type Delivery, type SchedulingCtx } from "./scheduling.js";
 import { sameMailbox } from "./submission.js";
-import { fromHeaderOf, readBlob } from "../blobs.js";
-import { headerValues, isPlainAddress, parseAddressList } from "../../mapping/buildMime.js";
-import { MAX_SEQUENCE, takeOver } from "../../caldav/takeOver.js";
+import { mailHeadersOf, readBlob } from "../blobs.js";
+import { isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
+import { isUsable, MAX_SEQUENCE, takeOver } from "../../caldav/takeOver.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 
 export interface CalendarCtx {
@@ -1201,73 +1201,95 @@ export async function calendarEventParse(
  * - `updated`: the stored event has the organizer's version now; with
  *   `onlyCheck`, `newer`: it would.
  * - `current`: the calendar holds this version or a later one.
+ * - `otherDays`: the calendar holds single days of the series only, and the
+ *   mail is about the series or another day.
  * - `notFound`: no event with this UID in the calendars.
  * - `notFromOrganizer`: the mail isn't from the organizer of the stored event.
- * - `notAnUpdate`: the part is no invitation to one meeting, or to one the
- *   user organizes.
+ * - `notAnUpdate`: the part is no invitation to one meeting, or can't be
+ *   compared, or the meeting is the user's own.
  */
-type TakeOverOutcome = "updated" | "newer" | "current" | "notFound" | "notFromOrganizer" | "notAnUpdate";
+type TakeOverOutcome = "updated" | "newer" | "current" | "otherDays" | "notFound" | "notFromOrganizer" | "notAnUpdate";
+// Of several copies with one UID, the answer that says most.
+const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current", "notAnUpdate", "notFromOrganizer", "notFound"];
+
+interface TakeOverResponse {
+  accountId: string;
+  outcome: TakeOverOutcome;
+  /** The events the outcome is about. */
+  ids: string[];
+  /** The sender the mail names, null when it doesn't name one address. */
+  from: string | null;
+  /**
+   * The mail's From, Received and Authentication-Results fields in their
+   * order, as they are in it: the client judges by them whether the mail
+   * server vouches for `from`.
+   */
+  headers: { name: string; value: string }[];
+}
 
 /**
- * Puts the version of a meeting that a mail carries over the copy in the
- * calendar. `blobId` is the mail's calendar part, as for CalendarEvent/parse;
+ * Puts the version of a meeting that a mail carries over the copies in the
+ * calendars. `blobId` is the mail's calendar part, as for CalendarEvent/parse;
  * an upload is refused, as nobody sent it. Only the organizer of the *stored*
  * event can change it: the mail has to be from their address, or from the one
  * the stored event names as sending for them. The organizer named in the file
  * is the sender's own text.
  *
- * From is what the mail says. Whether the mail server vouches for it
- * (Authentication-Results) is for the client to judge, which knows the servers
- * to believe, and to call this on the user's word only.
+ * From is what the mail says. Whether the mail server vouches for it is for
+ * the client to judge, which knows the servers to believe, and to call this
+ * without `onlyCheck` on the user's word only.
  */
 export async function calendarEventTakeOver(
   args: { accountId: string; blobId: string; onlyCheck?: boolean },
   ctx: CalendarCtx & { store: Store; pool: ImapPool },
-): Promise<{ accountId: string; outcome: TakeOverOutcome; id: string | null }> {
+): Promise<TakeOverResponse> {
   checkAccount(args.accountId, ctx);
-  const answer = (outcome: TakeOverOutcome, id: string | null = null) => ({ accountId: args.accountId, outcome, id });
   if (typeof args.blobId !== "string" || !args.blobId.startsWith("P")) throw invalidArguments("blobId must be a part of a mail");
   const blob = await readBlob(args.blobId, ctx, MAX_PARSE_BYTES);
   if (!blob) throw new JmapError("blobNotFound", "no such mail part");
+  const raw = await mailHeadersOf(args.blobId, ["from", "received", "authentication-results"], ctx);
+  const headers = (raw && readHeaderBlock(raw)) || [];
+  const from = headers.filter((h) => h.name === "from").flatMap((h) => parseAddressList(h.value));
+  const sender = from.length === 1 && from[0]!.address && isPlainAddress(from[0]!.address) ? from[0]!.address : null;
+  const answer = (outcome: TakeOverOutcome, ids: string[] = []): TakeOverResponse => ({
+    accountId: args.accountId, outcome, ids, from: sender, headers: headers.map(({ name, value }) => ({ name, value: value.trim() })),
+  });
+
   const text = blob.body.toString("utf8");
   if (blob.body.length > MAX_PARSE_BYTES || hasMoreEntriesThan(text, MAX_INVITATION_ENTRIES)) return answer("notAnUpdate");
   const sent = await icalToEventsInSlices(text);
+  const sentTree = await componentsInSlices(text);
   const uid = sent[0]?.uid;
   const named = sent[0] && organizerOf(sent[0]);
-  if (!uid || !named || sent.some((e) => e.method !== "request" || e.uid !== uid || !sameMailbox(organizerOf(e)?.email ?? "", named.email))) {
+  if (!uid || !named || !isUsable(sentTree) || sent.some((e) => e.method !== "request" || e.uid !== uid || !sameMailbox(organizerOf(e)?.email ?? "", named.email))) {
     return answer("notAnUpdate");
   }
-
-  const header = await fromHeaderOf(args.blobId, ctx);
-  const from = header ? headerValues(header, "from").flatMap(parseAddressList) : [];
-  const sender = from.length === 1 ? from[0]!.address : null;
-  if (!sender || !isPlainAddress(sender)) return answer("notFromOrganizer");
+  if (!sender) return answer("notFromOrganizer");
 
   const client = makeClient(ctx);
   const scheduling = new Scheduling(client, ctx, false);
   const { ids } = await queryAll(ctx, { uid: String(uid) });
-  if (ids.length === 0) return answer("notFound");
-  let outcome = answer("notFromOrganizer");
+  const found = new Map<TakeOverOutcome, string[]>();
   for (const id of ids) {
     const parts = splitEventId(id)!;
-    const done = await eventTurn(`${ctx.account.id}\n${parts.href}`, async () => {
+    const outcome = await eventTurn(`${ctx.account.id}\n${parts.href}`, async (): Promise<TakeOverOutcome> => {
       const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
       const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
       const organizer = event && organizerOf(event);
-      if (!res || !event || !organizer) return null;
+      if (!res || !event || !organizer) return "notFromOrganizer";
       const sentBy = Object.values((event.participants ?? {}) as Record<string, { roles?: { owner?: boolean }; sentBy?: string }>).find((p) => p.roles?.owner)?.sentBy;
-      if (!sameMailbox(organizer.email, named.email) || ![organizer.email, ...(sentBy ? [sentBy] : [])].some((a) => sameMailbox(a, sender))) return null;
-      if (await scheduling.isOwn(organizer.email)) return answer("notAnUpdate", id);
+      if (!sameMailbox(organizer.email, named.email) || ![organizer.email, ...(sentBy ? [sentBy] : [])].some((a) => sameMailbox(a, sender))) return "notFromOrganizer";
+      if (await scheduling.isOwn(organizer.email)) return "notAnUpdate";
       const mine = new Set<string>();
       for (const p of everybody(event)) if (p.attendee && (await scheduling.isOwn(p.email))) mine.add(p.email.toLowerCase());
-      const ics = takeOver(await componentsInSlices(res.data), await componentsInSlices(text), mine);
-      if (ics === null) return answer("current", id);
-      if (args.onlyCheck) return answer("newer", id);
-      await client.putEvent(parts.href, ics, res.etag, { overwrite: true, noReply: true });
-      return answer("updated", id);
+      const result = takeOver(await componentsInSlices(res.data), sentTree, mine);
+      if (typeof result === "string") return result;
+      if (args.onlyCheck) return "newer";
+      await client.putEvent(parts.href, result.ics, res.etag, { overwrite: true, noReply: true });
+      return "updated";
     });
-    if (done) outcome = done;
-    if (done && done.outcome !== "notAnUpdate") break;
+    found.set(outcome, [...(found.get(outcome) ?? []), id]);
   }
-  return outcome;
+  const outcome = OUTCOMES.find((o) => found.has(o)) ?? "notFound";
+  return answer(outcome, found.get(outcome));
 }

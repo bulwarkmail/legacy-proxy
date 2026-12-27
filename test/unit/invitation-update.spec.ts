@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import { calendarEventParse, calendarEventSet, calendarEventTakeOver } from "../../src/jmap/methods/calendars.js";
-import { account, ctx, inbox, keep, mailPart, mails, ME, puts, store, stored, useInvitationHarness } from "./invitation-harness.js";
+import { account, ctx, idOf, inbox, keep, mailPart, mails, ME, puts, set, store, stored, useInvitationHarness } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -14,16 +14,17 @@ const file = (method: string | null, ...events: string[][]) =>
 const people = (partstat: string, organizer = OLGA) => [`ORGANIZER;CN=Olga:mailto:${organizer}`, `ATTENDEE;PARTSTAT=${partstat};RSVP=TRUE:mailto:${ME}`, "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ben@corp.example"];
 const at = (hour: string) => [`DTSTART:20270104T${hour}0000Z`, `DTEND:20270104T${hour}3000Z`];
 const version = (sequence: number, stamp = "20261201T080000Z") => [`SEQUENCE:${sequence}`, `DTSTAMP:${stamp}`];
-/** The copy in the calendar: accepted, with an alarm, a category and a note of the guest's own. */
+/** The copy in the calendar: accepted, with an alarm and a category of the guest's own. */
 const copy = (more: string[] = []) => file(null, [
-  ...version(1), ...at("09"), "SUMMARY:Review", "DESCRIPTION:Agenda\\n\\nMy note: bring the plan", ...people("ACCEPTED"), "CATEGORIES:blue", ...more,
+  ...version(1), ...at("09"), "SUMMARY:Review", "DESCRIPTION:Agenda\\nDial in: 555-0100", ...people("ACCEPTED"), "CATEGORIES:blue", ...more,
   "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT10M", "END:VALARM",
 ]);
 
-const open = async (ics: string, from = `Olga <${OLGA}>`, onlyCheck = false) => {
+const result = (ics: string, from = `Olga <${OLGA}>`, onlyCheck = false) => {
   Object.assign(inbox, { ics, from });
-  return (await calendarEventTakeOver({ accountId: String(account.id), blobId: mailPart(), onlyCheck }, ctx())).outcome;
+  return calendarEventTakeOver({ accountId: String(account.id), blobId: mailPart(), onlyCheck }, ctx());
 };
+const open = async (...args: Parameters<typeof result>) => (await result(...args)).outcome;
 const moved = (sequence = 2, stamp?: string, organizer?: string) => file("REQUEST", [...version(sequence, stamp), ...at("14"), "SUMMARY:Review", "DESCRIPTION:Agenda", ...people("NEEDS-ACTION", organizer)]);
 
 describe("from the organizer", () => {
@@ -35,7 +36,9 @@ describe("from the organizer", () => {
     const ics = stored("m1")!;
     expect(ics).toContain("DTSTART:20270104T140000Z");
     expect(ics).toMatch(new RegExp(`ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${ME}`));
-    for (const own of ["TRIGGER:-PT10M", "CATEGORIES:blue", "My note: bring the plan"]) expect(ics).toContain(own);
+    for (const own of ["TRIGGER:-PT10M", "CATEGORIES:blue"]) expect(ics).toContain(own);
+    // The organizer's text, also when they took something out of it.
+    expect(ics).toMatch(/DESCRIPTION:Agenda\r\n/);
     expect(ics).toMatch(/SEQUENCE:2[\s\S]*DTSTAMP:20261201T080000Z/);
     expect(ics).not.toContain("METHOD");
     // The server is asked not to answer the organizer by itself.
@@ -76,6 +79,68 @@ describe("from the organizer", () => {
   });
 });
 
+describe("what the calendar holds", () => {
+  const day = (d: string, hour: string, sequence = 2) => [...version(sequence), `RECURRENCE-ID:202701${d}T090000Z`, `DTSTART:202701${d}T${hour}0000Z`, `DTEND:202701${d}T${hour}3000Z`, "SUMMARY:Review", ...people("ACCEPTED")];
+
+  it("may be single days: another day, or the series, isn't there", async () => {
+    keep("m1", file(null, day("11", "09", 1)));
+    expect(await open(file("REQUEST", day("18", "09")))).toBe("otherDays");
+    expect(await open(moved())).toBe("otherDays");
+    expect(await open(file("REQUEST", day("11", "09", 1)))).toBe("current");
+    expect(puts).toHaveLength(0);
+    expect(await open(file("REQUEST", day("11", "15").map((l) => l.replace("RECURRENCE-ID:20270111T090000Z", "RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000"))))).toBe("updated");
+    expect(stored("m1")).toContain("DTSTART:20270111T150000Z");
+  });
+
+  it("may be several copies, which all get the new version", async () => {
+    keep("m1", copy().replace("SEQUENCE:1", "SEQUENCE:2"));
+    keep("m1-copy", copy());
+    expect(await result(moved())).toMatchObject({ outcome: "updated", ids: [idOf("m1-copy")] });
+    expect(await result(moved(3))).toMatchObject({ outcome: "updated", ids: [idOf("m1"), idOf("m1-copy")] });
+  });
+
+  it("stays comparable when a guest who was invited through a list changes it", async () => {
+    keep("m1", copy().replace(`mailto:${ME}`, "mailto:team@corp.example"));
+    await set({ update: { [idOf("m1")]: { alerts: null, title: "My review" } } });
+    expect(stored("m1")).toMatch(/DTSTAMP:20261201T080000Z[\s\S]*SEQUENCE:1/);
+    expect(await open(moved())).toBe("updated");
+  });
+
+  it("loses the days changed before when the series moves", async () => {
+    keep("m1", copy(["RRULE:FREQ=WEEKLY;COUNT=4"]).replace("END:VCALENDAR", [...[["11", "15"], ["18", "09"]].flatMap(([d, hour]) => ["BEGIN:VEVENT", "UID:m1", ...day(d!, hour!, 1), "DESCRIPTION:Agenda\\nDial in: 555-0100", "END:VEVENT"]), "END:VCALENDAR"].join("\r\n")));
+    expect(await open(file("REQUEST", [...version(2), ...at("10"), "RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Review", ...people("NEEDS-ACTION")]))).toBe("updated");
+    expect(stored("m1")!.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+  });
+});
+
+it("hands back what the mail says of its sender, without judging it", async () => {
+  keep("m1", copy());
+  inbox.more = "Received: from a by b\r\nAuthentication-Results: mx.corp.example;\r\n dmarc=fail\r\n";
+  expect(await result(moved(), undefined, true)).toMatchObject({
+    outcome: "newer",
+    from: OLGA,
+    headers: [
+      { name: "received", value: "from a by b" },
+      { name: "authentication-results", value: "mx.corp.example; dmarc=fail" },
+      { name: "from", value: `Olga <${OLGA}>` },
+    ],
+  });
+  inbox.more = "";
+});
+
+describe("a file that can't be compared", () => {
+  it.each([
+    ["has no start", moved().replace(/DTSTART.*\r\n/, "")],
+    ["has a SEQUENCE no program can go past", moved(2 ** 31)],
+    ["has more lines than an invitation", moved().replace("END:VEVENT", `${"COMMENT:x\r\n".repeat(20_001)}END:VEVENT`)],
+    ["is larger than an invitation", moved().replace("END:VEVENT", `COMMENT:${"x".repeat(10 * 1024 * 1024)}\r\nEND:VEVENT`)],
+  ])("changes nothing when it %s", async (_what, ics) => {
+    keep("m1", copy());
+    expect(await open(ics)).toBe("notAnUpdate");
+    expect(puts).toHaveLength(0);
+  });
+});
+
 describe("from anybody else", () => {
   it.each([
     ["another sender", `Olga <eve@evil.example>`, moved()],
@@ -100,15 +165,29 @@ describe("from anybody else", () => {
   });
 });
 
-it("keeps the organizer's version when an invitation is added without it", async () => {
-  Object.assign(inbox, { ics: moved(4, "20261205T080000Z") });
-  const blobId = mailPart();
-  const { parsed } = await calendarEventParse({ accountId: String(account.id), blobIds: [blobId] }, { account, store, pool: ctx().pool });
-  const [invitation] = parsed[blobId]!;
-  expect(invitation).toMatchObject({ method: "request", sequence: 4, updated: "2026-12-05T08:00:00Z" });
+describe("an invitation added without its version", () => {
+  const parse = async (ics: string) => {
+    inbox.ics = ics;
+    const blobId = mailPart();
+    return (await calendarEventParse({ accountId: String(account.id), blobIds: [blobId] }, { account, store, pool: ctx().pool })).parsed[blobId]![0]!;
+  };
   // What the webmail adds: the invitation without its SEQUENCE and time.
-  const { uid, title, start, duration, timeZone, participants } = invitation!;
-  await calendarEventSet({ accountId: String(account.id), create: { n: { uid, title, start, duration, timeZone, participants } } }, ctx());
-  expect(stored("m1")).toMatch(/DTSTAMP:20261205T080000Z[\s\S]*SEQUENCE:4/);
-  expect(await open(moved(4, "20261205T080000Z"))).toBe("current");
+  const add = ({ uid, title, start, duration, timeZone, participants }: Record<string, unknown>) =>
+    calendarEventSet({ accountId: String(account.id), create: { n: { uid, title, start, duration, timeZone, participants } } }, ctx());
+
+  it("gets the organizer's", async () => {
+    const invitation = await parse(moved(4, "20261205T080000Z"));
+    expect(invitation).toMatchObject({ method: "request", sequence: 4, updated: "2026-12-05T08:00:00Z" });
+    await add(invitation);
+    expect(stored("m1")).toMatch(/DTSTAMP:20261205T080000Z[\s\S]*SEQUENCE:4/);
+    expect(await open(moved(4, "20261205T080000Z"))).toBe("current");
+  });
+
+  it("isn't given one by another file with its UID", async () => {
+    const invitation = await parse(moved(1));
+    await parse(moved(0).replace("SUMMARY:Review", "SUMMARY:Other"));
+    await parse(moved(800));
+    await add(invitation);
+    expect(stored("m1")).toContain("SEQUENCE:1\r\n");
+  });
 });

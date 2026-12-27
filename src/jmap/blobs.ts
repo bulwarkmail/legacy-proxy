@@ -54,14 +54,14 @@ function locate(blobId: string, ctx: { account: AccountRow; store: Store }) {
   return mbox ? { part, email, mbox } : null;
 }
 
-/** The From header of the mail a part belongs to, as its lines were; null when there is no such mail. */
-export async function fromHeaderOf(blobId: string, ctx: { account: AccountRow; store: Store; pool: ImapPool }): Promise<Buffer | null> {
+/** These header fields of the mail a part belongs to, as its lines were and in their order; null when there is no such mail. */
+export async function mailHeadersOf(blobId: string, names: string[], ctx: { account: AccountRow; store: Store; pool: ImapPool }): Promise<Buffer | null> {
   const at = locate(blobId, ctx);
   if (!at) return null;
   return ctx.pool.withConnection(ctx.account, "interactive", (client) =>
     withMailbox(client, at.mbox.name, async () => {
       if (!isFolderOf(client, at.email.uidvalidity)) return null;
-      const msg = await client.fetchOne(`${at.email.uid}`, { uid: true, headers: ["from"] }, { uid: true });
+      const msg = await client.fetchOne(`${at.email.uid}`, { uid: true, headers: names }, { uid: true });
       return msg && msg.headers ? msg.headers : null;
     }),
   );
