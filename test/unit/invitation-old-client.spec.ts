@@ -174,7 +174,7 @@ describe("a change with several messages", () => {
     const why = said((await change()).notTold![idOf("m1")]);
     expect(reached()).toHaveLength(1);
     for (const email of [BEN, CARA, DORA].filter((e) => !reached().includes(e))) expect(why).toContain(email);
-    expect(why).toContain("wait 15 minutes");
+    expect(why).toContain("may not have got it");
   });
 
   it("ends after a while when the mail server takes long to refuse everybody", async () => {
