@@ -103,9 +103,28 @@ describe("while the mail server can't be reached, an old webmail", () => {
     // The first of the two requests ends the series, the second creates the rest.
     expect((await update({ recurrenceRule: { frequency: "weekly", until: "2027-01-17T23:59:59" } })).updated).toHaveProperty(idOf("m1"));
     expect((await create(meeting([BEN, CARA], { ...weekly, uid: "m2", start: "2027-01-18T10:00:00" }))).created).toHaveProperty("new-event");
-    // A minute later a new series is the editor's again.
+    // Only that one event is the rest: the next is the editor's again.
+    expect((await create(meeting([BEN, CARA], { uid: "m3", title: "Lunch" }))).notCreated).toHaveProperty("new-event");
+    // And so is one a minute later.
+    await update({ recurrenceRule: { frequency: "weekly", until: "2027-01-10T23:59:59" } });
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 61_000 });
     expect((await create(meeting([BEN, CARA], { ...weekly, uid: "m3", title: "Lunch" }))).notCreated).toHaveProperty("new-event");
+  });
+
+  it("can end a series and go on with an event that doesn't repeat", async () => {
+    await create(meeting([BEN, CARA], weekly));
+    await update({ recurrenceRule: { frequency: "weekly", until: "2027-01-17T23:59:59" } });
+    servers.refuse.set(CARA, "550 no such user");
+    const { created, notTold } = await create(meeting([BEN, CARA], { uid: "m2", start: "2027-01-18T10:00:00" }));
+    expect(created).toHaveProperty("new-event");
+    expect(notTold!["new-event"]).toContain(CARA);
+  });
+
+  it("can change a day of a series that is stored without the series", async () => {
+    await create();
+    keep("m1", stored("m1")!.replace("BEGIN:VEVENT", "BEGIN:VEVENT\r\nRECURRENCE-ID;TZID=Europe/Berlin:20270104T100000"));
+    servers.down = true;
+    expect((await edit({ title: "Budget" })).updated).toHaveProperty(idOf("m1"));
   });
 
   it("isn't kept waiting for each of several messages", async () => {
@@ -133,6 +152,39 @@ it("a moved event reaches the guests whose address is right, and the others are 
   expect(mails.at(-1)!.to).toEqual([BEN, CARA, "dora@corp.example"]);
 });
 
+describe("a change with several messages", () => {
+  const DORA = "dora@corp.example";
+  // An update for Ben, an invitation for Dora and a cancellation for Cara.
+  const change = () => update({ start: "2027-01-04T15:00:00", ...withGuests([BEN, DORA]) });
+  const reached = () => mails.slice(1).flatMap((m) => m.to).sort();
+  beforeEach(async () => {
+    await create();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    servers.late = 5200;
+  });
+
+  it("goes on after a guest the mail server took long to refuse", async () => {
+    servers.refuse.set(BEN, "451 try later");
+    expect((await change()).notTold![idOf("m1")]).toContain(BEN);
+    expect(reached()).toEqual([CARA, DORA]);
+  });
+
+  it("ends with the one the mail server took long not to confirm, and names the others", async () => {
+    servers.hangUp = true;
+    const why = (await change()).notTold![idOf("m1")]!;
+    expect(reached()).toHaveLength(1);
+    for (const email of [BEN, CARA, DORA].filter((e) => !reached().includes(e))) expect(why).toContain(email);
+    expect(why).toContain("wait 15 minutes");
+  });
+
+  it("goes on when that is known at once", async () => {
+    servers.late = 0;
+    servers.hangUp = true;
+    await change();
+    expect(reached()).toEqual([BEN, CARA, DORA]);
+  });
+});
+
 it("a change nobody can be told of for another reason is saved too", async () => {
   // The calendar server doesn't say whether it sends invitations.
   await create();
@@ -154,6 +206,42 @@ it("sends a moved event once, when the answer to it was lost", async () => {
   servers.putFails = null;
   expect((await drag()).updated).toHaveProperty(idOf("m1"));
   expect(mails).toHaveLength(2);
+});
+
+describe("a moved event that isn't saved and is moved again", () => {
+  const fail = async () => {
+    servers.putFails = 503;
+    const res = await drag();
+    servers.putFails = null;
+    return res.notUpdated![idOf("m1")]!.description;
+  };
+  beforeEach(() => create());
+
+  it("reaches the guests when the mail server took it for none of them before", async () => {
+    for (const who of [BEN, CARA]) servers.refuse.set(who, "451 try later");
+    expect(await fail()).not.toContain("went out");
+    servers.refuse.clear();
+    expect(await drag()).not.toHaveProperty("notTold");
+    expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN, CARA]]);
+  });
+
+  it("names those who were left out once more", async () => {
+    servers.refuse.set(CARA, "451 try later");
+    expect(await fail()).toContain("went out");
+    expect(await fail()).toContain("went out");
+    expect((await drag()).notTold![idOf("m1")]).toContain(CARA);
+    expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN]]);
+  });
+
+  it("reaches them once, however often it isn't saved", async () => {
+    servers.refuse.set(CARA, "451 try later");
+    await fail();
+    servers.refuse.clear();
+    await fail();
+    await fail();
+    expect(await drag()).not.toHaveProperty("notTold");
+    expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN], [CARA]]);
+  });
 });
 
 it("leaves the messages to a calendar server that sends them itself, whatever the mail server does", async () => {

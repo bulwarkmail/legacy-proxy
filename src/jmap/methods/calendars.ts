@@ -753,8 +753,9 @@ const ruleOf = (ev: Record<string, unknown>) => (ev.recurrenceRule ?? null) as {
 
 /**
  * "This and all following" is two requests: the series is ended, and the rest
- * created as a new event. Refused, the second would have the first undone. By
- * account, until when a new series is taken for that rest.
+ * created as a new event, which may no longer repeat. Refused, the second
+ * would have the first undone. By account, until when the next new event is
+ * taken for that rest.
  */
 const endedSeries = new Map<number, number>();
 const REST_FOLLOWS_MS = 60_000;
@@ -997,8 +998,11 @@ export async function calendarEventSet(
         sequence: Number(ev.sequence) || 0,
         created: typeof ev.created === "string" && !Number.isNaN(Date.parse(ev.created)) ? ev.created : new Date().toISOString(),
       };
-      const isRest = ruleOf(event) !== null && (endedSeries.get(ctx.account.id) ?? 0) > Date.now();
-      const savesAnyway = isOldClient && (!isEditorCreate(cid) || isRest);
+      let savesAnyway = isOldClient;
+      if (isOldClient && isEditorCreate(cid)) {
+        savesAnyway = (endedSeries.get(ctx.account.id) ?? 0) > Date.now();
+        endedSeries.delete(ctx.account.id);
+      }
       const guestCopy = await scheduling.isGuestCopy(event);
       if (guestCopy && ev.sequence === undefined && ctx.store) Object.assign(event, versionRead(event, { account: ctx.account, store: ctx.store }));
       // Guests who were told that a meeting is off take an invitation with its UID only when it is newer.
