@@ -362,7 +362,11 @@ async function rebuildThreadIndex(
       if (m.totalEmails === 0 && (scan?.messages ?? 0) === 0) continue;
       // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
-      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) continue;
+      if (!wantFlags && live && scan && sameAsLastScan(live, scan)) {
+        // The server has just told its status, so it's there.
+        unread = 0;
+        continue;
+      }
       const scanFolder = async (client: ImapFlow): Promise<true> => {
         await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
         if (wantFlags) {

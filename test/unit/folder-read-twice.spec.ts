@@ -192,6 +192,20 @@ describe("the thread index", () => {
     expect((await buildThreadIndex(broken.ctx, { withFlags: true })).flagsByEmail.size).toBe(1);
   });
 
+  it("still does without them once the folders between are read and unchanged", async () => {
+    const always = (): Trouble[] => Array<Trouble>(6).fill("ends");
+    const { ctx } = server({ INBOX: always(), Lists: always(), Archive: always() });
+    for (let i = 0; i < 3; i++) {
+      expect((await buildThreadIndex(ctx)).byEmail.size).toBe(2);
+      store.bumpState(account.id, "email");
+    }
+  });
+
+  it("doesn't take a folder the server won't open for one that was read", async () => {
+    const { ctx } = server({ INBOX: ["ends", "ends"], Bills: ["open", "open"], Lists: ["ends", "ends"], Work: ["open", "open"], Archive: ["ends", "ends"] });
+    await expect(buildThreadIndex(ctx)).rejects.toMatchObject(unavailable);
+  });
+
   it("fails when several folders in a row do, or when a filter needs the flags of all", async () => {
     const twice: Trouble[] = ["ends", "ends"];
     const several = server({ INBOX: [...twice], Bills: [...twice], Lists: [...twice] });
