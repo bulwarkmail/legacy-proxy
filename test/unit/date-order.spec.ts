@@ -211,6 +211,25 @@ describe("a server that sorts", () => {
     expect(f.numbers(again.ids)).toEqual([...down(20), 101]);
   });
 
+  it("doesn't move the state again and again when it refuses to sort only what a filter matches", async () => {
+    vi.useFakeTimers();
+    const f = inbox(20, SERVERS[0]![1]);
+    f.add("INBOX", "<101@test>", at(-1));
+    await f.list({}, f.pooled);
+    const { exec } = f.ctx.client as unknown as { exec: (...a: unknown[]) => Promise<unknown> };
+    (f.ctx.client as unknown as { exec: unknown }).exec = async (...a: unknown[]) => {
+      if (JSON.stringify(a[1]).includes("UNSEEN")) throw new Error("Command failed");
+      return exec(...a);
+    };
+    const unread = () => f.query({ filter: { inMailbox: f.box, notKeyword: "$seen" } }, f.pooled);
+    f.bump();
+    const { queryState } = await unread();
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect((await unread()).queryState).toBe(queryState);
+    }
+  });
+
   it("is asked for the dates when it refuses after a restart and the folder was out of order", async () => {
     const f = inbox(INLINE_DATES + 1, SERVERS[0]![1]);
     f.add("INBOX", "<9999@test>", at(-1));
@@ -356,7 +375,7 @@ describe("reading a large folder in the background", () => {
       expect(f.calls).toContain("UID SORT RETURN");
       expect(state()).toBe(before);
       if (ends) answered();
-      // One that begins now has the right list.
+      // One that begins now isn't waited for.
       const later = requestBegins(f.ctx.account.id);
       await vi.advanceTimersByTimeAsync(ends ? 500 : 2000);
       expect(state()).toBe(before + 1);

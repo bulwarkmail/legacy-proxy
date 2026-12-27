@@ -123,7 +123,8 @@ export async function uidsByDate(
     const last = orders.get(folder);
     if (!known.mixed || last) {
       // What came since may be old mail that was moved in: that shows when the server sorts again.
-      learnLater(folder, ctx, Math.max(0, (refusals.get(ctx.account.id)?.until ?? 0) - Date.now()));
+      // Not after a filtered list: when only its sort is refused, the state would move again and again.
+      if (isWhole) learnLater(folder, ctx, Math.max(0, (refusals.get(ctx.account.id)?.until ?? 0) - Date.now()));
       return known.mixed && last ? lastOrder(last, uids) : uids;
     }
   }
