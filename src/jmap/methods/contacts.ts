@@ -17,7 +17,7 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { Buffer } from "node:buffer";
 import { CardDavClient, davOptions, CardDavConflict, canWriteContent, withoutTrailingSlashes, type AddressBookInfo, type VCardResource } from "../../carddav/client.js";
 import { normalizeHref } from "../../caldav/client.js";
-import { parseVCards, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
+import { parseVCards, settleAddresses, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
 import type { AccountRow } from "../../state/store.js";
@@ -526,6 +526,7 @@ export async function contactCardSet(
         (out.notCreated ??= {})[tempId] = createUnstored;
         continue;
       }
+      settleAddresses(input, null);
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
       const card: JsContact = { ...(input as Partial<JsContact>), uid };
       const vcard = serializeVCard(card);
@@ -586,8 +587,10 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = setError("invalidProperties", `immutable: ${bad.join(", ")}`, bad);
         continue;
       }
+      const before = structuredClone(current);
       const draft = current as unknown as Record<string, unknown>;
       applyPatch(draft, cleaned);
+      settleAddresses(draft, before);
       const updateUnstored = unstored(draft);
       if (updateUnstored) {
         (out.notUpdated ??= {})[id] = updateUnstored;

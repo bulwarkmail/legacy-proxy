@@ -175,7 +175,9 @@ export function parseLine(line: string, keepCase = false): ParsedLine | null {
     }
     const k = seg.slice(0, eq).toUpperCase();
     const v = seg.slice(eq + 1);
-    const values = splitUnquoted(v, ",").map((x) => (keepCase ? stripQuotes(x) : stripQuotes(x).toUpperCase()));
+    let values = splitUnquoted(v, ",").map((x) => (keepCase ? stripQuotes(x) : stripQuotes(x).toUpperCase()));
+    // RFC 6350 writes several types in one pair of quotes: TYPE="voice,home".
+    if (k === "TYPE") values = values.flatMap((x) => x.split(","));
     const list = (params[k] ??= []);
     for (const x of values) list.push(x);
   }
@@ -659,25 +661,27 @@ function toJsContact(props: ParsedLine[]): JsContact {
         break;
       }
       case "BDAY": {
-        c.anniversaries = c.anniversaries ?? {};
-        c.anniversaries["b1"] = { kind: "birth", date: unescapeValue(p.value) };
+        const date = readDate(p);
+        if (date) (c.anniversaries ??= {})["b1"] = { kind: "birth", date };
         break;
       }
       case "ANNIVERSARY": {
         const id = `w${++weddingIdxByCount.i}`;
         const other = p.params["X-KIND"]?.[0]?.toLowerCase() === "other";
-        c.anniversaries = c.anniversaries ?? {};
-        c.anniversaries[id] = { kind: other ? "other" : "wedding", date: unescapeValue(p.value) };
+        const date = readDate(p);
+        if (date) (c.anniversaries ??= {})[id] = { kind: other ? "other" : "wedding", date };
         break;
       }
       case "DEATHDATE": {
-        c.anniversaries = c.anniversaries ?? {};
-        c.anniversaries["d1"] = { kind: "death", date: unescapeValue(p.value) };
+        const date = readDate(p);
+        if (date) (c.anniversaries ??= {})["d1"] = { kind: "death", date };
         break;
       }
-      case "REV":
-        c.updated = unescapeValue(p.value);
+      case "REV": {
+        const updated = readTime(p.value);
+        if (updated) c.updated = updated;
         break;
+      }
       case "PRODID":
         c.prodId = unescapeValue(p.value);
         break;
@@ -1127,6 +1131,34 @@ function prefParam(pref?: number): string[] | undefined {
   return [String(v)];
 }
 
+const STREET_KINDS = ["name", "street", "number", "block", "direction", "landmark"];
+const PLAIN_FIELDS = ["street", "locality", "region", "postcode", "country"] as const;
+
+/**
+ * An address is handed out in three forms: components, plain fields and as one
+ * text. A client that changes one form sends the others as they were, or
+ * leaves them alone. This takes those out that no longer fit, the components
+ * being the first to count. `before` is the card as stored, null for a new one.
+ */
+export function settleAddresses(card: Record<string, unknown>, before: JsContact | null): void {
+  const addresses = (card["addresses"] ?? {}) as NonNullable<JsContact["addresses"]>;
+  if (typeof addresses !== "object") return;
+  for (const [id, a] of Object.entries(addresses)) {
+    if (!a || typeof a !== "object") continue;
+    const old = before?.addresses?.[id];
+    const isNewIn = (form: (x: typeof a) => unknown) => !old || sortedJson(form(a)) !== sortedJson(form(old));
+    const newComponents = !!a.components?.length && isNewIn((x) => withoutType(x.components));
+    if (old && a.full === old.full && (newComponents || isNewIn((x) => PLAIN_FIELDS.map((f) => x[f] ?? null)))) delete a.full;
+    if (!newComponents) continue;
+    const kinds = new Set(a.components!.map((c) => c.kind));
+    const says = (field: string) => (field === "street" ? STREET_KINDS.some((k) => kinds.has(k)) : kinds.has(field));
+    for (const field of PLAIN_FIELDS) if (says(field) || a[field] === old?.[field]) delete a[field];
+  }
+}
+
+/** Clients may leave out the "@type" of a component, or give one. */
+const withoutType = (components: Array<{ kind: string; value: string }> | undefined) => (components ?? []).map(({ kind, value }) => [kind, value]);
+
 function addressFields(a: NonNullable<JsContact["addresses"]>[string]): string[] {
   // pobox;ext;street;locality;region;postcode;country
   const byKind = (...kinds: string[]) =>
@@ -1135,7 +1167,7 @@ function addressFields(a: NonNullable<JsContact["addresses"]>[string]): string[]
       .map((x) => x.value)
       .filter(Boolean)
       .join(" ");
-  const street = a.street ?? byKind("name", "street", "number", "block", "direction", "landmark");
+  const street = a.street ?? byKind(...STREET_KINDS);
   const ext = byKind("apartment", "floor", "building", "room", "subdistrict", "district");
   const pobox = byKind("postOfficeBox");
   const locality = a.locality ?? byKind("locality");
@@ -1145,6 +1177,45 @@ function addressFields(a: NonNullable<JsContact["addresses"]>[string]): string[]
   const fields = [pobox, ext, street, locality, region, postcode, country];
   if (fields.every((x) => !x) && a.full) fields[2] = a.full;
   return fields;
+}
+
+const DATE = /^(?:(\d{4})(?:-?(\d{2})-?(\d{2})|-(\d{2}))?|--(\d{2})(?:-?(\d{2}))?|---(\d{2}))(?:[T ].*)?$/;
+
+/**
+ * The date of a BDAY, ANNIVERSARY or DEATHDATE (RFC 6350 §4.3) as RFC 9553
+ * has it, or its text when it is none ("circa 1800"). One with a time in UTC
+ * is a Timestamp. A time in another zone is left out: in UTC the birthday
+ * could be the day before.
+ */
+function readDate(p: ParsedLine): AnniversaryDate | string | null {
+  const text = unescapeValue(p.value).trim();
+  const m = DATE.exec(text);
+  if (!m || p.params["VALUE"]?.[0]?.toLowerCase() === "text") return text || null;
+  if (/[T ].*Z$/i.test(text)) {
+    const utc = readTime(text);
+    if (utc) return { "@type": "Timestamp", utc };
+  }
+  const number = (...found: Array<string | undefined>) => {
+    const n = found.find((x) => x !== undefined);
+    return n === undefined ? undefined : Number(n);
+  };
+  let year = number(m[1]);
+  const month = number(m[2], m[4], m[5]);
+  const day = number(m[3], m[6], m[7]);
+  if ((month !== undefined && (month < 1 || month > 12)) || (day !== undefined && (day < 1 || day > 31))) return text;
+  // Apple gives a birthday without a year one, and says which.
+  if (year !== undefined && month && Number(p.params["X-APPLE-OMIT-YEAR"]?.[0]) === year) year = undefined;
+  return { "@type": "PartialDate", ...(year === undefined ? {} : { year }), ...(month ? { month } : {}), ...(day ? { day } : {}) };
+}
+
+/** A vCard timestamp as a UTCDateTime ("2026-12-26T19:05:03Z"); null when it is none. One without a zone counts as UTC. */
+function readTime(value: string): string | null {
+  const m = /^(\d{4})-?(\d{2})-?(\d{2})(?:[T ](\d{2}):?(\d{2})(?::?(\d{2}))?(?:[.,]\d+)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i.exec(unescapeValue(value).trim());
+  if (!m) return null;
+  const [, year, month, day, h = "00", min = "00", s = "00", zone = "Z"] = m;
+  const offset = /^Z$/i.test(zone) ? "Z" : `${zone.slice(0, 3)}:${zone.slice(3).replace(":", "") || "00"}`;
+  const time = new Date(`${year}-${month}-${day}T${h}:${min}:${s}${offset}`);
+  return Number.isNaN(time.getTime()) ? null : time.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function formatDate(d: string | AnniversaryDate | undefined): string | null {
@@ -1159,6 +1230,8 @@ function formatDate(d: string | AnniversaryDate | undefined): string | null {
   if (yy && mm) return `${yy}-${mm}`;
   if (mm && dd) return `--${mm}${dd}`;
   if (yy) return yy;
+  if (mm) return `--${mm}`;
+  if (dd) return `---${dd}`;
   return null;
 }
 

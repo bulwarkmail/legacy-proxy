@@ -548,6 +548,34 @@ describe("ContactCard/set", () => {
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);
   });
 
+  const MOVER = ["BEGIN:VCARD", "VERSION:4.0", "UID:m", "FN:Mo", "N:Mo;;;;", 'ADR;TYPE=home;LABEL="Altweg 1, Berlin":;;Altweg 1;Berlin;;10115;Germany', 'TEL;TYPE="voice,home":+49 30 1', "END:VCARD", ""].join("\r\n");
+  const NEW_PLACE = [{ kind: "name", value: "Neuweg" }, { kind: "number", value: "2" }, { kind: "locality", value: "Bonn" }, { kind: "country", value: "Germany" }];
+  it.each<[string, (a: Record<string, unknown>) => Record<string, unknown>, string]>([
+    ["the components", () => ({ "addresses/a1/components": NEW_PLACE }), "ADR;TYPE=home:;;Neuweg 2;Bonn;;;Germany"],
+    ["the address as it was read, with other components", (a) => ({ addresses: { a1: { ...a, components: NEW_PLACE } } }), "ADR;TYPE=home:;;Neuweg 2;Bonn;;;Germany"],
+    ["something else of it", () => ({ "addresses/a1/contexts": { work: true } }), "ADR;TYPE=work;LABEL=\"Altweg 1, Berlin\":;;Altweg 1;Berlin;;10115;Germany"],
+    ["a plain field", () => ({ "addresses/a1/street": "Neuweg 2" }), "ADR;TYPE=home:;;Neuweg 2;Berlin;;10115;Germany"],
+  ])("changes an address when a client sends %s", async (_what, patch, line) => {
+    dav.addBook("personal", "Personal", [["mo.vcf", MOVER]]);
+    const { list } = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    const res = await contactCardSet({ accountId: "7", update: { [list[0]!.id]: patch(list[0]!.addresses!.a1!) } }, ctx);
+    expect(res.notUpdated).toBeNull();
+    expect(dav.calls.find((c) => c.method === "PUT")!.body.replace(/\r\n /g, "")).toContain(`${line}\r\n`);
+  });
+
+  it("takes the components of a new address before its plain fields, and those where it has no component", async () => {
+    dav.addBook("personal", "Personal");
+    await contactCardSet({ accountId: "7", create: { c: { name: { full: "Mo" }, addresses: { a: { street: "Altweg 1", postcode: "53111", components: NEW_PLACE } } } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain("ADR:;;Neuweg 2;Bonn;;53111;Germany");
+  });
+
+  it("keeps the types of a changed number that another program wrote in one pair of quotes", async () => {
+    dav.addBook("personal", "Personal", [["mo.vcf", MOVER]]);
+    const { cardIds } = await ids();
+    await contactCardSet({ accountId: "7", update: { [cardIds[0]!]: { "phones/p1/number": "+49 30 2" } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain("TEL;TYPE=home,voice:+49 30 2");
+  });
+
   it("names the properties it can't store and leaves the card as it was", async () => {
     dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
     const { cardIds } = await ids();
