@@ -18,7 +18,7 @@ vi.mock("../../src/imap/client.js", async (importOriginal) => ({
 import { openImap } from "../../src/imap/client.js";
 import { Store, type AccountRow } from "../../src/state/store.js";
 import { FOLDERS_MS, PushIdleManager } from "../../src/push/idle.js";
-import { resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
+import { listMailboxes, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
 import { EventSourceHub } from "../../src/jmap/eventsource.js";
 import { sealCredentials, sealPlace } from "../../src/auth/credentials.js";
 import type { AppConfig } from "../../src/util/config.js";
@@ -155,9 +155,16 @@ describe("the IDLE worker of an account without a push subscription", () => {
     hub.add(account, reply, null, { pingSec: 300 });
     await vi.advanceTimersByTimeAsync(10);
     expect(clients[0].idle).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(FOLDERS_MS);
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS / 2);
     expect(clients[0].list).toHaveBeenCalledTimes(1);
     expect(clients[0].idle).toHaveBeenCalledTimes(2);
+    // The client lists the folders: then a NOOP does for a server that tells of new mail at a command only.
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS - 1000);
+    await listMailboxes(clients[0] as never, account, store, { force: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(clients[0].list).toHaveBeenCalledTimes(2);
+    expect(clients[0].noop).toHaveBeenCalledTimes(1);
+    expect(clients[0].idle).toHaveBeenCalledTimes(3);
     reply.raw.end();
     await vi.advanceTimersByTimeAsync(GRACE_MS);
     await idle.closeAll();
@@ -194,7 +201,7 @@ describe("the IDLE worker of an account without a push subscription", () => {
     const { list } = clients[0];
     const answer = list.getMockImplementation()!;
     list.mockImplementation(async () => (await new Promise((r) => setTimeout(r, 3000)), answer()));
-    await vi.advanceTimersByTimeAsync(FOLDERS_MS + 3000 + 50_000);
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS / 2 + 3000 + 55_000);
     expect(list).toHaveBeenCalledTimes(1);
     list.mockImplementation(async () => { throw new Error("Command failed"); });
     await vi.advanceTimersByTimeAsync(10_000 + FOLDERS_MS);

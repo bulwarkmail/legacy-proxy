@@ -296,7 +296,7 @@ export class PushIdleManager {
     // We cycle IDLE before the RFC 2177 30-minute server-side timeout would
     // kill us.
     this.scheduleIdleRefresh(account, worker);
-    this.scheduleFolders(account, worker, FOLDERS_MS);
+    this.scheduleFolders(account, worker, FOLDERS_MS / 2);
   }
 
   private scheduleFolders(account: AccountRow, worker: Worker, ms: number): void {
@@ -305,18 +305,20 @@ export class PushIdleManager {
       const { client } = worker;
       if (!client || worker.closing) return;
       let next = FOLDERS_MS;
-      // Another LIST told what there was to tell.
-      const age = Date.now() - mailboxesListedAt(account.id);
-      if (!this.streams?.accountsWithStreams().includes(account.id)) next = FOLDERS_MS;
-      else if (age < FOLDERS_MS) next = FOLDERS_MS - age;
-      else {
+      if (this.streams?.accountsWithStreams().includes(account.id)) {
         const from = Date.now();
+        // Another LIST told what there was to tell of the folders. Of the inbox
+        // some servers tell at a command only, or during IDLE once a minute
+        // (Cyrus without idled), so they get one either way.
+        const age = from - mailboxesListedAt(account.id);
+        const isRecent = age < FOLDERS_MS;
         try {
-          await listMailboxes(client, account, this.store, { force: true });
+          if (isRecent) await client.noop();
+          else await listMailboxes(client, account, this.store, { force: true });
         } catch (err) {
           log.warn({ accountId: account.id, err: (err as Error).message }, "idle: the folders couldn't be listed");
         }
-        next = Math.max(FOLDERS_MS, (Date.now() - from) * FOLDERS_PAUSE_FACTOR);
+        next = isRecent ? FOLDERS_MS - age : Math.max(FOLDERS_MS, (Date.now() - from) * FOLDERS_PAUSE_FACTOR);
         watch(client);
       }
       if (worker.client === client && !worker.closing) this.scheduleFolders(account, worker, next);
