@@ -1,0 +1,185 @@
+// A proxy that is killed while it sends a mail: one the server had taken is
+// filed at the next start, as the webmail tells people to look in Sent before
+// they send it again. One the server hadn't confirmed stays a draft.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../src/smtp/submit.js", async (importOriginal) => ({ ...(await importOriginal<object>()), submit: vi.fn() }));
+vi.mock("../../src/auth/storedLogin.js", async (importOriginal) => ({ ...(await importOriginal<object>()), storedLogin: () => ({ provider: { smtp: {} }, creds: {} }) }));
+
+import type { ImapPool } from "../../src/imap/pool.js";
+import { emailSubmissionSet, finishSendingInTime } from "../../src/jmap/methods/submission.js";
+import { listMailboxes, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
+import { submit } from "../../src/smtp/submit.js";
+import { fakeFolders } from "./fake-folders.js";
+
+beforeEach(() => {
+  resetMailboxListCache();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+});
+afterEach(() => vi.useRealTimers());
+
+function setup(kind = "generic", ...capabilities: [string[]?]) {
+  const f = fakeFolders(["Drafts", "Sent"], ...capabilities);
+  const account = { ...f.ctx.account, kind, username: "u@x.test" };
+  const ctx = { ...f.ctx, account };
+  const draft = f.add("Drafts");
+  const source = Buffer.from("From: u@x.test\r\nTo: b@x.test\r\nMessage-ID: <1@x.test>\r\nSubject: x\r\n\r\nx\r\n");
+  Object.assign(ctx.client, { fetchOne: async () => ({ uid: 1, source }) });
+  let isDown = false;
+  const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => {
+    if (isDown) throw new Error("connect ECONNREFUSED");
+    return fn(ctx.client);
+  } } as unknown as ImapPool;
+  const sending = () => ctx.store.listSending().map((s) => [s.isTaken, s.after]);
+  const where = () => ["Drafts", "Sent"].filter((name) => f.folders[name]!.messages.length > 0);
+  /** A start of the proxy, and what ends it. */
+  const start = async () => {
+    const end = finishSendingInTime({ store: ctx.store, pool }, ctx.store.listSending());
+    await later(0);
+    return end;
+  };
+  const send = (more: object) => emailSubmissionSet({ accountId: String(account.id), create: { s: { emailId: draft } }, ...more } as never, { ...ctx, cfg: {} } as never);
+  return { ...f, ctx, account, draft, pool, sending, where, start, send, setDown: (down: boolean) => (isDown = down) };
+}
+/** Lets `ms` pass, and what is waiting for the database and the fake server get done. */
+const later = async (ms: number) => {
+  await vi.advanceTimersByTimeAsync(ms);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+};
+const accepted = { accepted: ["b@x.test"], rejected: [], rejectedReplies: [], response: "250 ok" };
+
+describe("a proxy that ends while it sends", () => {
+  it("has written down what is left to do at each moment, and nothing afterwards", async () => {
+    const f = setup();
+    const patch = { mailboxIds: f.in("Sent"), "keywords/$draft": null };
+    const seen: unknown[] = [];
+    vi.mocked(submit).mockImplementation(async () => (seen.push(f.sending()), accepted as never));
+    const { messageMove } = f.ctx.client;
+    f.ctx.client.messageMove = (async (...a: Parameters<typeof messageMove>) => (seen.push(f.sending()), messageMove(...a))) as typeof messageMove;
+    const res = await f.send({ onSuccessUpdateEmail: { "#s": patch } });
+    expect(res.notCreated).toBeNull();
+    expect(seen).toEqual([[[false, patch]], [[true, patch]]]);
+    expect(f.sending()).toEqual([]);
+    expect(f.where()).toEqual(["Sent"]);
+    vi.mocked(submit).mockRejectedValue(new Error("550 no"));
+    await f.send({ onSuccessDestroyEmail: ["#s"] });
+    expect(f.sending()).toEqual([]);
+  });
+
+  it("files a mail the server had taken at the next start, or as soon as the mail server is up", async () => {
+    const f = setup();
+    const { store } = f.ctx;
+    store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") });
+    f.setDown(true);
+    await f.start();
+    await later(5_000);
+    expect([f.where(), f.sending().length]).toEqual([["Drafts"], 1]);
+    f.setDown(false);
+    const state = store.getState(f.account.id, "email");
+    await later(9_000);
+    expect(f.where()).toEqual(["Drafts"]);
+    await later(1_000);
+    expect([f.where(), f.sending().length]).toEqual([["Sent"], 0]);
+    expect(store.getState(f.account.id, "email")).toBeGreaterThan(state);
+    // Filed before the proxy ended: nothing is left to do.
+    store.putSending(f.account.id, f.emailId("Drafts", 99), true, { mailboxIds: f.in("Sent") });
+    await f.start();
+    expect([f.where(), f.sending().length]).toEqual([["Sent"], 0]);
+  });
+
+  it("copies a mail once at most on a server without MOVE that refuses to delete the draft", async () => {
+    const f = setup("generic", ["UIDPLUS"]);
+    f.ctx.store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") });
+    f.setDown(true);
+    f.server.refuseDelete = true;
+    await f.start();
+    // Not reached yet: that counts for nothing.
+    expect(f.sending()).toHaveLength(1);
+    f.setDown(false);
+    for (let i = 0; i < 6; i++) await later(60_000);
+    expect(f.folders.Sent!.messages).toHaveLength(1);
+    expect(f.sending()).toEqual([]);
+  });
+
+  it("leaves a mail alone that is being sent now, and everything once the proxy stops", async () => {
+    const f = setup();
+    const { store } = f.ctx;
+    const note = (at: number) => store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") }, at);
+    note(Date.now() - 60_000);
+    f.setDown(true);
+    await f.start();
+    // The person sends it again before the mail server lets the proxy in.
+    note(Date.now());
+    f.setDown(false);
+    await later(60_000);
+    expect([f.where(), f.sending().length]).toEqual([["Drafts"], 1]);
+    f.setDown(true);
+    finishSendingInTime({ store, pool: f.pool }, store.listSending())();
+    await later(0);
+    f.setDown(false);
+    await later(60_000);
+    expect([f.where(), f.sending().length]).toEqual([["Drafts"], 1]);
+  });
+
+  it("says that a mail is out also when the database fails then, but sends none it couldn't note", async () => {
+    for (const [failing, isSent] of [[1, false], [2, true], [3, true]] as const) {
+      const f = setup();
+      vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+      let writes = 0;
+      for (const name of ["putSending", "dropSending"] as const) {
+        const write = f.ctx.store[name].bind(f.ctx.store) as (...a: unknown[]) => void;
+        f.ctx.store[name] = ((...a: unknown[]) => {
+          if (++writes === failing) throw new Error("database is locked");
+          write(...a);
+        }) as never;
+      }
+      const res = await f.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent") } } });
+      expect([!!res.created, !!res.notCreated, vi.mocked(submit).mock.calls.length, f.where()], `write ${failing}`)
+        .toEqual(isSent ? [true, false, 1, ["Sent"]] : [false, true, 0, ["Drafts"]]);
+    }
+    // A mail that wasn't sent, and whose note couldn't be taken back either.
+    const f = setup();
+    vi.mocked(submit).mockReset().mockRejectedValue(new Error("550 no"));
+    f.ctx.store.dropSending = () => { throw new Error("database is locked"); };
+    expect((await f.send({ onSuccessDestroyEmail: ["#s"] })).notCreated).toHaveProperty("s");
+  });
+
+  it("deletes the draft on Gmail, which files the sent mail itself", async () => {
+    const f = setup("gmail");
+    let noted: unknown;
+    vi.mocked(submit).mockReset().mockImplementation(async () => {
+      noted = f.sending();
+      throw new Error("killed");
+    });
+    await f.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent") } } });
+    expect(noted).toEqual([[false, { mailboxIds: {} }]]);
+    f.ctx.store.putSending(f.account.id, f.draft, true, { mailboxIds: {} });
+    await f.start();
+    expect([f.where(), f.sending().length]).toEqual([[], 0]);
+  });
+
+  it("is no news for the clients that were told of the send", async () => {
+    const f = setup();
+    const { store, client } = f.ctx;
+    const list = () => listMailboxes(client, f.account, store, { force: true });
+    await list();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    await f.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent") } } });
+    const states = () => [store.getState(f.account.id, "email"), store.getState(f.account.id, "mailbox")];
+    const before = states();
+    const listed = await list();
+    expect(states()).toEqual(before);
+    expect(listed.map((m) => [m.name, m.totalEmails])).toEqual([["Drafts", 0], ["Sent", 1]]);
+  });
+
+  it("leaves one the server hadn't confirmed, and an old one, in the drafts", async () => {
+    const f = setup();
+    const { store } = f.ctx;
+    store.putSending(f.account.id, f.draft, false, { mailboxIds: f.in("Sent") });
+    await f.start();
+    store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") }, Date.now() - 8 * 24 * 3_600_000);
+    await f.start();
+    expect([f.where(), f.sending().length]).toEqual([["Drafts"], 0]);
+  });
+});

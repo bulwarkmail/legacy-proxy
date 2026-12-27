@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ImapFlow } from "imapflow";
 import { Store } from "../../src/state/store.js";
+import { resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
 import { buildThreadIndex } from "../../src/jmap/methods/threads.js";
 
 let dir: string;
@@ -16,6 +17,7 @@ let store: Store;
 beforeEach(() => {
   dir = mkdtempSync(path.join(tmpdir(), "threadscan-"));
   store = new Store(dir);
+  resetMailboxListCache();
 });
 
 afterEach(() => {

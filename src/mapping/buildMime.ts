@@ -633,7 +633,8 @@ function nodeFromBodyStructure(
   const headers: Record<string, string> = {};
   if (part.disposition || name) {
     const disp = part.disposition ?? (isEmailFile ? "attachment" : "inline");
-    const filename = name ? `; filename="${name.replace(/"/g, "")}"` : "";
+    // nodemailer reads the header again and writes the name as it has to be.
+    const filename = name ? `; filename="${name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/[\\"]/g, "\\$&")}"` : "";
     headers["Content-Disposition"] = `${disp}${filename}`;
   }
   if (part.cid) headers["Content-ID"] = `<${part.cid}>`;

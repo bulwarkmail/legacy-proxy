@@ -23,7 +23,7 @@ import type { ProviderConfig } from "../../util/config.js";
 import { log } from "../../util/log.js";
 import { JmapError } from "../errors.js";
 import { allIdentities } from "./identity.js";
-import { listMailboxes } from "./mailbox.js";
+import { listMailboxes, noteOwnChange, refreshMailboxCounts } from "./mailbox.js";
 import { mailboxKey, sameMailbox, verifySubmissionIdentity } from "./submission.js";
 
 export interface SchedulingCtx {
@@ -463,8 +463,8 @@ export async function fileInSent(raws: Buffer[], ctx: SchedulingCtx): Promise<vo
   if (raws.length === 0 || ctx.account.kind === "gmail") return;
   const find = () =>
     ctx.store
-      .prep(`SELECT name FROM mailbox WHERE account_id = ? AND role = 'sent' ORDER BY id LIMIT 1`)
-      .get(ctx.account.id) as { name: string } | undefined;
+      .prep(`SELECT id, name FROM mailbox WHERE account_id = ? AND role = 'sent' ORDER BY id LIMIT 1`)
+      .get(ctx.account.id) as { id: number; name: string } | undefined;
   try {
     await ctx.pool.withConnection(ctx.account, "interactive", async (client) => {
       let sent = find();
@@ -475,9 +475,11 @@ export async function fileInSent(raws: Buffer[], ctx: SchedulingCtx): Promise<vo
       }
       if (!sent) throw new Error("the account has no Sent folder");
       for (const raw of raws) if (!(await client.append(sent.name, raw, ["\\Seen"]))) throw new Error("APPEND refused");
+      noteOwnChange(ctx.account.id, sent.name, raws.length);
+      ctx.store.bumpState(ctx.account.id, "email");
+      ctx.store.bumpState(ctx.account.id, "mailbox");
+      await refreshMailboxCounts(client, ctx.account, ctx.store, [sent.id]);
     });
-    ctx.store.bumpState(ctx.account.id, "email");
-    ctx.store.bumpState(ctx.account.id, "mailbox");
   } catch (e) {
     log.warn({ err: (e as Error).message }, "invitation mail not filed in Sent");
   }

@@ -27,6 +27,10 @@ export interface FakeFolder {
   /** Flags the folder keeps; every flag when left out. */
   permanentFlags?: Set<string>;
   readOnly?: boolean;
+  /** Unread messages, none when left out. */
+  unseen?: number;
+  /** HIGHESTMODSEQ, for a server that has it. */
+  modseq?: bigint;
 }
 
 const cleanups: (() => void)[] = [];
@@ -123,7 +127,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     },
     status: async (name: string) => ({
       messages: folders[name]!.messages.length,
-      unseen: 0,
+      unseen: folders[name]!.unseen ?? 0,
       uidNext: folders[name]!.next,
       uidValidity: BigInt(folders[name]!.uidValidity),
     }),
@@ -158,7 +162,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       Object.entries(folders).map(([path, f]) => ({
         path, name: path, delimiter: "/", flags: new Set<string>(), subscribed: true, listed: true,
         ...(path === "Trash" ? { specialUse: "\\Trash" } : {}),
-        status: { path, messages: f.messages.length, unseen: 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity) },
+        status: { path, messages: f.messages.length, unseen: f.unseen ?? 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity), ...(f.modseq ? { highestModseq: f.modseq } : {}) },
       })),
     fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean } = {}) {
       if (query.internalDate && !query.envelope) calls.push(`DATES ${range}`);

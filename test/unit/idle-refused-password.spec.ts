@@ -136,6 +136,7 @@ function connected() {
     on: vi.fn(),
     mailboxOpen: vi.fn(async () => ({})),
     noop: vi.fn(async () => {}),
+    idle: vi.fn(async () => {}),
     logout: vi.fn(async () => {}),
   } as never;
 }
