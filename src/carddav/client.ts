@@ -12,6 +12,7 @@
 
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
+import { getHeapStatistics } from "node:v8";
 import type { Credentials } from "../auth/credentials.js";
 import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
@@ -69,6 +70,7 @@ export interface VCardResource {
   /** Server path of the .vcf resource. */
   href: string;
   etag: string | null;
+  /** The card; "" for one that is there but too large to be read. */
   data: string;
 }
 
@@ -97,25 +99,52 @@ const DISCOVERY_TTL_MS = 60 * 60_000;
 // do after a change still sees the server's new truth.
 interface BookListEntry {
   books: AddressBookInfo[];
+  /** The ctag the server names for each; null when it has none. */
+  versions: Map<string, string | null>;
   at: number;
 }
 const bookListCache = new Map<string, BookListEntry>();
 const BOOK_LIST_TTL_MS = 15_000;
 
-// Per-collection resource listing (href + etag), same lifetime rules as the
-// book list above. Two callers want it: ContactCard/query, which turns it
-// straight into ids, and multiGet, which uses the etags to decide which cards
-// it already holds.
+// Per-collection resource listing (href + etag). Two callers want it:
+// ContactCard/query, which turns it straight into ids, and multiGet, which uses
+// the etags to decide which cards it already holds.
+//
+// Listing a large book costs its server seconds, and loading one takes a client
+// longer than the book list above is kept. So a listing holds as long as the
+// server names the same version (ctag) of the book, which is asked for again
+// with each book list. Without a version it is good for one book list only.
+// The upper limit is for a server whose ctag doesn't move when it should.
 interface ResourceListEntry {
   resources: Array<{ href: string; etag: string | null }>;
+  etags: Map<string, string | null>;
+  /** The book's version when the listing was asked for; null when the server names none. */
+  version: string | null;
   at: number;
 }
 const resourceListCache = new Map<string, ResourceListEntry>();
-const RESOURCE_LIST_TTL_MS = 15_000;
+const RESOURCE_LIST_TTL_MS = 2 * 60_000;
 
 // Counts the writes sent and answered. A listing that was under way meanwhile
 // may lack one of them and is not cached.
 let writes = 0;
+
+/**
+ * What is being asked for right now, by what and for whom: a client that opens
+ * its contacts twice at the same moment has the server read them once. A write
+ * in between makes it another question (`writes` is part of the key).
+ */
+const underWay = new Map<string, Promise<unknown>>();
+
+function askOnce<T>(key: string, ask: () => Promise<T>): Promise<T> {
+  const running = underWay.get(key);
+  if (running) return running as Promise<T>;
+  const asked = ask().finally(() => {
+    if (underWay.get(key) === asked) underWay.delete(key);
+  });
+  underWay.set(key, asked);
+  return asked;
+}
 
 /** Store an entry and let go of the ones past their time, which nobody reads again. */
 export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, key: string, entry: T, ttl: number): void {
@@ -125,15 +154,25 @@ export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, k
 
 // vCard bodies keyed by (identity, href, etag). An etag names an exact byte
 // sequence, so an entry can never be wrong for its key -- the only staleness
-// is in the etag we matched it against, which comes from resourceListCache and
-// is therefore bounded by that cache's TTL, not this one's. A contacts app
-// re-reads the whole book on every load, so this drops nearly all the REPORT
-// traffic in steady state.
+// is in the etag we matched it against, which comes from resourceListCache. A
+// contacts app re-reads the whole book on every load, so this drops nearly all
+// the REPORT traffic in steady state. "" stands for one that is too large.
 //
-// Insertion-ordered Map as a crude LRU: the bound exists to stop an enormous
-// address book from pinning memory, not to manage a working set.
+// Insertion-ordered Map as a crude LRU: the bound exists to stop enormous
+// address books from pinning memory, not to manage a working set. It counts
+// characters, as a card with a photo is a hundred times one without: a number
+// of cards would either pin gigabytes or lose a large book each time it is read.
 const vcardCache = new Map<string, string>();
-const VCARD_CACHE_MAX = 5_000;
+/**
+ * 256 million, or an eighth of the bytes the process has when that is less:
+ * a card with one letter outside Latin-1 takes two bytes a character. Tests
+ * lower it.
+ */
+export const vcardCacheLimits = { maxChars: Math.min(256 * 1024 * 1024, getHeapStatistics().heap_size_limit / 8) };
+/** What an entry takes beside its text. */
+const ENTRY_CHARS = 200;
+let vcardChars = 0;
+const charsOf = (key: string, data: string) => key.length + data.length + ENTRY_CHARS;
 
 // Also holds CalDAV iCalendar bodies (their keys carry the "|cal" identity).
 export function cachedBody(key: string): string | undefined {
@@ -142,15 +181,20 @@ export function cachedBody(key: string): string | undefined {
 
 export function rememberVCard(key: string, data: string): void {
   // Re-insert so a re-read moves the entry to the young end.
-  vcardCache.delete(key);
+  forgetVCard(key);
   vcardCache.set(key, data);
-  if (vcardCache.size <= VCARD_CACHE_MAX) return;
-  const drop = vcardCache.size - VCARD_CACHE_MAX;
-  let i = 0;
+  vcardChars += charsOf(key, data);
   for (const k of vcardCache.keys()) {
-    if (i++ >= drop) break;
-    vcardCache.delete(k);
+    if (vcardChars <= vcardCacheLimits.maxChars) break;
+    forgetVCard(k);
   }
+}
+
+function forgetVCard(key: string): void {
+  const data = vcardCache.get(key);
+  if (data === undefined) return;
+  vcardCache.delete(key);
+  vcardChars -= charsOf(key, data);
 }
 
 // HTTP methods that only read. Anything else invalidates the cached book list.
@@ -172,7 +216,8 @@ export const cardDavLimits = { timeoutMs: 30_000, maxResponseBytes: 20 * 1024 * 
 const isAbort = (e: unknown) =>
   (e as { name?: unknown } | null)?.name === "TimeoutError" || (e as { name?: unknown } | null)?.name === "AbortError";
 const tooSlow = () => new JmapError("serverUnavailable", "the contacts server did not answer in time");
-const tooLarge = () => new JmapError("serverUnavailable", "the contacts server's answer is too large");
+class TooLarge extends JmapError {}
+const tooLarge = () => new TooLarge("serverUnavailable", "the contacts server's answer is too large");
 
 async function fetchInTime(url: string, init: RequestInit, checked = false): Promise<Response> {
   try {
@@ -222,6 +267,8 @@ export function resetCardDavCaches(): void {
   bookListCache.clear();
   resourceListCache.clear();
   vcardCache.clear();
+  vcardChars = 0;
+  underWay.clear();
 }
 
 export function freshEntry<T extends { at: number }>(entry: T | undefined, ttl: number): T | null {
@@ -236,6 +283,8 @@ export class CardDavClient {
   private readonly authHeader: string;
   /** Cache identity: same server, same user => same discovery + book list. */
   protected readonly cacheKey: string;
+  /** The version (ctag) the server names for each book, as of the last list of them. */
+  private readonly versions = new Map<string, string | null>();
 
   constructor(opts: CardDavOpts) {
     this.opts = opts;
@@ -320,8 +369,18 @@ export class CardDavClient {
    */
   async listAddressBooks(): Promise<AddressBookInfo[]> {
     const cached = freshEntry(bookListCache.get(this.cacheKey), BOOK_LIST_TTL_MS);
-    if (cached) return cached.books;
+    const { books, versions } = cached ?? (await askOnce(this.question("books"), () => this.readAddressBooks()));
+    this.versions.clear();
+    for (const [href, version] of versions) this.versions.set(href, version);
+    return books;
+  }
 
+  /** The key for askOnce. With the credentials: an answer to other ones is nobody else's. */
+  private question(what: string): string {
+    return [writes, this.cacheKey, this.authHeader, what].join("|");
+  }
+
+  private async readAddressBooks(): Promise<BookListEntry> {
     const home = await this.addressBookHome();
 
     const before = writes;
@@ -355,23 +414,48 @@ export class CardDavClient {
     }
     // The state comes from these books, so no listing older than them may be
     // answered under it.
-    this.forgetLists();
+    this.versions.clear();
+    for (const b of books) this.versions.set(b.href, b.ctag);
+    const versions = new Map(this.versions);
+    for (const [k, listing] of resourceListCache) {
+      if (k.startsWith(`${this.cacheKey}|`) && !this.isCurrent(k.slice(this.cacheKey.length + 1), listing)) resourceListCache.delete(k);
+    }
     // Neither getctag nor sync-token is required by RFC 6352. For a book with
     // neither, the etags of its cards tell whether something changed. Left
     // null if that fails too.
     await mapWithConcurrency(books.filter((b) => !b.ctag), 4, async (b) => {
       b.ctag = await this.listResources(b.href).then(etagDigest, () => null);
     });
-    if (writes === before) rememberEntry(bookListCache, this.cacheKey, { books, at: Date.now() }, BOOK_LIST_TTL_MS);
-    return books;
+    const entry = { books, versions, at: Date.now() };
+    if (writes === before) rememberEntry(bookListCache, this.cacheKey, entry, BOOK_LIST_TTL_MS);
+    return entry;
+  }
+
+  /**
+   * Whether a listing is still what the server has. Without a version it is as
+   * good as the list of books it was read under: readAddressBooks drops it.
+   */
+  private isCurrent(bookHref: string, listing: ResourceListEntry): boolean {
+    return listing.version !== null && listing.version === this.versions.get(bookHref);
+  }
+
+  /** The kept listing of a book's cards, null when there is none that holds. */
+  private keptListing(bookHref: string): ResourceListEntry | null {
+    const kept = freshEntry(resourceListCache.get(`${this.cacheKey}|${bookHref}`), RESOURCE_LIST_TTL_MS);
+    return kept && (kept.version === null || this.isCurrent(bookHref, kept)) ? kept : null;
   }
 
   /** List the .vcf resources in a single address-book collection. */
   async listResources(bookHref: string): Promise<Array<{ href: string; etag: string | null }>> {
-    const listKey = `${this.cacheKey}|${bookHref}`;
-    const cached = freshEntry(resourceListCache.get(listKey), RESOURCE_LIST_TTL_MS);
-    if (cached) return cached.resources;
+    const kept = this.keptListing(bookHref);
+    if (kept) return kept.resources;
+    // The version from before the listing: one that is newer than the listing
+    // would have it pass for what the book holds.
+    const version = this.versions.get(bookHref) ?? null;
+    return askOnce(this.question(`cards ${version} ${bookHref}`), () => this.readResources(bookHref, version));
+  }
 
+  private async readResources(bookHref: string, version: string | null): Promise<Array<{ href: string; etag: string | null }>> {
     const before = writes;
     const xml = await this.propfind(bookHref, 1, ["DAV:getetag", "DAV:resourcetype"]);
     const responses = splitResponses(xml);
@@ -382,7 +466,8 @@ export class CardDavClient {
       if (!href) continue;
       out.push({ href, etag: textOf(r, "getetag") });
     }
-    if (writes === before) rememberEntry(resourceListCache, listKey, { resources: out, at: Date.now() }, RESOURCE_LIST_TTL_MS);
+    const listing = { resources: out, etags: new Map(out.map((r) => [r.href, r.etag])), version, at: Date.now() };
+    if (writes === before) rememberEntry(resourceListCache, `${this.cacheKey}|${bookHref}`, listing, RESOURCE_LIST_TTL_MS);
     return out;
   }
 
@@ -439,37 +524,47 @@ export class CardDavClient {
     return path.startsWith("/") && !path.startsWith("//") ? path : null;
   }
 
-  /** Current etag for a resource, from the cached listing of its collection. */
-  private knownEtag(bookHref: string, href: string): string | null {
-    const key = `${this.cacheKey}|${bookHref}`;
-    const cached = freshEntry(resourceListCache.get(key), RESOURCE_LIST_TTL_MS);
-    if (!cached) return null;
-    return cached.resources.find((r) => r.href === href)?.etag ?? null;
-  }
-
   private vcardKey(href: string, etag: string): string {
     return `${this.cacheKey}|${href}|${etag}`;
   }
 
   /**
    * Fetch a batch of vCards by href via `addressbook-multiget` (RFC 6352
-   * §8.7). One round trip per chunk.
+   * §8.7). One round trip per chunk, for the cards nobody holds or is asking
+   * for already.
    */
   async multiGet(bookHref: string, hrefs: string[]): Promise<VCardResource[]> {
-    if (hrefs.length === 0) return [];
-
-    // Serve anything whose current etag we know and whose body we already
-    // hold; only the remainder costs a REPORT.
+    const etags = this.keptListing(bookHref)?.etags;
     const out: VCardResource[] = [];
+    const awaited = new Map<Promise<VCardResource[]>, Set<string>>();
     const hrefsToFetch: string[] = [];
+    const version = this.versions.get(bookHref) ?? null;
+    const cardKey = (href: string) => this.question(`card ${version} ${href}`);
     for (const href of hrefs) {
-      const etag = this.knownEtag(bookHref, href);
-      const hit = etag ? vcardCache.get(this.vcardKey(href, etag)) : undefined;
+      const etag = etags?.get(href);
+      const hit = etag ? cachedBody(this.vcardKey(href, etag)) : undefined;
+      const running = underWay.get(cardKey(href)) as Promise<VCardResource[]> | undefined;
       if (etag && hit !== undefined) out.push({ href, etag, data: hit });
+      else if (running) awaited.set(running, (awaited.get(running) ?? new Set()).add(href));
       else hrefsToFetch.push(href);
     }
-    if (hrefsToFetch.length === 0) return out;
+    if (hrefsToFetch.length > 0) {
+      const asked = this.readCards(bookHref, hrefsToFetch, etags);
+      const keys = hrefsToFetch.map(cardKey);
+      for (const key of keys) underWay.set(key, asked);
+      try {
+        out.push(...(await asked));
+      } finally {
+        for (const key of keys) if (underWay.get(key) === asked) underWay.delete(key);
+      }
+    }
+    for (const [running, wanted] of awaited) out.push(...(await running).filter((r) => wanted.has(r.href)));
+    return out;
+  }
 
+  /** Asks for the cards, for fewer at a time while the answer is too large. One that is too large by itself is left out. */
+  private async readCards(bookHref: string, hrefsToFetch: string[], etags?: Map<string, string | null>): Promise<VCardResource[]> {
+    const out: VCardResource[] = [];
     const body =
       `<?xml version="1.0" encoding="utf-8" ?>\n` +
       `<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">\n` +
@@ -477,7 +572,22 @@ export class CardDavClient {
       hrefsToFetch.map((h) => `  <D:href>${escapeXml(h)}</D:href>`).join("\n") +
       `\n</C:addressbook-multiget>`;
 
-    const xml = await this.request("REPORT", bookHref, body, { Depth: "1" });
+    let xml: string;
+    try {
+      xml = await this.request("REPORT", bookHref, body, { Depth: "1" });
+    } catch (e) {
+      if (!(e instanceof TooLarge)) throw e;
+      if (hrefsToFetch.length < 2) {
+        const [href] = hrefsToFetch as [string];
+        log.warn({ href, maxBytes: cardDavLimits.maxResponseBytes }, "a contact is too large to be read; left out");
+        // Not asked for again until it changes: finding it takes several large answers.
+        const etag = etags?.get(href);
+        if (etag) rememberVCard(this.vcardKey(href, etag), "");
+        return [{ href, etag: etag ?? null, data: "" }];
+      }
+      const half = hrefsToFetch.length >> 1;
+      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];
+    }
     const responses = splitResponses(xml);
     for (const r of responses) {
       const href = extractHref(r);
@@ -947,6 +1057,9 @@ function decodeXmlText(s: string): string {
 }
 
 function decodeReferences(s: string): string {
+  // Some servers write the CR at the end of each line like this, and a photo has thousands.
+  s = s.replaceAll("&#13;", "\r");
+  if (!s.includes("&")) return s;
   return s.replace(/&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g, (m, ref: string) => {
     const named = NAMED_ENTITIES[ref];
     if (named !== undefined) return named;

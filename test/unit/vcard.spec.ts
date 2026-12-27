@@ -130,6 +130,9 @@ describe("parseVCards", () => {
   });
 });
 
+const card = (version: string, ...lines: string[]) => ["BEGIN:VCARD", `VERSION:${version}`, "UID:p", "FN:P", "N:P;;;;", ...lines, "END:VCARD"].join("\r\n");
+const linesOf = (text: string) => text.replace(/\r\n /g, "").split("\r\n");
+
 describe("serializeVCard", () => {
   it("emits a vCard 4.0 that parses back to the same JSContact", () => {
     const card = {
@@ -193,7 +196,7 @@ describe("serializeVCard", () => {
     });
     expect(back!.notes).toEqual(card.notes);
     expect(back!.links).toEqual(card.links);
-    expect(back!.anniversaries).toEqual(card.anniversaries);
+    expect(back!.anniversaries).toEqual({ b1: { kind: "birth", date: { "@type": "PartialDate", year: 1990, month: 4, day: 12 } } });
     expect(back!.nicknames).toEqual(card.nicknames);
   });
 
@@ -220,6 +223,69 @@ describe("serializeVCard", () => {
     for (const line of [...lines, "TEL;TYPE=cell;PREF=1:+49 30 2"]) expect(back).toContain(line);
   });
 
+  it("reads several types in one pair of quotes", () => {
+    const [c] = parseVCards(card("4.0", 'TEL;TYPE="voice,home";VALUE=uri:tel:+49-30-1', 'EMAIL;TYPE="work,x":a@b.test'));
+    expect(c!.phones!["p1"]).toMatchObject({ contexts: { private: true }, features: { voice: true } });
+    expect(c!.emails!["e1"]).toMatchObject({ contexts: { work: true } });
+  });
+
+  // What the card says, what clients get, and the card after the date came back from one.
+  it.each<[string, unknown, string?]>([
+    ["BDAY:20000229", { "@type": "PartialDate", year: 2000, month: 2, day: 29 }],
+    ["BDAY;VALUE=date:2000-02-29", { "@type": "PartialDate", year: 2000, month: 2, day: 29 }, "BDAY:20000229"],
+    ["BDAY:2000-02", { "@type": "PartialDate", year: 2000, month: 2 }],
+    ["BDAY:2000", { "@type": "PartialDate", year: 2000 }],
+    ["BDAY:--0229", { "@type": "PartialDate", month: 2, day: 29 }],
+    ["BDAY:--02", { "@type": "PartialDate", month: 2 }],
+    ["BDAY:---29", { "@type": "PartialDate", day: 29 }],
+    ["BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-29", { "@type": "PartialDate", month: 2, day: 29 }, "BDAY:--0229"],
+    ["BDAY:20000229T230000Z", { "@type": "Timestamp", utc: "2000-02-29T23:00:00Z" }],
+    // No day before in UTC.
+    ["BDAY:20000229T003000+0200", { "@type": "PartialDate", year: 2000, month: 2, day: 29 }, "BDAY:20000229"],
+    ["BDAY:20001329", "20001329", "BDAY;VALUE=text:20001329"],
+    ["BDAY;VALUE=text:circa 1800\\, May", "circa 1800, May"],
+    ["BDAY;VALUE=text:1943 (vermutlich)", "1943 (vermutlich)"],
+    // As a 3.0 card has it, see below.
+    ["BDAY;VALUE=text:2000-02", { "@type": "PartialDate", year: 2000, month: 2 }, "BDAY:2000-02"],
+  ])("hands out %s as a date of JSContact", (line, date, after = line) => {
+    const [c] = parseVCards(card("4.0", line));
+    expect(c!.anniversaries).toEqual({ b1: { kind: "birth", date } });
+    expect(linesOf(serializeVCard(c!))).toContain(after);
+    // One that nobody changed stays as it was written.
+    expect(linesOf(serializeVCard(c!, { preserveFrom: card("4.0", line) }))).toContain(line);
+  });
+
+  // A 3.0 card has no dates with parts left out, and Cyrus refuses the card for one.
+  it.each<[object | string, string]>([
+    [{ month: 2, day: 28 }, ";X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    ["--0228", ";X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    [{ year: 2010, month: 5 }, ";VALUE=text:2010-05"],
+    [{ year: 2010 }, ";VALUE=text:2010"],
+    [{ month: 2 }, ";VALUE=text:--02"],
+    [{ day: 28 }, ";VALUE=text:---28"],
+    [{ year: 2010, month: 5, day: 3 }, ":20100503"],
+    ["circa 1800", ";VALUE=text:circa 1800"],
+  ])("writes %j into a 3.0 card so that servers take it, and reads the same", (date, line) => {
+    const stored = card("3.0", "NOTE:x");
+    const kinds = { b1: "birth", w1: "wedding", d1: "death" } as const;
+    const anniversaries = Object.fromEntries(Object.entries(kinds).map(([id, kind]) => [id, { kind, date }]));
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, anniversaries } as never, { preserveFrom: stored });
+    expect(linesOf(text).filter((l) => /^(BDAY|ANNIV|DEATH)/.test(l)).sort()).toEqual([`ANNIVERSARY${line}`, `BDAY${line}`, `DEATHDATE${line}`]);
+    const read = parseVCards(text)[0]!.anniversaries!;
+    for (const { date: d } of Object.values(read)) expect(d).toEqual(date === "circa 1800" ? date : { "@type": "PartialDate", ...(typeof date === "string" ? { month: 2, day: 28 } : date) });
+  });
+
+  it.each([
+    ["20261226T190503Z", "2026-12-26T19:05:03Z"],
+    ["2026-12-26T19:05:03.5Z", "2026-12-26T19:05:03Z"],
+    ["20261226T200503+0100", "2026-12-26T19:05:03Z"],
+    ["20261226T190503", "2026-12-26T19:05:03Z"],
+    ["2026-12-26", "2026-12-26T00:00:00Z"],
+    ["yesterday", undefined],
+  ])("says when a card was changed (%s) as a UTC date", (rev, updated) => {
+    expect(parseVCards(card("3.0", `REV:${rev}`))[0]!.updated).toBe(updated);
+  });
+
   it("keeps semicolons and quotes inside a name, company or address field", () => {
     const [c] = parseVCards(
       serializeVCard({
@@ -234,8 +300,6 @@ describe("serializeVCard", () => {
     expect(c!.addresses!["a1"]).toMatchObject({ street: "Hof 1; Tor 2", locality: "Berlin" });
   });
 
-  const card = (version: string, ...lines: string[]) => ["BEGIN:VCARD", `VERSION:${version}`, "UID:p", "FN:P", "N:P;;;;", ...lines, "END:VCARD"].join("\r\n");
-  const linesOf = (text: string) => text.replace(/\r\n /g, "").split("\r\n");
   // A long value, so that its line is folded.
   const PIXEL = "iVBORw0K".repeat(20);
 
