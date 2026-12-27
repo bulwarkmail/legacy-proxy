@@ -2,8 +2,9 @@
 // is moved in gets the highest UID, however old it is. Checked for a server
 // that sorts, with and without ESORT, and for one that doesn't.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ImapPool } from "../../src/imap/pool.js";
+import { sortByArrival } from "../../src/imap/arrivalSort.js";
 import { INLINE_DATES, resetDateOrder } from "../../src/jmap/dateOrder.js";
 import { emailQuery, emailSet, resetFolderSearchCache } from "../../src/jmap/methods/email.js";
 import { resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
@@ -17,6 +18,12 @@ beforeEach(() => {
   resetDateOrder();
   resetFolderSearchCache();
   resetMailboxListCache();
+});
+// The work in the background starts a moment later, and later still on a busy machine.
+const soon = (check: () => unknown) => vi.waitFor(check, { timeout: 4000 });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 const SERVERS: [string, string[]][] = [
@@ -113,7 +120,7 @@ describe.each(SERVERS)("on a server that %s", (_what, capabilities) => {
     f.add("INBOX", "<9999@test>", at(-1));
     const first = await f.query({ limit: 3 }, f.pooled);
     expect(f.numbers(first.ids)).toEqual([9999, INLINE_DATES, INLINE_DATES - 1]);
-    await vi.waitFor(async () => expect((await f.query({ limit: 0 }, f.pooled)).queryState).not.toBe(first.queryState));
+    await soon(async () => expect((await f.query({ limit: 0 }, f.pooled)).queryState).not.toBe(first.queryState));
     expect(await f.list({ limit: 2 }, f.pooled)).toEqual([INLINE_DATES, INLINE_DATES - 1]);
     expect(await f.list({ position: -1 }, f.pooled)).toEqual([9999]);
   });
@@ -122,7 +129,7 @@ describe.each(SERVERS)("on a server that %s", (_what, capabilities) => {
     const f = inbox(INLINE_DATES + 1, capabilities);
     const { queryState } = await f.query({ limit: 3 }, f.pooled);
     const asked = () => f.calls.filter((c) => /SORT|DATES/.test(c)).length;
-    await vi.waitFor(() => expect(asked()).toBeGreaterThan(0));
+    await soon(() => expect(asked()).toBeGreaterThan(0));
     await new Promise((r) => setTimeout(r, 20));
     expect((await f.query({ limit: 3 }, f.pooled)).queryState).toBe(queryState);
   });
@@ -159,17 +166,184 @@ describe("a server that sorts", () => {
     expect(f.calls).toEqual(["UID SORT RETURN", "UID SORT RETURN"]);
   });
 
-  it("isn't believed when it names more messages than the folder has", async () => {
+  it("is asked when it can sort again, and the folder keeps its order in between", async () => {
+    const f = inbox(INLINE_DATES + 1, SERVERS[0]![1]);
+    f.add("INBOX", "<9999@test>", at(-1));
+    const top = () => f.list({ limit: 2 }, f.pooled);
+    const sorts = () => f.calls.filter((c) => c.startsWith("UID SORT")).length;
+    await top();
+    await soon(async () => expect(await top()).toEqual([INLINE_DATES, INLINE_DATES - 1]));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    f.server.refuseSort = true;
+    f.add("INBOX", "<3000@test>", at(3000));
+    f.bump();
+    const before = sorts();
+    expect(await top()).toEqual([3000, INLINE_DATES]);
+    expect(await f.list({ position: -1 }, f.pooled)).toEqual([9999]);
+    expect(f.calls.filter((c) => c.startsWith("DATES"))).toEqual([]);
+    f.server.refuseSort = false;
+    f.bump();
+    await top();
+    expect(sorts()).toBe(before + 1);
+    vi.advanceTimersByTime(31_000);
+    f.bump();
+    await top();
+    expect(sorts()).toBe(before + 2);
+  });
+
+  it("is asked for the dates when it refuses after a restart and the folder was out of order", async () => {
+    const f = inbox(INLINE_DATES + 1, SERVERS[0]![1]);
+    f.add("INBOX", "<9999@test>", at(-1));
+    await f.list({ limit: 2 }, f.pooled);
+    await soon(async () => expect(await f.list({ limit: 1 }, f.pooled)).toEqual([INLINE_DATES]));
+    resetDateOrder();
+    resetFolderSearchCache();
+    f.server.refuseSort = true;
+    expect(await f.list({ limit: 2 }, f.pooled)).toEqual([INLINE_DATES, INLINE_DATES - 1]);
+    // It still counts as one that sorts.
+    resetDateOrder();
+    f.server.refuseSort = false;
+    f.bump();
+    expect(await f.list({ limit: 1 }, f.pooled)).toEqual([INLINE_DATES]);
+  });
+
+  const atom = (value: string) => ({ type: "ATOM", value });
+  /** Has the server answer SORT with `set`, or with nothing. */
+  const answers = (f: ReturnType<typeof inbox>, set: string | null) => {
+    (f.ctx.client as unknown as { exec: unknown }).exec = async (_c: string, _a: unknown, o: { untagged: { ESEARCH: (x: unknown) => Promise<void> } }) => {
+      if (set !== null) await o.untagged.ESEARCH({ attributes: [atom("ALL"), atom(set)] });
+      return { next: () => {} };
+    };
+  };
+
+  it.each([
+    ["more messages than the folder has", "1:4294967295"],
+    ["a few messages too many", "1:7"],
+    ["a message twice", "1:3,3:4"],
+    ["fewer messages than the folder has", "1:4"],
+    ["a range the wrong way round", "5:1"],
+    ["something that is no UID", "1:4,*"],
+    ["nothing", null],
+  ])("isn't believed when it names %s", async (_what, set) => {
     const f = inbox(5, SERVERS[0]![1]);
-    const client = Object.assign(Object.create(Object.getPrototypeOf(f.ctx.client)) as object, f.ctx.client, {
-      mailbox: undefined,
-      exec: async (_c: string, _a: unknown, o: { untagged: { ESEARCH: (x: unknown) => Promise<void> } }) => {
-        await o.untagged.ESEARCH({ attributes: [{ type: "ATOM", value: "ALL" }, { type: "ATOM", value: "1:4294967295" }] });
-        return { next: () => {} };
-      },
+    answers(f, set);
+    expect(await f.list()).toEqual(down(5));
+  });
+
+  it("is asked with a SEARCH whether nothing matches", async () => {
+    const f = inbox(5, SERVERS[0]![1]);
+    answers(f, null);
+    expect(await f.list({ filter: { inMailbox: f.box, notKeyword: "$seen" } })).toEqual([3, 0]);
+  });
+
+  it("stops reading an answer at the first part that can't be right", async () => {
+    const f = inbox(5, SERVERS[0]![1]);
+    answers(f, `7:1${",1".repeat(5000)}`);
+    const reads = vi.spyOn(String.prototype, "indexOf");
+    await sortByArrival(f.ctx.client, {});
+    expect(reads.mock.calls.filter(([what]) => what === ",").length).toBeLessThan(5);
+  });
+
+  it("may answer with mail that arrives while it sorts", async () => {
+    const f = inbox(5, SERVERS[0]![1]);
+    const mailbox = { path: "INBOX", exists: 5, uidValidity: 100n };
+    Object.defineProperty(f.ctx.client, "mailbox", { get: () => mailbox });
+    answers(f, "1:6");
+    const { exec } = f.ctx.client as unknown as { exec: (...a: unknown[]) => Promise<unknown> };
+    (f.ctx.client as unknown as { exec: unknown }).exec = async (...a: unknown[]) => {
+      const done = await exec(...a);
+      mailbox.exists = 6;
+      return done;
+    };
+    expect(await sortByArrival(f.ctx.client, {})).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("gets the charset once, and before the conditions", async () => {
+    const f = inbox(5, SERVERS[0]![1]);
+    let said: unknown[] = [];
+    Object.assign(f.ctx.client, { enabled: new Set(), exec: async (_c: string, attributes: unknown[]) => ((said = attributes), { next: () => {} }) });
+    await sortByArrival(f.ctx.client, { subject: "Grüße" });
+    expect(said.map((a) => (Array.isArray(a) ? "()" : (a as { value: unknown }).value)).slice(0, 5)).toEqual(["RETURN", "()", "()", "UTF-8", "SUBJECT"]);
+  });
+
+  it("is brought out of IDLE first, and a sort that hangs ends the connection", async () => {
+    vi.useFakeTimers();
+    const f = inbox(5, SERVERS[0]![1]);
+    const did: string[] = [];
+    let fail = (_e: Error) => {};
+    Object.assign(f.ctx.client, {
+      preCheck: async () => void did.push("DONE"),
+      exec: () => (did.push("SORT"), new Promise((_r, reject) => (fail = reject))),
+      close: () => (did.push("closed"), fail(new Error("Connection closed"))),
     });
-    Object.defineProperty(client, "mailbox", { get: () => f.ctx.client.mailbox });
-    expect(await f.list({}, { ...f.ctx, client })).toEqual(down(5));
+    const sorted = sortByArrival(f.ctx.client, {}, { waitMs: 1000, onHang: () => did.push("hangs") });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(did).toEqual(["DONE", "SORT"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await sorted).toBeNull();
+    expect(did).toEqual(["DONE", "SORT", "hangs", "closed"]);
+  });
+});
+
+describe("reading a large folder in the background", () => {
+  const [, capabilities] = SERVERS[0]!;
+  const large = () => {
+    const f = inbox(INLINE_DATES + 1, capabilities);
+    f.add("INBOX", "<9999@test>", at(-1));
+    return f;
+  };
+
+  it("is tried again by itself after half a minute, and the state moves then", async () => {
+    vi.useFakeTimers();
+    const f = large();
+    let fails = true;
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => {
+      if (fails) throw new Error("Connection closed");
+      return fn(f.ctx.client);
+    } };
+    const { queryState } = await f.query({ limit: 1 }, { ...f.ctx, pool });
+    await vi.advanceTimersByTimeAsync(29_000);
+    fails = false;
+    expect((await f.query({ limit: 1 }, { ...f.ctx, pool })).queryState).toBe(queryState);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const again = await f.query({ limit: 1 }, { ...f.ctx, pool });
+    expect(again.queryState).not.toBe(queryState);
+    expect(f.numbers(again.ids)).toEqual([INLINE_DATES]);
+  });
+
+  it("takes one folder of an account at a time, the one asked for last first", async () => {
+    const f = fakeFolders(["A", "B", "C", "D"], capabilities);
+    const names = Object.keys(f.folders);
+    for (const name of names) for (let i = 0; i <= INLINE_DATES; i++) f.add(name, `<${i}@test>`, at(i));
+    const took: string[] = [];
+    let busy = 0;
+    const next: (() => void)[] = [];
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => {
+      expect(++busy).toBe(1);
+      await new Promise<void>((resolve) => next.push(resolve));
+      await fn(f.ctx.client);
+      took.push(f.ctx.client.mailbox ? f.ctx.client.mailbox.path : "");
+      busy--;
+    } };
+    for (const name of names) await emailQuery({ accountId: f.accountId, filter: { inMailbox: Object.keys(f.in(name))[0] }, limit: 1 } as never, { ...f.ctx, pool } as never);
+    for (let i = 0; i < names.length; i++) {
+      await soon(() => expect(next).toHaveLength(i + 1));
+      next[i]!();
+    }
+    await soon(() => expect(took).toEqual(["D", "C", "B", "A"]));
+  });
+
+  it("has nothing to say of a folder that was made anew meanwhile", async () => {
+    const f = large();
+    let go: (() => void) | undefined;
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => (await new Promise<void>((resolve) => (go = resolve)), fn(f.ctx.client)) };
+    const { queryState } = await f.query({ limit: 1 }, { ...f.ctx, pool });
+    f.folders.INBOX!.uidValidity = 777;
+    await soon(() => expect(go).toBeDefined());
+    go!();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.calls).toEqual([]);
+    expect((await f.query({ limit: 1 }, f.ctx)).queryState).toBe(queryState);
   });
 });
 
@@ -211,5 +385,68 @@ describe("a server that doesn't sort", () => {
     f.add("INBOX", "<1@test>", at(1));
     f.bump();
     expect(await f.list()).toEqual([3, 1]);
+  });
+
+  it("isn't asked again, nor the database, for what is known of a folder out of order", async () => {
+    const f = inbox(INLINE_DATES + 500, plain);
+    f.add("INBOX", "<9999@test>", at(-1));
+    await f.list({ limit: 1 });
+    const all = vi.spyOn(f.ctx.store, "emailDatesAfter");
+    f.add("INBOX", "<8888@test>", at(-2));
+    f.add("INBOX", "<3000@test>", at(3000));
+    f.deleteElsewhere("INBOX", 1);
+    f.bump();
+    expect(await f.list({ limit: 2 })).toEqual([3000, INLINE_DATES + 499]);
+    expect(await f.list({ position: -3 })).toEqual([1, 9999, 8888]);
+    expect(dates(f)).toHaveLength(2);
+    expect(await f.list({ filter: { inMailbox: f.box, notKeyword: "$seen" }, position: -2 })).toEqual([9999, 8888]);
+    expect(all).not.toHaveBeenCalled();
+  });
+
+  it("orders a small result by its own dates", async () => {
+    const f = inbox(INLINE_DATES + 1, plain);
+    f.add("INBOX", "<9999@test>", at(-1));
+    f.folders.INBOX!.messages.slice(3, -1).forEach((m) => m.flags.add("\\Seen"));
+    const all = vi.spyOn(f.ctx.store, "emailDatesAfter");
+    expect(await f.list({ filter: { inMailbox: f.box, notKeyword: "$seen" } }, f.pooled)).toEqual([0, 9999]);
+    expect(dates(f)).toEqual([`DATES 1,${INLINE_DATES + 2}`]);
+    expect(all).not.toHaveBeenCalled();
+  });
+
+  it("may give a date before 1970, once", async () => {
+    const f = inbox(3, plain);
+    f.add("INBOX", "<101@test>", new Date(-86_400_000));
+    f.add("INBOX", "<102@test>", new Date(0));
+    expect(await f.list()).toEqual([2, 1, 0, 102, 101]);
+    await soon(() => expect(f.ctx.store.emailDatesAfter(f.ctx.account.id, 1, 100, 0, 9)).toHaveLength(5));
+    resetDateOrder();
+    f.bump();
+    expect(await f.list()).toEqual([2, 1, 0, 102, 101]);
+    expect(dates(f)).toHaveLength(1);
+  });
+
+  it("isn't asked again and again for dates it leaves out", async () => {
+    const f = inbox(INLINE_DATES + 1, plain);
+    f.folders.INBOX!.messages.forEach((m) => ((m as { internalDate: unknown }).internalDate = undefined));
+    const asked = vi.fn();
+    const pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => (asked(), fn(f.ctx.client)) };
+    for (let i = 0; i < 3; i++) {
+      f.bump();
+      await f.query({ limit: 1 }, { ...f.ctx, pool });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves no dates of deleted mail behind in a large folder", async () => {
+    const f = inbox(INLINE_DATES + 50, plain);
+    await f.list({ limit: 1 });
+    const kept = () => (f.ctx.store.prep("SELECT count(*) AS n FROM email_cache").get() as { n: number }).n;
+    await soon(() => expect(kept()).toBe(INLINE_DATES + 50));
+    for (let uid = 1; uid <= 30; uid++) f.deleteElsewhere("INBOX", uid);
+    resetDateOrder();
+    f.bump();
+    await f.list({ limit: 1 });
+    await soon(() => expect(kept()).toBe(INLINE_DATES + 20));
   });
 });

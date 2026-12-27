@@ -119,7 +119,7 @@ describe("thread index scan", () => {
     const index = await buildThreadIndex(ctx);
     expect(fetched).toContain("2");
     expect(index.byEmail.size).toBe(2);
-    expect([...store.emailDates(account.id, id, 1, [1, 2, 3]).keys()]).toEqual([1, 2]);
+    expect(store.emailDates(account.id, id, 1, [1, 2, 3]).map(([uid]) => uid)).toEqual([1, 2]);
   });
 
   it("shares one build between requests that arrive together", async () => {

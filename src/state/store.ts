@@ -207,9 +207,10 @@ CREATE TABLE IF NOT EXISTS mailbox_order (
   -- 1 once the server has sorted the folder, and so has read its dates.
   sorted      INTEGER NOT NULL DEFAULT 0,
   -- For a server that doesn't sort: the highest UID whose date was looked at,
-  -- the last of the dates up to there, and 1 when they aren't in order.
+  -- and the last of the dates up to there.
   up_to       INTEGER NOT NULL DEFAULT 0,
   last_date   INTEGER NOT NULL DEFAULT 0,
+  -- 1 when the UIDs aren't in order of date.
   mixed       INTEGER NOT NULL DEFAULT 0
 );
 
@@ -463,6 +464,12 @@ export class Store {
         }
       }
       if (vaultKey) this.prepareSealedValues(vaultKey, file);
+      // Up to 1.3.0 a folder's list was in order of UID. A client that keeps
+      // one from then has to ask again.
+      if (this.meta("list_order") !== "date") {
+        this.db.prepare(`UPDATE state_log SET state = state + 1 WHERE kind = 'email'`).run();
+        this.setMeta("list_order", "date");
+      }
     } catch (e) {
       this.db.close();
       throw e;
@@ -1393,8 +1400,9 @@ export class Store {
     return { sorted: r?.sorted === 1, upTo: r?.up_to ?? 0, lastDate: r?.last_date ?? 0, mixed: r?.mixed === 1 };
   }
 
-  putFolderSorted(mailboxId: number, uidvalidity: number): void {
-    this.prep(`INSERT OR REPLACE INTO mailbox_order(mailbox_id, uidvalidity, sorted) VALUES(?,?,1)`).run(mailboxId, uidvalidity);
+  putFolderSorted(mailboxId: number, uidvalidity: number, mixed: boolean): void {
+    this.prep(`INSERT OR REPLACE INTO mailbox_order(mailbox_id, uidvalidity, sorted, mixed) VALUES(?,?,1,?)`)
+      .run(mailboxId, uidvalidity, mixed ? 1 : 0);
   }
 
   putFolderDates(mailboxId: number, uidvalidity: number, o: FolderOrder): void {
@@ -1402,16 +1410,23 @@ export class Store {
       .run(mailboxId, uidvalidity, o.upTo, o.lastDate, o.mixed ? 1 : 0);
   }
 
-  /** The dates kept of a folder's messages (epoch ms), by UID. */
-  emailDates(accountId: number, mailboxId: number, uidvalidity: number, uids: number[]): Map<number, number> {
-    const out = new Map<number, number>();
-    if (uids.length === 0) return out;
-    const rows = this.prep(
+  /** The dates kept (epoch ms) of these messages of a folder, as [uid, date]. For a few: one lookup each. */
+  emailDates(accountId: number, mailboxId: number, uidvalidity: number, uids: number[]): [number, number][] {
+    return this.prep(
       `SELECT uid, internaldate FROM email_cache
-       WHERE account_id = ? AND mailbox_id = ? AND uid BETWEEN ? AND ? AND uidvalidity = ? AND internaldate > 0`,
-    ).all(accountId, mailboxId, uids[0]!, uids[uids.length - 1]!, uidvalidity) as { uid: number; internaldate: number }[];
-    for (const r of rows) out.set(r.uid, r.internaldate);
-    return out;
+       WHERE account_id = ? AND mailbox_id = ? AND uid IN (SELECT value FROM json_each(?)) AND uidvalidity = ? AND internaldate > 0`,
+    ).raw().all(accountId, mailboxId, JSON.stringify(uids), uidvalidity) as [number, number][];
+  }
+
+  /**
+   * The next `limit` messages of a folder after the UID `after` that anything
+   * is kept of, by UID: [uid, date or 0, 1 when nothing but the date is kept].
+   */
+  emailDatesAfter(accountId: number, mailboxId: number, uidvalidity: number, after: number, limit: number): [number, number, number][] {
+    return this.prep(
+      `SELECT uid, internaldate, thread_id IS NULL AND envelope IS NULL AND bodystructure IS NULL FROM email_cache
+       WHERE account_id = ? AND mailbox_id = ? AND uid > ? AND uidvalidity = ? ORDER BY uid LIMIT ?`,
+    ).raw().all(accountId, mailboxId, after, uidvalidity, limit) as [number, number, number][];
   }
 
   getMailboxScan(accountId: number, mailboxId: number): MailboxScanRow | undefined {

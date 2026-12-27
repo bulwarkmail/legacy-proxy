@@ -73,7 +73,7 @@ describe("legacy method binding", () => {
   it("routes Mailbox/get through the interactive IMAP pool with the bound account", async () => {
     const client = {};
     const account = { id: 7 };
-    const store = {};
+    const store = { getState: () => 0 };
     const get = vi.spyOn(mailbox, "mailboxGet").mockResolvedValue({ accountId: "7", state: "m1", list: [], notFound: [] });
     const withConnection = vi.fn(async (_account, _lane, operation) => operation(client));
     const ctx = { account, store, pool: { withConnection } } as unknown as LegacyContext;
@@ -90,7 +90,7 @@ describe("legacy method binding", () => {
   it("binds concurrent requests to their own accounts and keeps IMAP lazy", async () => {
     const makeContext = (id: number) => {
       const withConnection = vi.fn();
-      const store = {};
+      const store = { getState: () => 0 };
       return { ctx: { account: { id }, pool: { withConnection }, store } as unknown as LegacyContext, withConnection };
     };
     const a = makeContext(7);

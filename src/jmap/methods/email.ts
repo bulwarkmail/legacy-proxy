@@ -11,6 +11,7 @@ import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
+import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -40,6 +41,7 @@ interface MailCtx {
   client: ImapFlow;
   store: Store;
   pool?: ImapPool;
+  emailState?: EmailStateView;
 }
 
 export interface EmailQueryArgs {
@@ -784,7 +786,7 @@ async function emailQuerySingleMailboxFull(
   if (mboxRow.noselect === 1) {
     return {
       ids: [],
-      queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+      queryState: reportedEmailStateString(ctx),
     };
   }
 
@@ -832,10 +834,7 @@ async function emailQuerySingleMailboxFull(
       // "no-change" fast path return an empty diff without recomputing the
       // search server-side. Mailbox-specific staleness still surfaces via
       // the search cache.
-      queryState: encodeEmailState({
-        uidvalidity: 0,
-        modseq: ctx.store.getState(ctx.account.id, "email"),
-      }),
+      queryState: reportedEmailStateString(ctx),
     };
   });
 }
@@ -1055,7 +1054,7 @@ async function emailQueryAccountWideFull(
   );
   return {
     ids: orderedIds,
-    queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+    queryState: reportedEmailStateString(ctx),
   };
 }
 
@@ -1171,7 +1170,7 @@ export async function emailGet(
   const projected = list.map((e) => projectEmailForGet(e, args.properties));
   return {
     accountId: args.accountId,
-    state: accountEmailState(ctx.store, ctx.account.id),
+    state: reportedEmailStateString(ctx),
     list: projected,
     notFound,
   };
@@ -1263,8 +1262,8 @@ export async function emailSet(
 ): Promise<EmailSetResponse> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
 
@@ -1299,8 +1298,10 @@ export async function emailSet(
     changes.incomplete;
   if (mutated) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", changes);
-    if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
+    changeEmailState(ctx, () => {
+      ctx.store.recordChanges(ctx.account.id, "email", changes);
+      if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
+    });
     // Folder counts (totalEmails / unreadEmails) move whenever we add, move,
     // delete, or change Seen — so any successful Email/set mutation also
     // invalidates the Mailbox state. Without this, clients keyed on
@@ -1319,7 +1320,7 @@ export async function emailSet(
   return {
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState: reportedEmailStateString(ctx),
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
     updated: Object.keys(updated).length ? updated : null,
@@ -2267,8 +2268,8 @@ export async function emailImport(
   notCreated: Record<string, SetError> | null;
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
   const created: Record<string, { id: string; blobId: string; threadId: string; size: number }> = {};
@@ -2282,16 +2283,15 @@ export async function emailImport(
   }
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", {
-      created: Object.values(created).map((c) => c.id),
-    });
+    const ids = Object.values(created).map((c) => c.id);
+    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids }));
     ctx.store.bumpState(ctx.account.id, "mailbox");
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, mailboxIdxsOf(Object.values(created).map((c) => c.id))).catch(() => {});
   }
   return {
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState: reportedEmailStateString(ctx),
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
@@ -2508,11 +2508,11 @@ export async function emailCopy(
       "cross-account Email/copy is not supported by the IMAP backend",
     );
   }
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
-  if (args.ifFromInState != null && args.ifFromInState !== oldState) {
+  if (args.ifFromInState != null && args.ifFromInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifFromInState does not match current Email state");
   }
 
@@ -2549,10 +2549,8 @@ export async function emailCopy(
 
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", {
-      created: Object.values(created).map((c) => c.id),
-      destroyed: destroyedNow,
-    });
+    const ids = Object.values(created).map((c) => c.id);
+    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }));
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
@@ -2561,7 +2559,7 @@ export async function emailCopy(
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
 
-  const newState = accountEmailState(ctx.store, ctx.account.id);
+  const newState = reportedEmailStateString(ctx);
   const response: EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     fromAccountId: args.fromAccountId,
     accountId: args.accountId,
