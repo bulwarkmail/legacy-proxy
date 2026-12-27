@@ -74,6 +74,13 @@ describe("blob cache", () => {
     expect(remaining).toBeGreaterThan(0);
   });
 
+  it("looks for old parts and uploads without reading them all", () => {
+    const plan = (sql: string) => (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join();
+    expect(plan("DELETE FROM blob_cache WHERE expires <= 1")).toContain("INDEX");
+    expect(plan("SELECT COALESCE(SUM(size), 0) AS n FROM blob_cache")).toContain("COVERING INDEX");
+    expect(plan("DELETE FROM upload WHERE created_at < 1")).toContain("INDEX");
+  });
+
   it("leaves the cache alone while it fits under the cap", () => {
     for (let i = 0; i < 3; i++) {
       store.putCachedBlob({ id: `B${i}`, accountId: 1, ctype: null, body: Buffer.alloc(100), ttlMs: HOUR });

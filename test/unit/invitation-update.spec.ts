@@ -158,7 +158,7 @@ describe("a series, where the calendar holds days of it", () => {
     file("REQUEST", [...version(1, "20261202T080000Z"), "DTSTART;TZID=Europe/Berlin:20270104T100000", "DURATION:PT30M", "RRULE:FREQ=WEEKLY;COUNT=4", ...more, "SUMMARY:Series", ...people("NEEDS-ACTION")], ...days);
   const add = (ics: string, onlyCheck = false) => result(ics, undefined, onlyCheck, true).then((r) => r.outcome);
   /** The stored event as clients get it. */
-  const event = () => icalToEvents(stored("m1")!)[0]! as { title: string; recurrenceRule: object | null; participants: Record<string, { email: string; participationStatus: string }>; recurrenceOverrides: Record<string, Record<string, unknown>> | null };
+  const event = () => icalToEvents(stored("m1")!)[0]! as Record<string, unknown> & { title: string; recurrenceRule: object | null; participants: Record<string, { email: string; participationStatus: string }>; recurrenceOverrides: Record<string, Record<string, unknown>> | null };
   const answer = (e: Record<string, unknown>) => Object.values((e.participants ?? {}) as Record<string, { email: string; participationStatus: string }>).find((p) => p.email === ME)?.participationStatus;
 
   it("goes in when asked, and the days stay with the answers to them", async () => {
@@ -236,6 +236,77 @@ describe("a series, where the calendar holds days of it", () => {
         expect(stored("m1")!.match(/^LOCATION.*/gm)).toEqual(Array(4).fill(`LOCATION:Room ${n}`));
         expect(stored("m1")!.match(/^RDATE/gm)).toHaveLength(2);
       }
+    });
+
+    describe("a day with something of its own", () => {
+      const TUE = "2027-01-19T10:00:00";
+      const link = (n: number) => `CONFERENCE;VALUE=URI:https://meet.example/${n}`;
+      const texts = (n: number) => [`LOCATION:Room ${n}`, `DESCRIPTION:Agenda ${n}\\, all`, link(n), `URL:https://docs.example/${n}`];
+      const version = (n: number, more: string[] = []) => next(n, [...texts(n), ...more]).replace(`LOCATION:Room ${n}\r\nSUMMARY`, "SUMMARY");
+      /** The Monday at 15:00, and a day beside the series with a title, a room and a length of its own. */
+      const start = async (own: string[]) => {
+        const at15 = [id("11"), ...day("11", "15", ...people("ACCEPTED"), ...texts(1), ...alarm)].map((l) => l.replace("SUMMARY:Review", "SUMMARY:Series").replace("SEQUENCE:3", "SEQUENCE:1"));
+        const other = [id("19"), ...day("19", "09", ...people("ACCEPTED"), ...own, ...alarm)].map((l) => l.replace("20270119T093000Z", "20270119T100000Z"));
+        keep("m1", file(null, at15, other));
+        expect(await add(version(1))).toBe("updated");
+      };
+      const [oneOff, twoOff] = [["LOCATION:Cafe", "DESCRIPTION:Agenda 1, all", link(1), "URL:https://docs.example/1"], ["LOCATION:Room 1", "DESCRIPTION:Bring cake", link(7), "URL:https://docs.example/7"]];
+      const linkOf = (o: Record<string, unknown>) => Object.values((o.virtualLocations ?? event().virtualLocations) as Record<string, { uri: string }>)[0]!.uri.at(-1);
+      const roomOf = (o: Record<string, unknown>) => Object.values((o.locations ?? event().locations) as Record<string, { name: string }>)[0]!.name;
+
+      it("at another time takes what it has in common with the series, and keeps its time and its answer", async () => {
+        await start(oneOff);
+        for (const n of [2, 3]) {
+          expect(await open(version(n))).toBe("updated");
+          const mon = days()[MON]!;
+          expect(mon).toMatchObject({ start: "2027-01-11T15:00:00", alerts: expect.any(Object) });
+          expect([roomOf(mon), mon.description ?? event().description, linkOf(mon), answer(mon)]).toEqual([`Room ${n}`, `Agenda ${n}, all`, String(n), "accepted"]);
+        }
+        expect(stored("m1")!.match(/^URL.*3$/gm)).toHaveLength(3);
+      });
+
+      it("keeps that and takes the rest", async () => {
+        await start(oneOff);
+        await open(version(2));
+        const first = days()[TUE]!;
+        expect([first.title, roomOf(first), first.description ?? event().description, linkOf(first), answer(first)]).toEqual(["Review", "Cafe", "Agenda 2, all", "2", "accepted"]);
+        await start(twoOff);
+        await open(version(2));
+        const second = days()[TUE]!;
+        expect([second.title, roomOf(second), second.description, linkOf(second), answer(second)]).toEqual(["Review", "Room 2", "Bring cake", "7", "accepted"]);
+        expect(stored("m1")!.match(/^URL.*/gm)).toContain("URL:https://docs.example/7");
+        // The higher version of the day stays its version, or an older mail about it would count as newer.
+        expect(stored("m1")!.split("RECURRENCE-ID").at(-1)).toContain("SEQUENCE:3");
+      });
+
+      it("counts neither what the calendar left out nor how it writes things as its own, but guests it does", async () => {
+        const guests = (...names: string[]) => (l: string) => l.replace("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:ben@corp.example", names.map((n) => `ATTENDEE:mailto:${n}@corp.example`).join("\r\n"));
+        const stripped = [id("11"), ...day("11", "15", `ATTENDEE;PARTSTAT=ACCEPTED:mailto:${ME}`, "ATTENDEE:mailto:ben@corp.example", `ORGANIZER:mailto:${OLGA}`), "STATUS:CONFIRMED"];
+        const withDora = [id("19"), ...day("19", "09", ...people("ACCEPTED"))].map(guests("ben", "dora"));
+        keep("m1", file(null, stripped, withDora));
+        await add(version(1).replace(new RegExp(`ATTENDEE\\S*${ME}\r\n`), ""));
+        await open(guests("ben", "carl")(version(2, ["STATUS:TENTATIVE"])));
+        const [, , mon, tue] = stored("m1")!.split("BEGIN:VEVENT");
+        const names = (v: string) => [...v.replace(/\r\n /g, "").matchAll(/ATTENDEE\S*mailto:(\w+)@corp/g)].map((m) => m[1]).filter((n) => !ME.startsWith(n!)).sort();
+        expect([names(mon!), names(tue!)]).toEqual([["ben", "carl"], ["ben", "dora"]]);
+        expect(mon).toContain("STATUS:TENTATIVE");
+        expect(mon).toContain("URL:https://docs.example/2");
+      });
+
+      it("follows a new length unless it has one of its own, and is asked again then", async () => {
+        await start(oneOff);
+        await open(version(2).replace("PT30M", "PT45M"));
+        expect([event().duration, days()[MON]!.duration ?? event().duration, days()[TUE]!.duration]).toEqual(["PT45M", "PT45M", "PT1H"]);
+        expect(days()[MON]!.start).toBe("2027-01-11T15:00:00");
+        expect([answer(days()[MON]!) ?? "needs-action", answer(days()[TUE]!)]).toEqual(["needs-action", "accepted"]);
+      });
+
+      it("that the user took out stays out also with a new length", async () => {
+        await start(oneOff);
+        await set({ update: { [idOf("m1")]: { [`recurrenceOverrides/${TUE}`]: { excluded: true } } } });
+        await open(version(2).replace("PT30M", "PT45M"));
+        expect(Object.keys(days())).toEqual([MON]);
+      });
     });
 
     it("they stay after the user changed the event in the webmail", async () => {

@@ -257,6 +257,7 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
   const keys = messages.map((m) => keyOf(m, delivery.create));
   // Earlier tries at something else no longer count: what is sent now is newer.
   store.invitationsPast(account.id, uid, keys);
+  sendInOrder(messages, keys, ctx, now);
   for (const [i, m] of messages.entries()) {
     try {
       await sendOnce(m, keys[i]!, uid, ctx, delivery, now);
@@ -265,6 +266,8 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
       const canWait = m.method === "CANCEL" && delivery.told.length === 0 && e instanceof Unreachable;
       if (delivery.savesAnyway || (m.courtesy && !canWait)) {
         const reason = reasonOf(e as Error);
+        // The change is saved, and with a deleted meeting there is nothing left to send again.
+        if (e instanceof Unconfirmed) reason.description = `the mail server didn't confirm that it took the message to ${listed(reason.emails ?? [])}, so they may not have got it`;
         delivery.notTold.push(reason);
         log.warn({ method: m.method, err: withoutAddresses(reason.description) }, "an event is changed without telling everybody");
         // The other messages would wait for the same server, and the client for the change.
@@ -289,10 +292,35 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
   }
 }
 
+/**
+ * Somebody taken off a series who still comes on some days gets its
+ * cancellation first and an invitation to the days after it. When an earlier
+ * try got only the second through, the first would now follow it and take the
+ * days away again: then the second goes out once more behind it.
+ */
+function sendInOrder(messages: ItipMessage[], keys: string[], { store, account }: SchedulingCtx, now: number): void {
+  /** Whom of `emails` this try sends the message to. */
+  const goesTo = (key: string, emails: string[]): string[] => {
+    const row = store.invitationMail(account.id, key);
+    if (row?.state === "sent") {
+      const missed = store.missedInvitation(account.id, key, emails);
+      return missed.length ? goesTo(keyOfRest(key), missed) : [];
+    }
+    return !row || (row.state === "sending" && row.at < now - UNCERTAIN_MS) ? emails : [];
+  };
+  const due = new Set<string>();
+  for (const [i, m] of messages.entries()) {
+    const key = keys[i]!;
+    const emails = m.to.map((p) => p.email);
+    if (store.invitationMail(account.id, key)?.state === "sent" && emails.some((e) => due.has(e))) store.dropInvitationMail(account.id, key);
+    for (const e of goesTo(key, emails)) due.add(e);
+  }
+}
+
 /** Nothing went out, and the same try can succeed later. */
 class Unreachable extends JmapError {
-  constructor(emails: string[]) {
-    super("forbidden", "the mail server for sending can't be reached", { reason: { code: "unreachable", emails } });
+  constructor(emails: string[], reply?: string) {
+    super("forbidden", reply ? `the mail server for sending takes no mail now (${oneLine(reply)})` : "the mail server for sending can't be reached", { reason: { code: "unreachable", emails } });
   }
 }
 /** It isn't known whether it went out. */
@@ -402,7 +430,8 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     if (failed.refused.length) {
       throw refuse(`the mail server refused ${refusedList(failed.refused)}, so nobody got the message`, "refused", { emails: failed.refused.map((p) => p.email) });
     }
-    if (!failed.reply) throw new Unreachable(emails);
+    // A 4xx to the greeting, the sign-in, the sender or the message (RFC 5321 §4.2.1): it asks to try again later.
+    if (!failed.reply || failed.reply.startsWith("4")) throw new Unreachable(emails, failed.reply ?? undefined);
     throw refuse(`the mail server refused the message (${oneLine(failed.reply)})`, "messageRefused", { emails });
   }
 }

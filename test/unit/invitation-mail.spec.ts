@@ -12,6 +12,7 @@ useInvitationHarness();
 
 const BEN = "ben@corp.example";
 const CARA = "cara@other.example";
+const DORA = "dora@corp.example";
 const create = (event: Record<string, unknown> = meeting([BEN, CARA])) => set({ create: { n: event } });
 const update = (patch: Record<string, unknown>, asked = true) => set({ update: { [idOf("m1")]: patch } }, asked);
 const refusal = { type: "forbidden", description: expect.any(String), reason: expect.any(Object) };
@@ -242,6 +243,37 @@ describe("a mail that can't be sent", () => {
     expect((await set({ destroy: [idOf("m1")] }, false)).destroyed).toHaveLength(1);
   });
 
+  it.each<[string, () => void]>([
+    ["as it greets", () => (servers.greeting = "421 4.3.2 too busy")],
+    ["at the sender", () => (servers.takesSender = "451 4.7.1 try later")],
+    ["when it has the message", () => (servers.rejects = "452 4.3.1 no space")],
+  ])("keeps the meeting too while the mail server puts it off (%s), and cancels it later", async (_what, breaks) => {
+    await create();
+    mails.length = 0;
+    breaks();
+    const { notDestroyed } = await set({ destroy: [idOf("m1")] });
+    expect(notDestroyed![idOf("m1")]).toEqual({ type: "forbidden", description: expect.stringMatching(/takes no mail now \(4\d\d /), reason: { code: "unreachable", emails: [BEN, CARA] } });
+    expect(files.size).toBe(1);
+    Object.assign(servers, { greeting: "220 test ESMTP", takesSender: "250 ok", rejects: null });
+    expect(await set({ destroy: [idOf("m1")] })).toMatchObject({ destroyed: [idOf("m1")] });
+    expect(mails.map((m) => m.to)).toEqual([[BEN, CARA]]);
+  });
+
+  it("deletes the meeting when the mail server refuses the message for good", async () => {
+    await create();
+    servers.takesSender = "550 5.7.1 not you";
+    const res = await set({ destroy: [idOf("m1")] });
+    expect(res.destroyed).toHaveLength(1);
+    expect(res.notTold![idOf("m1")]).toEqual([{ code: "messageRefused", emails: [BEN, CARA], description: expect.any(String) }]);
+  });
+
+  it("doesn't ask to send again what a deleted meeting can't", async () => {
+    await create();
+    servers.hangUp = true;
+    const [reason] = (await set({ destroy: [idOf("m1")] })).notTold![idOf("m1")]!;
+    expect(reason).toEqual({ code: "uncertain", emails: [BEN, CARA], description: `the mail server didn't confirm that it took the message to ${BEN}, ${CARA}, so they may not have got it` });
+  });
+
   it("lets a guest be removed whom the server refuses for good, not one it refuses for now", async () => {
     await create();
     servers.refuse.set(CARA, "451 4.7.1 try later");
@@ -305,6 +337,36 @@ describe("never twice", () => {
     await set({ destroy: [idOf("m1")] });
     expect((await create(meeting([BEN, CARA], { uid: "m3" }))).created).toHaveProperty("n.uid", "m3");
     expect(mails).toHaveLength(3);
+  });
+
+  it("forgets a message with the one that went to those it hadn't reached", () => {
+    for (const key of ["k", "rest k", "other"]) store.claimInvitationMail(account.id, key, { uid: "m1", messageId: key, method: "REQUEST", sequence: 1, at: 1 }, 0);
+    store.dropInvitationMail(account.id, "k");
+    expect(["k", "rest k", "other"].map((key) => store.invitationMail(account.id, key)?.messageId)).toEqual([undefined, undefined, "other"]);
+  });
+
+  // Both guests come off the series and stay on one day: a cancellation, then an invitation to that day.
+  it.each<[string, () => void, string[][]]>([
+    ["reach one of them", () => Object.assign(servers, { refuse: new Map([[CARA, "550 5.1.1 no such user"]]), refusals: 1 }), [[DORA], [CARA, DORA], [CARA], [CARA, DORA]]],
+    ["reach nobody for certain", () => Object.assign(servers, { oldClient: true, hangUp: true, hangUps: 1 }), [[CARA, DORA], [CARA, DORA], [CARA, DORA], [CARA, DORA]]],
+  ])("sends the days somebody keeps behind the cancellation of the series, when that didn't %s at first", async (_what, breaks, to) => {
+    const day = "2027-01-05T10:00:00";
+    const recurrenceOverrides = { [day]: { title: "Review", start: day, ...withGuests([BEN, CARA, DORA]) } };
+    const change = { ...withGuests([BEN]), recurrenceOverrides };
+    await create(meeting([BEN, CARA, DORA], { recurrenceRule: { frequency: "daily", count: 3 }, recurrenceOverrides }));
+    mails.length = 0;
+    breaks();
+    servers.putFails = 503;
+    await update(change);
+    // Tried again once it may be, and once more: then everybody has everything.
+    for (let i = 0; i < 2; i++) {
+      wait(16 * 60_000);
+      await update(change);
+    }
+    servers.putFails = null;
+    expect((await update(change)).updated).toHaveProperty(idOf("m1"));
+    expect(mails.map((m) => m.to)).toEqual(to);
+    expect(await Promise.all(mails.map(async (m) => /METHOD:(\w+)/.exec((await read(m)).ics)![1]))).toEqual(["CANCEL", "REQUEST", "CANCEL", "REQUEST"]);
   });
 
   it("tells of a change made in two tabs at once a single time", async () => {

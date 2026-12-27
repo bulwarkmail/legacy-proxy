@@ -241,6 +241,9 @@ CREATE TABLE IF NOT EXISTS blob_cache (
   body       BLOB NOT NULL,
   expires    INTEGER NOT NULL
 );
+-- Both columns are asked for with each new part, and expires is behind the
+-- body: without the index all the parts are read for it.
+CREATE INDEX IF NOT EXISTS blob_cache_expires ON blob_cache(expires, size);
 
 -- The email id a message got by a move, by the id it had before, for clients
 -- that still use that one (jmap/movedEmails.ts). NULL: moved, new id unknown.
@@ -262,6 +265,8 @@ CREATE TABLE IF NOT EXISTS upload (
   body       BLOB NOT NULL,
   created_at INTEGER NOT NULL
 );
+-- As for blob_cache.
+CREATE INDEX IF NOT EXISTS upload_created ON upload(created_at);
 
 -- One row per account: the editable Identity properties (signatures, display
 -- name, replyTo, bcc). The base identity is always derived from the IMAP
@@ -1475,7 +1480,8 @@ export class Store {
 
   /** The message didn't go out. */
   dropInvitationMail(accountId: number, key: string): void {
-    this.prep(`DELETE FROM invitation_mail WHERE account_id = ? AND key = ?`).run(accountId, key);
+    // With the one that went to those it hadn't reached.
+    this.prep(`DELETE FROM invitation_mail WHERE account_id = ? AND key IN (?, 'rest ' || ?)`).run(accountId, key, key);
   }
 
   /** The event's messages but those in `keep` are out of date. What a cancellation went out with stays known. */

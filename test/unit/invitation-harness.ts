@@ -26,6 +26,11 @@ const usual = {
   dav: "1, 2, 3, calendar-access" as string | null,
   /** Addresses refused at RCPT TO, with the reply. */
   refuse: new Map<string, string>(),
+  /** How many refusals it takes until such an address is accepted. */
+  refusals: Infinity,
+  /** The greeting, and the reply to MAIL FROM. */
+  greeting: "220 test ESMTP",
+  takesSender: "250 ok",
   /** Closes every connection at once. */
   down: false,
   /** Takes connections and says nothing. */
@@ -40,6 +45,8 @@ const usual = {
   noSmtp: false,
   /** Closes the connection once it has the message, without an answer. */
   hangUp: false,
+  /** How often it does. */
+  hangUps: Infinity,
   /** The reply to a message, when it isn't taken. */
   rejects: null as string | null,
   /** With a faked clock: how much later a refusal at RCPT TO or a hang-up comes. */
@@ -128,7 +135,7 @@ export function useInvitationHarness(): void {
       connections.n++;
       if (servers.down) return sock.destroy();
       if (servers.silent) return;
-      sock.write("220 test ESMTP\r\n");
+      sock.write(`${servers.greeting}\r\n`);
       sock.on("data", (chunk) => {
         buf += chunk.toString("utf8");
         for (;;) {
@@ -143,7 +150,7 @@ export function useInvitationHarness(): void {
               continue;
             }
             mails.push({ ...mail!, raw: line });
-            if (servers.hangUp) {
+            if (servers.hangUp && --servers.hangUps >= 0) {
               if (servers.late) vi.setSystemTime(Date.now() + servers.late);
               return sock.destroy();
             }
@@ -153,9 +160,10 @@ export function useInvitationHarness(): void {
           const address = /<(.*?)>/.exec(line)?.[1] ?? "";
           if (/^EHLO/i.test(line)) sock.write("250-test\r\n250 AUTH PLAIN\r\n");
           else if (/^AUTH/i.test(line)) sock.write("235 ok\r\n");
-          else if (/^MAIL/i.test(line)) (mail = { from: address, to: [], raw: "" }), sock.write("250 ok\r\n");
+          else if (/^MAIL/i.test(line)) (mail = { from: address, to: [], raw: "" }), sock.write(`${servers.takesSender}\r\n`);
           else if (/^RCPT/i.test(line)) {
             const no = servers.refuse.get(address);
+            if (no && --servers.refusals <= 0) servers.refuse.clear();
             if (!no) mail!.to.push(address);
             else if (servers.late) vi.setSystemTime(Date.now() + servers.late);
             sock.write(`${no ?? "250 ok"}\r\n`);
