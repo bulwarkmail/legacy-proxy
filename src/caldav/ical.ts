@@ -380,6 +380,14 @@ export function participantId(email: string): string {
   return "p" + crypto.createHash("sha1").update(email.toLowerCase()).digest("base64url").slice(0, 10);
 }
 
+/** What a guest wrote with their answer, on their ATTENDEE line as Google and Apple write it, in the notation of RFC 6868. */
+export const COMMENT = "X-RESPONSE-COMMENT";
+const CARETS: Record<string, string> = { n: "\n", "'": '"', "^": "^" };
+
+export function commentOn(p: ParsedLine): string | null {
+  return p.params[COMMENT]?.join(",").replace(/\^([n'^])/g, (_, c: string) => CARETS[c]!) || null;
+}
+
 function* participants(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, Record<string, unknown>> = {};
   let n = 0;
@@ -421,6 +429,7 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
       ...(kind ? { kind } : {}),
       ...(p.params.RSVP?.[0]?.toUpperCase() === "TRUE" ? { expectReply: true } : {}),
       ...(sentBy ? { sentBy } : {}),
+      ...(commentOn(p) ? { participationComment: commentOn(p) } : {}),
       ...(agent ? { scheduleAgent: agent } : {}),
     };
   }

@@ -11,6 +11,7 @@ import { currentEmailId } from "./movedEmails.js";
 import type { AccountRow, Store } from "../state/store.js";
 import { inTurn } from "../util/slices.js";
 import { log } from "../util/log.js";
+import { JmapError } from "./errors.js";
 
 // Blob cache bounds, shared with the download route and set from the config
 // at start (BLOB_CACHE_*). The total cap keeps the database file bounded; the
@@ -55,7 +56,7 @@ function locate(blobId: string, ctx: { account: AccountRow; store: Store }) {
   return mbox ? { part, email, mbox } : null;
 }
 
-/** These header fields of the mail a part belongs to, as its lines were and in their order; null when there is no such mail. */
+/** These header fields of the mail a part belongs to, as its lines were and in their order; null when the mail is no longer there. */
 export async function mailHeadersOf(blobId: string, names: string[], ctx: { account: AccountRow; store: Store; pool: ImapPool }): Promise<Buffer | null> {
   const at = locate(blobId, ctx);
   if (!at) return null;
@@ -63,7 +64,9 @@ export async function mailHeadersOf(blobId: string, names: string[], ctx: { acco
     withMailbox(client, at.mbox.name, async () => {
       if (!isFolderOf(client, at.email.uidvalidity)) return null;
       const msg = await client.fetchOne(`${at.email.uid}`, { uid: true, headers: names }, { uid: true });
-      return msg && msg.headers ? msg.headers : null;
+      if (!msg) return null;
+      if (!msg.headers) throw new JmapError("serverUnavailable", "the mail server didn't hand out the header of this mail; try again later");
+      return msg.headers;
     }),
   );
 }

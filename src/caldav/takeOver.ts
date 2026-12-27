@@ -10,8 +10,8 @@ import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
 import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 
-const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
-const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
+export const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
+export const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
 
 /** RFC 5545 §3.3.8: an INTEGER goes no higher. */
 export const MAX_SEQUENCE = 2 ** 31 - 1;
@@ -121,11 +121,11 @@ function* keyed(events: Component[], keyOf: (v: Component) => string | null): St
 
 const WHEN = ["RECURRENCE-ID", "DTSTART", "DTEND", "DURATION"];
 const whenLines = (v: Component) => v.props.filter((p) => WHEN.includes(p.name));
-const repeats = (v: Component) => v.props.some((p) => p.name === "RRULE" || p.name === "RDATE");
-const isCancelled = (v: Component) => prop(v, "STATUS")?.value.trim().toUpperCase() === "CANCELLED";
+export const repeats = (v: Component) => v.props.some((p) => p.name === "RRULE" || p.name === "RDATE");
+export const isCancelled = (v: Component) => prop(v, "STATUS")?.value.trim().toUpperCase() === "CANCELLED";
 
 /** A day of the series `master` with everything the series says, at the time `when`. */
-const dayOf = (master: Component, when: ParsedLine[]): Component => ({
+export const dayOf = (master: Component, when: ParsedLine[]): Component => ({
   type: "VEVENT",
   props: [...when, ...master.props.filter((p) => !WHEN.includes(p.name) && !["RRULE", "RDATE", "EXDATE"].includes(p.name))],
   children: master.children,
@@ -146,7 +146,7 @@ function sayingOf(v: Component, name: string, mine: Set<string>): string {
 }
 
 /** From when to when a whenOf is, in milliseconds, and whether in whole days; the rest of it says how it repeats. */
-const spanOf = (when: string) => JSON.parse(when) as [from: number, to: number, date: boolean, ...rest: unknown[]];
+export const spanOf = (when: string) => JSON.parse(when) as [from: number, to: number, date: boolean, ...rest: unknown[]];
 /** A whenOf without how long it takes. */
 const startIn = (when: string) => JSON.stringify(spanOf(when).filter((_, i) => i !== 1));
 
