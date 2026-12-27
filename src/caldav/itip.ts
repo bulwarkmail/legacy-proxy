@@ -44,7 +44,7 @@ export interface ItipMessage {
   /** About the user taking the event out of their calendar, which goes ahead without it. */
   courtesy: boolean;
   /** A cancellation of the whole event for its recipients. */
-  off: boolean;
+  off: string[];
   /** The same for the same message about the same change of the same stored event. */
   fingerprint: string;
   /** For a new event: what it says and whom it goes to, without the event's UID. */
@@ -272,7 +272,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     }
     if (isIn && (!wasIn || changed)) {
       const without = [...own].filter(([key, s]) => !s.is.has(email) && !isGone(isDays[key])).map(([key]) => key).sort();
-      add(p, { method: "REQUEST", keys: null, without, fresh: !was || !reach.invited(email), last: false });
+      add(p, { method: "REQUEST", keys: null, without, fresh: !wasIn, last: false });
       continue;
     }
     if (wasIn && !isIn) add(p, { method: "CANCEL", keys: null, without: [], fresh: false, last: false });
@@ -285,7 +285,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
       if (b && (!a || changedDays.has(key))) ask.push(key);
       else if (a && !b) cancel.push(key);
     }
-    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !reach.invited(email), last: wasIn && !isIn });
+    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => s.was.has(email)), last: wasIn && !isIn });
     if (cancel.length) add(p, { method: "CANCEL", keys: cancel.sort(), without: [], fresh: false, last: false });
   }
   // Those who are to come hear of it first: when that can't be sent, nobody has
@@ -385,6 +385,8 @@ export function messagesToGuests(before: StoredEvent | null, after: StoredEvent 
   if (after && (drafts.length * everybody(after.event).length > MAX_LINES || drafts.length * after.ics.length > MAX_CHARS)) {
     throw new JmapError("forbidden", "the event is too large for that many different messages");
   }
+  // Off the series, but still coming on some days.
+  const staying = new Set(drafts.filter((d) => d.last).flatMap((d) => d.to.map((p) => lower(p.email))));
   const digests = new Map<StoredEvent, string>();
   const messages = drafts.map((d) => {
     const src = d.method === "REQUEST" ? after! : before!;
@@ -422,8 +424,12 @@ export function messagesToGuests(before: StoredEvent | null, after: StoredEvent 
       });
       return { ics, about, repeats };
     };
-    const kind = d.method === "CANCEL" ? "cancellation" : d.fresh ? "invitation" : "update";
-    return make({ method: d.method, from: organizer, to, kind, sequence, ends, courtesy: after === null, off: d.method === "CANCEL" && !d.keys, build }, [digests.get(src), d.keys, d.without]);
+    // Who was invited from here only decides on the wording: a try repeated
+    // after some of them were told has to make the same messages.
+    const isNews = d.fresh || !to.some((p) => reach.invited(p.email));
+    const kind = d.method === "CANCEL" ? "cancellation" : isNews ? "invitation" : "update";
+    const off = d.method === "CANCEL" && !d.keys ? to.map((p) => p.email).filter((email) => !staying.has(lower(email))) : [];
+    return make({ method: d.method, from: organizer, to, kind, sequence, ends, courtesy: after === null, off, build }, [digests.get(src), d.keys, d.without]);
   });
   return { messages, ...others };
 }
@@ -492,7 +498,7 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
         };
       };
       out.push(make(
-        { method: "REPLY", from: me.email, to: [{ name: organizer.name, email: organizer.email }], kind: answer, sequence: Number(src.event.sequence) || 0, ends: null, courtesy, off: false, build },
+        { method: "REPLY", from: me.email, to: [{ name: organizer.name, email: organizer.email }], kind: answer, sequence: Number(src.event.sequence) || 0, ends: null, courtesy, off: [], build },
         [says, keys],
       ));
     }

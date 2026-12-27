@@ -889,7 +889,7 @@ class Scheduling {
       }
       store?.invitationSaved(account.id, uid);
       if (after === null) store?.dropInvitedGuests(account.id, uid);
-      else for (const m of plan.messages) if (m.off) store?.dropInvitedGuests(account.id, uid, m.to.map((p) => p.email));
+      else for (const m of plan.messages) if (m.off.length) store?.dropInvitedGuests(account.id, uid, m.off);
     } finally {
       if (delivery.raws.length) await fileInSent(delivery.raws, ctx);
     }

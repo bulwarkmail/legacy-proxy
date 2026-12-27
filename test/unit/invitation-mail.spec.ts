@@ -222,8 +222,8 @@ describe("a mail that can't be sent", () => {
 
   it.each<[string, () => void, string, number]>([
     ["refuses a guest for good, without a code", () => servers.refuse.set(CARA, "550 Unrouteable address"), "cara@other.example (550 Unrouteable address)", 1],
-    ["refuses a guest for now", () => servers.refuse.set(CARA, "451 4.7.1 try later"), "try later", 0],
-    ["can't be reached", () => (servers.down = true), "can't be reached", 0],
+    ["refuses a guest for now", () => servers.refuse.set(CARA, "451 4.7.1 try later"), "try later", 1],
+    ["refuses the only guest left", () => [BEN, CARA].forEach((who) => servers.refuse.set(who, "451 4.7.1 try later")), "try later", 0],
   ])("lets the organizer delete the meeting when it %s, and says who missed it", async (_what, breaks, why, sent) => {
     await create();
     mails.length = 0;
@@ -232,6 +232,14 @@ describe("a mail that can't be sent", () => {
     expect(res.destroyed).toHaveLength(1);
     expect(res).toHaveProperty(["notTold", idOf("m1")], expect.stringContaining(why));
     expect(mails).toHaveLength(sent);
+  });
+
+  it("keeps the meeting while the mail server can't be reached, as nobody could cancel it afterwards", async () => {
+    await create();
+    servers.down = true;
+    expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toEqual({ [idOf("m1")]: { type: "forbidden", description: "the mail server for sending can't be reached" } });
+    expect(files.size).toBe(1);
+    expect((await set({ destroy: [idOf("m1")] }, false)).destroyed).toHaveLength(1);
   });
 
   it("lets a guest be removed whom the server refuses for good, not one it refuses for now", async () => {
@@ -268,6 +276,17 @@ describe("never twice", () => {
     await update({ start: "2027-01-04T14:00:00" });
     expect(mails).toHaveLength(2);
     expect(stored("m1")).toContain("20270104T140000");
+  });
+
+  it("only saves then too when the change adds a guest", async () => {
+    await create(meeting([BEN]));
+    const change = { title: "Another title", ...withGuests([BEN, CARA]) };
+    servers.putFails = 507;
+    await update(change);
+    const sent = mails.length;
+    servers.putFails = null;
+    expect((await update(change)).updated).toHaveProperty(idOf("m1"));
+    expect(mails).toHaveLength(sent);
   });
 
   it("doesn't invite again when the answer to a saved event was lost, and does for one made after it was deleted", async () => {
@@ -456,6 +475,10 @@ describe("what guests hear of a change", () => {
     await update({ ...with_(CARA), [`recurrenceOverrides/${DAY}`]: with_(BEN, CARA) });
     const got = await Promise.all(mails.map(async (m) => [m.to[0], /METHOD:(\w+)/.exec((await read(m)).ics)![1]]));
     expect(got).toEqual([[CARA, "REQUEST"], [BEN, "CANCEL"], [BEN, "REQUEST"]]);
+    // Still a guest on that day, who hears when it is off.
+    mails.length = 0;
+    expect(await set({ destroy: [idOf("m1")] })).not.toHaveProperty("notTold");
+    expect(mails.flatMap((m) => m.to).sort()).toEqual([BEN, CARA]);
   });
 
   it("nothing at all, when there are too many guests or too many different messages", async () => {

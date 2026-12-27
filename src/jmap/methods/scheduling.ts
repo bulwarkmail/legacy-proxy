@@ -188,7 +188,9 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
     try {
       await sendOnce(m, keys[i]!, uid, ctx, delivery, now);
     } catch (e) {
-      if (m.courtesy) {
+      // Later it can be sent, and once the meeting is gone nobody can cancel it any more.
+      const canWait = m.method === "CANCEL" && !delivery.told && e instanceof Unreachable;
+      if (m.courtesy && !canWait) {
         delivery.notTold.push((e as Error).message);
         log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event was taken out of the calendar without telling everybody");
         continue;
@@ -201,6 +203,9 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
     if (delivery.raws.reduce((sum, r) => sum + r.length, 0) > MAX_HELD_BYTES) await fileInSent(delivery.raws.splice(0), ctx);
   }
 }
+
+/** Nothing went out, and the same try can succeed later. */
+class Unreachable extends JmapError {}
 
 const UNCERTAIN = "the mail server didn't confirm that it took the message, so it may have gone out; wait 15 minutes before you send it again";
 
@@ -250,8 +255,9 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
       envelopeFrom: identity.email,
       rcptTo: m.to.map((p) => p.email),
       raw,
-      // Somebody who can't get mail is no reason to keep a meeting, or a guest in it.
-      ...(m.method === "CANCEL" ? { mayMiss: isFinal } : {}),
+      // Somebody who can't get mail is no reason to keep a guest in a meeting,
+      // nor to leave the others without word when it is deleted.
+      ...(m.method === "CANCEL" ? { mayMiss: m.courtesy ? () => true : isFinal } : {}),
     });
     store.invitationSent(account.id, key);
     invited();
@@ -271,7 +277,8 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     if (failed.refused.length) {
       throw refuse(`the mail server refused ${refusedList(failed.refused)}, so nobody got the message`);
     }
-    throw refuse(failed.reply ? `the mail server refused the message (${oneLine(failed.reply)})` : "the mail server for sending can't be reached");
+    if (!failed.reply) throw new Unreachable("forbidden", "the mail server for sending can't be reached");
+    throw refuse(`the mail server refused the message (${oneLine(failed.reply)})`);
   }
 }
 
