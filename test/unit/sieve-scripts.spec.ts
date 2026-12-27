@@ -861,7 +861,7 @@ describe("session", () => {
   const caps = { implementation: "FakeSieve 1.0", extensions: ["fileinto", "include"], notify: [], maxRedirects: 4 };
 
   it("advertises RFC 9661 when the provider has ManageSieve, implementation at the session level only", () => {
-    const session = buildSession(cfg, ctx.account, ctx.provider, caps);
+    const session = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(session.capabilities["urn:ietf:params:jmap:sieve"]).toEqual({ implementation: "FakeSieve 1.0" });
     expect(session.accounts[accountId]!.accountCapabilities["urn:ietf:params:jmap:sieve"]).toMatchObject({
       sieveExtensions: ["fileinto", "include"],
@@ -869,20 +869,20 @@ describe("session", () => {
       notificationMethods: null,
     });
     expect(session.primaryAccounts["urn:ietf:params:jmap:sieve"]).toBe(accountId);
-    const without = buildSession(cfg, ctx.account, { ...ctx.provider, sieve: null }, caps);
+    const without = buildSession(cfg, "id", ctx.account, { ...ctx.provider, sieve: null }, caps);
     expect(without.capabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
   });
 
   it("leaves RFC 9661 out while the server's capabilities are not known, and changes its state with them", () => {
-    const unknown = buildSession(cfg, ctx.account, ctx.provider, null);
+    const unknown = buildSession(cfg, "id", ctx.account, ctx.provider, null);
     expect(unknown.capabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.accounts[accountId]!.accountCapabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.primaryAccounts).not.toHaveProperty("urn:ietf:params:jmap:sieve");
-    expect(unknown.state).toBe(`s${accountId}`);
+    expect(unknown.state).toBe(`s${accountId}-id`);
 
-    const known = buildSession(cfg, ctx.account, ctx.provider, caps);
+    const known = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(known.state).not.toBe(unknown.state);
-    expect(buildSession(cfg, ctx.account, ctx.provider, { ...caps, extensions: ["fileinto"] }).state).not.toBe(known.state);
-    expect(buildSession(cfg, ctx.account, ctx.provider, { ...caps }).state).toBe(known.state);
+    expect(buildSession(cfg, "id", ctx.account, ctx.provider, { ...caps, extensions: ["fileinto"] }).state).not.toBe(known.state);
+    expect(buildSession(cfg, "id", ctx.account, ctx.provider, { ...caps }).state).toBe(known.state);
   });
 });

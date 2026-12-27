@@ -461,6 +461,13 @@ export class Store {
   private stmts = new Map<string, Statement>();
 
   /**
+   * A random id of this data folder, made once. It goes with the accounts in a
+   * backup, and a new folder, which numbers its accounts from 1 again, gets
+   * another one.
+   */
+  readonly installationId: string;
+
+  /**
    * Opens `proxy.db` in `dataDir`. With `vaultKey` (the server passes it) the
    * sealed credentials are checked against the key first: a key that doesn't
    * open them throws {@link VaultKeyMismatch} before any row is changed, and
@@ -486,6 +493,9 @@ export class Store {
         }
       }
       if (vaultKey) this.prepareSealedValues(vaultKey, file);
+      // Of two proxies that start on a new folder at once, the second takes the first one's.
+      this.db.prepare(`INSERT OR IGNORE INTO meta(key, value) VALUES('installation_id', ?)`).run(crypto.randomUUID());
+      this.installationId = this.meta("installation_id")!;
     } catch (e) {
       this.db.close();
       throw e;
