@@ -71,6 +71,30 @@ describe("a guest's answer to the user's meeting", () => {
     for (const m of mails) expect((await read(m)).ics).not.toMatch(/between us|X-BULWARK/);
   });
 
+  it("goes with its comment when the guests are asked again, and isn't taken for the answer to that", async () => {
+    keep("m1", calendar(null, meeting()));
+    const first = { more: ["COMMENT:10 minutes late"] };
+    await answer(first);
+    // The webmail sends the status alone, or the guest with the comment they had.
+    const move = (start: string, comment = {}) => set({ update: { [idOf("m1")]: { start, participants: Object.fromEntries(Object.entries(event().participants).map(([k, p]) => {
+      const { participationComment: _c, ...rest } = p;
+      return [k, p.email === ME ? p : { ...rest, ...comment, participationStatus: "needs-action" }];
+    })) } } });
+    await move("2027-01-04T12:00:00", { participationComment: "10 minutes late" });
+    expect(guestIn(event().participants)).toMatchObject({ participationStatus: "needs-action" });
+    expect(stored("m1")).not.toContain("10 minutes late");
+    expect(await outcome(first)).toBe("olderVersion");
+    // Back at the time it was to.
+    await move("2027-01-04T10:00:00");
+    expect(await outcome(first)).toBe("olderVersion");
+    expect(statuses()[0]).toBe("needs-action");
+    // The next one counts, also from a program with a slow clock, or one that names no version.
+    const now = new Date(Date.now() + 60_000).toISOString().replace(/[-:]|\.\d{3}/g, "");
+    expect(await outcome({ seq: 0, stamp: now }, { onlyCheck: true })).toBe("newer");
+    expect(await outcome({ seq: 4, status: "TENTATIVE", stamp: "20261202T080001Z" })).toBe("updated");
+    expect(statuses()[0]).toBe("tentative");
+  });
+
   it("doesn't replace a newer one, whichever mail is opened last", async () => {
     keep("m1", calendar(null, meeting()));
     await answer({ status: "DECLINED", stamp: "20261205T080000Z" });
@@ -231,6 +255,35 @@ describe("a series", () => {
     expect(benOn(MON)).toBe("accepted");
     // The answer to a day from before the one to the series says nothing any more.
     expect(await open(calendar("REPLY", about("18", { status: "DECLINED", stamp: "20261201T090000Z", when: [] })))).toMatchObject({ outcome: "olderAnswer" });
+  });
+
+  it("goes with its comment for the one day the guests are asked again for", async () => {
+    keep("m1", calendar(null, meeting(WEEKLY)));
+    const late = { more: ["COMMENT:10 minutes late"] };
+    await answer(late);
+    const askAgain = (start: string) => set({ update: { [idOf("m1")]: { [`recurrenceOverrides/${MON}`]: { start, participants: Object.fromEntries(Object.entries(event().participants).map(([k, p]) => [k, p.email === ME ? p : { ...p, participationStatus: "needs-action" }])) } } } });
+    await askAgain("2027-01-11T15:00:00");
+    const lineOn = (n: number) => stored("m1")!.replace(/\r\n /g, "").split("BEGIN:VEVENT")[n]!.match(/ATTENDEE[^\r]*ben@[^\r]*/)![0];
+    expect(lineOn(1)).toContain("10 minutes late");
+    expect(lineOn(2)).toContain("PARTSTAT=NEEDS-ACTION");
+    expect(lineOn(2)).not.toContain("10 minutes late");
+    // Back at its time: neither the old answer to the series nor one to that day counts for it.
+    await askAgain(MON);
+    expect(await open(calendar("REPLY", about("11")))).toMatchObject({ outcome: "olderVersion" });
+    keep("m1", stored("m1")!.replace(/PARTSTAT=ACCEPTED/, "PARTSTAT=NEEDS-ACTION"));
+    expect(await outcome({ stamp: "20261202T090000Z" })).toBe("updated");
+    expect([lineOn(1), lineOn(2)].map((l) => /PARTSTAT=([A-Z-]+)/.exec(l)![1])).toEqual(["ACCEPTED", "NEEDS-ACTION"]);
+  });
+
+  it("goes in for the changed days as well when the guests were asked again for all of it", async () => {
+    const accepted = (l: string) => l.replace(/PARTSTAT=NEEDS-ACTION/, "PARTSTAT=ACCEPTED");
+    keep("m1", calendar(null, meeting(WEEKLY).map(accepted), day("18", "10", "ACCEPTED", own).map(accepted)));
+    const ask = (p: People) => Object.fromEntries(Object.entries(p).map(([k, x]) => [k, x.email === ME ? x : { ...x, participationStatus: "needs-action" }]));
+    const key = "2027-01-18T10:00:00";
+    await set({ update: { [idOf("m1")]: { title: "Planning again", participants: ask(event().participants), [`recurrenceOverrides/${key}`]: { title: "Review", participants: ask(event().participants) } } } });
+    expect([statuses()[0], benOn(key) ?? "as the series"]).toEqual(["needs-action", "as the series"]);
+    expect(await outcome({ seq: 3, stamp: "20261210T080000Z" })).toBe("updated");
+    expect([statuses()[0], benOn(key) ?? "as the series"]).toEqual(["accepted", "as the series"]);
   });
 
   it("leaves a day that was moved after the version the answer is to", async () => {

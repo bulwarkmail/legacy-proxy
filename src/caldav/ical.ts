@@ -382,6 +382,12 @@ export function participantId(email: string): string {
 
 /** What a guest wrote with their answer, on their ATTENDEE line as Google and Apple write it, in the notation of RFC 6868. */
 export const COMMENT = "X-RESPONSE-COMMENT";
+/**
+ * On the line of a guest this proxy writes to: SEQUENCE and DTSTAMP of the
+ * answer it holds, so that an older mail opened later doesn't replace it. At
+ * NEEDS-ACTION those of the version the guest was asked again with.
+ */
+export const ANSWERED = "X-BULWARK-ANSWERED";
 const CARETS: Record<string, string> = { n: "\n", "'": '"', "^": "^" };
 
 export function commentOn(p: ParsedLine): string | null {
@@ -454,13 +460,18 @@ function participantLines(c: Component | undefined): Map<string, ParsedLine> {
   return out;
 }
 
-function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record<string, unknown>, original: ParsedLine | undefined): string {
+/** `sequence` is the event's, for a guest who is asked again. */
+function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record<string, unknown>, original: ParsedLine | undefined, sequence: number): string {
   // [name, value, already in wire form]
   const params: [string, string, boolean?][] = [];
+  const stat = typeof p.participationStatus === "string" ? p.participationStatus.toUpperCase() : "NEEDS-ACTION";
+  // What the guest wrote with the answer goes with it.
+  const isAskedAgain = name === "ATTENDEE" && stat === "NEEDS-ACTION" && (original?.params.PARTSTAT?.[0]?.toUpperCase() ?? stat) !== stat;
   if (p.name) params.push(["CN", String(p.name)]);
   for (const [k, vs] of Object.entries(original?.params ?? {})) {
-    if (!MANAGED_PARTICIPANT_PARAMS.has(k)) params.push([k, vs.map(quoteParam).join(","), true]);
+    if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isAskedAgain && (k === COMMENT || k === ANSWERED))) params.push([k, vs.map(quoteParam).join(","), true]);
   }
+  if (isAskedAgain && p.scheduleAgent === "client") params.push([ANSWERED, `${sequence}/${compactUtc(Date.now())}`]);
   const kind = typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
   if (kind) params.push(["CUTYPE", kind]);
   if (typeof p.sentBy === "string" && p.sentBy) params.push(["SENT-BY", `mailto:${p.sentBy.replace(/^mailto:/i, "")}`]);
@@ -470,7 +481,6 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
     const role = roles.chair ? "CHAIR" : roles.optional ? "OPT-PARTICIPANT" : roles.informational && !roles.attendee ? "NON-PARTICIPANT" : null;
     if (role) params.push(["ROLE", role]);
     if (p.expectReply === true) params.push(["RSVP", "TRUE"]);
-    const stat = typeof p.participationStatus === "string" ? p.participationStatus.toUpperCase() : "NEEDS-ACTION";
     params.push(["PARTSTAT", stat]);
   }
   return `${name}${params.map(([k, v, wire]) => `;${k}=${wire ? v : quoteParam(v)}`).join("")}:mailto:${addr}`;
@@ -1101,7 +1111,8 @@ function* vevent(
   if (typeof e.status === "string") out.push(`STATUS:${e.status.toUpperCase()}`);
   out.push(`TRANSP:${e.freeBusyStatus === "free" ? "TRANSPARENT" : "OPAQUE"}`);
   out.push(`CLASS:${e.privacy === "private" ? "PRIVATE" : e.privacy === "secret" ? "CONFIDENTIAL" : "PUBLIC"}`);
-  out.push(`SEQUENCE:${Number(e.sequence ?? 0) || 0}`);
+  const sequence = Number(e.sequence ?? 0) || 0;
+  out.push(`SEQUENCE:${sequence}`);
   if (typeof e.created === "string") out.push(`CREATED:${compactUtc(Date.parse(e.created))}`);
   out.push(`LAST-MODIFIED:${compactUtc(Date.now())}`);
   out.add(extra);
@@ -1113,9 +1124,9 @@ function* vevent(
     if (!addr) continue;
     const roles = (p.roles ?? {}) as Record<string, boolean>;
     const orig = (n: string) => originalParticipants?.get(`${n} ${addr.toLowerCase()}`);
-    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER")));
+    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER"), sequence));
     if (!roles.owner || roles.attendee || roles.chair || roles.optional) {
-      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE")));
+      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE"), sequence));
     }
   }
 
