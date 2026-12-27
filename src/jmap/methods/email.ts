@@ -10,6 +10,7 @@ import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilt
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
+import { withMailLineEnds } from "../../mapping/lineEnds.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -1864,7 +1865,15 @@ async function appendMessage(
   flags: string[],
   idate: Date | undefined,
 ): Promise<string> {
-  const res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  let res;
+  try {
+    res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  } catch (e) {
+    // Why it was refused says what to do about it: a quota, a size, a mail with NUL bytes.
+    const { responseStatus, responseText } = e as { responseStatus?: string; responseText?: string };
+    if (responseStatus !== "NO" || !responseText) throw e;
+    throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
+  }
   if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
@@ -2297,12 +2306,13 @@ async function applyEmailImport(
     }
   }
   const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
-  const emailId = await appendMessage(ctx, target, upload.body, flags, idate);
+  const raw = withMailLineEnds(upload.body);
+  const emailId = await appendMessage(ctx, target, raw, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
     threadId: emailId,
-    size: upload.body.length,
+    size: raw.length,
   };
 }
 

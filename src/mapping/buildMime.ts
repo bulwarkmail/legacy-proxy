@@ -14,6 +14,7 @@ import { domainToASCII } from "node:url";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
 import * as mimeFuncs from "nodemailer/lib/mime-funcs/index.js";
 import { JmapError } from "../jmap/errors.js";
+import { asMessagePart } from "./lineEnds.js";
 
 // Whitespace, control characters and everything an address parser reads as
 // syntax: list separators, angle brackets, quotes, escapes, comments and the
@@ -594,6 +595,14 @@ function withCrlf(text: string): string {
   return text.replace(/\r\n|\r|\n/g, "\r\n");
 }
 
+const ENCODING = "Content-Transfer-Encoding";
+
+/** Adds a part to a multipart. One with 8bit content has to say so itself (RFC 2045 §6.4). */
+function addPart(multipart: MimeNode, part: MimeNode): void {
+  multipart.appendChild(part);
+  if (part.getHeader(ENCODING) === "8bit") multipart.setHeader(ENCODING, "8bit");
+}
+
 // Walk a bodyStructure tree into a nodemailer MimeNode. Multipart parts
 // (type starting with "multipart/") get child nodes; leaves are filled from
 // either bodyValues[partId] (text/* parts) or getBlob(blobId) (attachments).
@@ -607,21 +616,28 @@ function nodeFromBodyStructure(
   if (type.toLowerCase().startsWith("multipart/")) {
     const node = newNode(type, hostname);
     for (const child of part.subParts ?? []) {
-      node.appendChild(nodeFromBodyStructure(child, bodyValues, getBlob, hostname));
+      addPart(node, nodeFromBodyStructure(child, bodyValues, getBlob, hostname));
     }
     return node;
   }
   // Leaf part: either text content via bodyValues, or a blob attachment.
+  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
+  const blob = value === undefined && part.blobId ? getBlob(part.blobId) : null;
+  // An attached email. One that can't go out as lines of text is a file, with
+  // a name that still says what it is.
+  const isEmail = type.toLowerCase().startsWith("message/");
+  const email = blob && isEmail ? asMessagePart(blob.body) : null;
+  const isEmailFile = blob !== null && isEmail && !email;
+  let name = part.name;
+  if (isEmailFile && !/\.eml$/i.test(name ?? "")) name = `${name || "message"}.eml`;
   const headers: Record<string, string> = {};
-  if (part.disposition || part.name) {
-    const disp = part.disposition ?? "inline";
-    const filename = part.name ? `; filename="${part.name.replace(/"/g, "")}"` : "";
+  if (part.disposition || name) {
+    const disp = part.disposition ?? (isEmailFile ? "attachment" : "inline");
+    const filename = name ? `; filename="${name.replace(/"/g, "")}"` : "";
     headers["Content-Disposition"] = `${disp}${filename}`;
   }
   if (part.cid) headers["Content-ID"] = `<${part.cid}>`;
-  const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
-  const blob = value === undefined && part.blobId ? getBlob(part.blobId) : null;
-  let contentType = type;
+  let contentType = isEmailFile ? "application/octet-stream" : type;
   if (type.toLowerCase().startsWith("text/")) {
     // A file is labelled UTF-8 only when it is: the label of a file in another
     // charset would turn its umlauts into broken characters.
@@ -640,10 +656,10 @@ function nodeFromBodyStructure(
     // refuse the message instead.
     if (!blob) throw new MissingBlobError(part.blobId);
     // Base64 keeps every byte of a file; nodemailer writes a text file as
-    // quoted-printable, which leaves its line endings to the mail servers. An
-    // attached email may not be base64 (RFC 2046 §5.2.1).
-    if (!type.toLowerCase().startsWith("message/")) node.setHeader("Content-Transfer-Encoding", "base64");
-    node.setContent(blob.body);
+    // quoted-printable, which leaves its line endings to the mail servers.
+    if (!email) node.setHeader(ENCODING, "base64");
+    else if (email.has8bit) node.setHeader(ENCODING, "8bit");
+    node.setContent(email?.body ?? blob.body);
   }
   return node;
 }
@@ -685,9 +701,9 @@ function wrapAttachments(
   for (const [type, parts] of [["multipart/related", related], ["multipart/mixed", mixed]] as const) {
     if (!parts.length) continue;
     const wrapper = newNode(type, hostname);
-    wrapper.appendChild(root);
+    addPart(wrapper, root);
     for (const p of parts) {
-      wrapper.appendChild(nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, null, getBlob, hostname));
+      addPart(wrapper, nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, null, getBlob, hostname));
     }
     root = wrapper;
   }

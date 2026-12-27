@@ -3,7 +3,7 @@
 // record what happens to such messages.
 import { describe, expect, it } from "vitest";
 import { buildRfc822 } from "../../src/mapping/buildMime.js";
-import { rcpts, send, setDraft, smtpData, useSubmitHarness } from "./submit-harness.js";
+import { mailFroms, rcpts, send, setDraft, smtpData, useSubmitHarness } from "./submit-harness.js";
 
 useSubmitHarness();
 
@@ -64,6 +64,14 @@ describe("messages that are sent", () => {
     expect(res.notCreated).toBeNull();
     expect(rcpts()).toEqual(["bob@corp.example"]);
   });
+});
+
+it("8bit content is announced to the server, other mail isn't", async () => {
+  setDraft("From: alice@corp.example\r\nTo: bob@corp.example\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGrüße\r\n");
+  await send();
+  setDraft("From: alice@corp.example\r\nTo: bob@corp.example\r\n\r\nHello\r\n");
+  await send();
+  expect(mailFroms()).toEqual(["MAIL FROM:<alice@corp.example> BODY=8BITMIME", "MAIL FROM:<alice@corp.example>"]);
 });
 
 describe("messages refused for the line breaks of their header block", () => {
