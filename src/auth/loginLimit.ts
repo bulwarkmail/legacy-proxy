@@ -21,6 +21,12 @@
 //   is held, if that address signed in as this user in the window before
 //   (noteValidated, validatedMayPass), and counts every other password offered
 //   in that time against the pair (noteWhileHeld), so the tries stay bounded.
+// - A client that repeats a password the mail server refused gets the refusal
+//   from memory (`attempt`): nothing is asked and nothing counted for 30 s
+//   after the first refusal, then for 1, 2 and 4 min after the next ones. So a
+//   page left open with an old password uses up 6 tries in a window and leaves
+//   the rest for the new one. Holds come first, and the caller waits as long
+//   as the refusal took (`waitLikeRefusal`).
 // - Attempts that are still running count against the budget too, so parallel
 //   requests are counted when they start, not when they end.
 // - At most `maxInFlight` such logins run at once; more wait briefly for a
@@ -45,17 +51,37 @@ export interface LoginLimitOptions {
   maxWaitMs?: number;
   maxWaiting?: number;
   maxKeys?: number;
+  /** Repeats of a refused password waiting at once; more are answered without the wait. */
+  maxRepeatsWaiting?: number;
   now?: () => number;
   /** Called when an address uses up its budget, once per hold and not for the logins it stops. */
   onAddressHeld?: (address: string) => void;
 }
 
-/** How a login attempt ended; only "refused" (wrong credentials) counts as a failure. */
-export type LoginOutcome = "accepted" | "refused" | "error";
+/**
+ * How a login attempt ended. "refused" (wrong credentials) counts as a
+ * failure, and so does "unasked": turned away before the mail server was
+ * asked, which says nothing about the password.
+ */
+export type LoginOutcome = "accepted" | "refused" | "unasked" | "error";
 
 export type LoginGate =
   | { ok: true; finish(outcome: LoginOutcome): void }
   | { ok: false; status: 429 | 503; retryAfterSec: number };
+
+/** The mail server refused the same credentials a moment ago. `waitMs`: for waitLikeRefusal. */
+export interface RefusedBefore {
+  ok: false;
+  status: 401;
+  waitMs: number;
+}
+
+/** The part of a response that tells when its client goes away. */
+export interface Client {
+  readonly destroyed: boolean;
+  once(event: "close", listener: () => void): unknown;
+  off(event: "close", listener: () => void): unknown;
+}
 
 const DEFAULTS = {
   windowMs: 15 * 60_000,
@@ -68,9 +94,15 @@ const DEFAULTS = {
   maxWaitMs: 5_000,
   maxWaiting: 200,
   maxKeys: 50_000,
+  maxRepeatsWaiting: 500,
 };
 
 const KNOWN_MS = 30 * 24 * 60 * 60_000;
+
+/** How long a refusal is repeated from memory, after the first, second, ... one; the last repeats. */
+const REPEAT_MS = [30_000, 60_000, 120_000, 240_000];
+/** The longest a repeated refusal waits, however long the mail server took. */
+const MAX_REFUSAL_WAIT_MS = 5_000;
 
 /** What the budgets of an IPv6 /64, /56 and /48 are multiplied by. */
 const STEPS = [1, 2, 4];
@@ -145,6 +177,43 @@ class FailureLog {
   }
 }
 
+/** Credentials the mail server refused, forgotten after `windowMs` without another refusal. */
+class RefusedAttempts {
+  // In order of the last refusal, oldest first: add() re-inserts.
+  private readonly entries = new Map<string, { times: number; at: number; tookMs: number }>();
+
+  constructor(
+    private readonly windowMs: number,
+    private readonly maxKeys: number,
+  ) {}
+
+  /** How long the last refusal took while it is repeated from memory, else null: ask the mail server. */
+  repeat(key: string, now: number): number | null {
+    const e = this.entries.get(key);
+    if (!e || now < e.at || now >= e.at + REPEAT_MS[Math.min(e.times, REPEAT_MS.length) - 1]!) return null;
+    return e.tookMs;
+  }
+
+  add(key: string, now: number, tookMs: number): void {
+    const before = this.entries.get(key);
+    const times = before && now - before.at < this.windowMs ? before.times + 1 : 1;
+    this.entries.delete(key);
+    this.entries.set(key, { times, at: now, tookMs });
+    for (const [k, e] of this.entries) {
+      if (this.entries.size <= this.maxKeys && e.at > now - this.windowMs) break;
+      this.entries.delete(k);
+    }
+  }
+
+  clear(key: string): void {
+    this.entries.delete(key);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
 export class LoginLimiter {
   private readonly opts: typeof DEFAULTS;
   private readonly now: () => number;
@@ -167,6 +236,10 @@ export class LoginLimiter {
   // Failed lookups of bridge secrets, per address: a budget of their own, so
   // made-up secrets never hold mail logins.
   private readonly lookupsByAddress: FailureLog;
+  private readonly refused: RefusedAttempts;
+  // Logins with an `attempt` in progress, each settled when it ends.
+  private readonly running = new Map<string, Promise<void>>();
+  private repeatsWaiting = 0;
   private readonly pending = new Map<string, number>();
   // First logins, and re-validations of credentials the proxy validated
   // before, each with slots of their own: callers nobody knows keeping their
@@ -191,32 +264,64 @@ export class LoginLimiter {
     this.whileHeld = new FailureLog(maxPerUser, windowMs, maxKeys);
     this.validated = new FailureLog(1, windowMs, maxKeys);
     this.lookupsByAddress = new FailureLog(this.opts.maxPerAddress, this.opts.windowMs, this.opts.maxKeys);
+    this.refused = new RefusedAttempts(windowMs, maxKeys);
   }
 
   /**
    * Ask to make one login at the mail server for `username` on behalf of the
    * client at `address`. `known` marks a re-validation of credentials the
    * proxy validated before (a cached Basic login that lapsed): it waits for a
-   * slot of its own. When `ok`, the caller must call `finish` exactly once
-   * with the outcome.
+   * slot of its own. `attempt` is a keyed tag of the credentials and where
+   * they go (auth/session.ts `attemptTag`): with it, a password refused a
+   * moment ago is answered 401 from memory, and one that is being tried for
+   * the same pair waits for that answer, until `client` goes away. When `ok`,
+   * the caller must call `finish` exactly once with the outcome.
    */
-  async begin(address: string, username: string, options: { known?: boolean } = {}): Promise<LoginGate> {
+  async begin(address: string, username: string, options?: { known?: boolean }): Promise<LoginGate>;
+  async begin(address: string, username: string, options: { known?: boolean; attempt: string; client?: Client }): Promise<LoginGate | RefusedBefore>;
+  async begin(address: string, username: string, options: { known?: boolean; attempt?: string; client?: Client } = {}): Promise<LoginGate | RefusedBefore> {
     const c = this.caller(address, username);
-    const held = this.hold(c);
-    if (held) return held;
+    const attempt = options.attempt === undefined ? undefined : `${c.users[0]}\n${options.attempt}`;
+    // The hold comes first: a held pair learns nothing about a password.
+    const answer = () => this.hold(c) ?? this.refusedBefore(attempt);
+    const now = answer();
+    if (now) return now;
+
+    const same = attempt === undefined ? undefined : this.running.get(attempt);
+    if (same && this.repeatsWaiting < this.opts.maxRepeatsWaiting) {
+      const since = this.now();
+      if (!(await this.waitWhileThere(same, options.client))) return { ok: false, status: 401, waitMs: 0 };
+      const then = answer();
+      // Part of the wait is over already.
+      if (then && !then.ok && then.status === 401) return { ...then, waitMs: Math.max(0, then.waitMs - (this.now() - since)) };
+      if (then) return then;
+    }
+
+    let ended = (): void => {};
+    if (attempt !== undefined && !this.running.has(attempt)) {
+      let settle!: () => void;
+      this.running.set(attempt, new Promise<void>((resolve) => (settle = resolve)));
+      ended = () => {
+        this.running.delete(attempt);
+        settle();
+      };
+    }
 
     const slots = options.known ? this.knownSlots : this.slots;
     if (!(await this.acquire(slots))) {
+      ended();
       return { ok: false, status: 503, retryAfterSec: Math.max(1, Math.ceil(this.opts.maxWaitMs / 1000)) };
     }
     // The counts may have moved while this request waited for a slot.
-    const heldNow = this.hold(c);
-    if (heldNow) {
+    const meanwhile = answer();
+    if (meanwhile) {
       this.release(slots);
-      return heldNow;
+      ended();
+      return meanwhile;
     }
 
     this.bump(c, 1);
+    const startedAt = this.now();
     let finished = false;
     return {
       ok: true,
@@ -226,7 +331,7 @@ export class LoginLimiter {
         this.bump(c, -1);
         this.release(slots);
         const now = this.now();
-        if (outcome === "refused") {
+        if (outcome === "refused" || outcome === "unasked") {
           const heldBefore = this.byAddress[0]!.count(c.addresses[0]!, now) >= this.opts.maxPerAddress;
           c.addresses.forEach((key, i) => this.byAddress[i]!.add(key, now));
           c.users.forEach((key, i) => this.byUser[i]!.add(key, now));
@@ -234,14 +339,33 @@ export class LoginLimiter {
           this.byName.add(c.name, now);
           this.byNameThere.add(c.nameThere, now);
           if (!heldBefore && this.byAddress[0]!.count(c.addresses[0]!, now) >= this.opts.maxPerAddress) this.onAddressHeld?.(c.addresses[0]!);
+          if (outcome === "refused" && attempt !== undefined) this.refused.add(attempt, now, Math.max(0, now - startedAt));
         } else if (outcome === "accepted") {
           c.users.forEach((key, i) => this.byUser[i]!.clear(key));
           this.byNameThere.clear(c.nameThere);
           this.known.add(c.users[0]!, now);
           this.whileHeld.clear(c.users[0]!);
+          if (attempt !== undefined) this.refused.clear(attempt);
         }
+        ended();
       },
     };
+  }
+
+  /**
+   * Wait as long as the refusal took that is repeated now, or until `client`
+   * goes away. It takes no login slot. Past `maxRepeatsWaiting` there is no
+   * wait: the answer is the same, only faster.
+   */
+  async waitLikeRefusal(waitMs: number, client: Client): Promise<void> {
+    if (waitMs <= 0 || this.repeatsWaiting >= this.opts.maxRepeatsWaiting) return;
+    let timer: NodeJS.Timeout | undefined;
+    const over = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+      timer.unref?.();
+    });
+    await this.waitWhileThere(over, client);
+    clearTimeout(timer);
   }
 
   /**
@@ -323,7 +447,7 @@ export class LoginLimiter {
 
   /** Number of tracked keys, for tests and diagnostics. */
   get trackedKeys(): number {
-    const logs = [...this.byUser, ...this.byAddress, this.byName, this.byNameThere, this.byAddressKnown, this.known, this.whileHeld, this.validated, this.lookupsByAddress];
+    const logs = [...this.byUser, ...this.byAddress, this.byName, this.byNameThere, this.byAddressKnown, this.known, this.whileHeld, this.validated, this.lookupsByAddress, this.refused];
     return logs.reduce((n, l) => n + l.size, 0);
   }
 
@@ -357,6 +481,28 @@ export class LoginLimiter {
       return { ok: false, status: 429, retryAfterSec: 1 };
     }
     return null;
+  }
+
+  private refusedBefore(attempt: string | undefined): RefusedBefore | null {
+    const tookMs = attempt === undefined ? null : this.refused.repeat(attempt, this.now());
+    return tookMs === null ? null : { ok: false, status: 401, waitMs: Math.min(tookMs, MAX_REFUSAL_WAIT_MS) };
+  }
+
+  /** Wait for `until`, one of `maxRepeatsWaiting`; false when `client` went away before. */
+  private async waitWhileThere(until: Promise<void>, client?: Client): Promise<boolean> {
+    if (client?.destroyed) return false;
+    this.repeatsWaiting++;
+    let left = (): void => {};
+    const gone = new Promise<false>((resolve) => {
+      left = () => resolve(false);
+      client?.once("close", left);
+    });
+    try {
+      return await Promise.race([until.then(() => true), gone]);
+    } finally {
+      client?.off("close", left);
+      this.repeatsWaiting--;
+    }
   }
 
   private bump(c: Caller, by: number): void {
