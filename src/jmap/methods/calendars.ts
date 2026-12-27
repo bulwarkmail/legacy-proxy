@@ -8,7 +8,7 @@ import { Buffer } from "node:buffer";
 import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/client.js";
 import { inSlices, inTurn, TookTooLong, type Steps } from "../../util/slices.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
-import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type JsEvent } from "../../caldav/ical.js";
+import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type Component, type JsEvent } from "../../caldav/ical.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
@@ -22,8 +22,10 @@ import { everybody, organizerOf, type Person, type StoredEvent } from "../../cal
 import { accountTurns } from "../../sieve/turns.js";
 import { deliver, earlierTry, fileInSent, listed, mergeReasons, planFor, reasonOf, senderTest, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
 import { mailboxKey, sameMailbox } from "./submission.js";
+import { unescapeValue } from "../../carddav/vcard.js";
 import { mailHeadersOf, readBlob } from "../blobs.js";
 import { isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
+import { ANSWER_OUTCOMES, firstOf, readAnswer, takeAnswer, type AnswerOutcome, type DayAnswer, type Guest } from "../../caldav/answers.js";
 import { isUsable, MAX_SEQUENCE, takeOver, takeOverLimits } from "../../caldav/takeOver.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 
@@ -873,6 +875,18 @@ class Scheduling {
   }
 
   /**
+   * Whether the organizer's copy can be saved without the calendar server
+   * writing to the guests: it does no scheduling, or leaves all of them to
+   * the proxy. One that sends without saying so may do it at any change.
+   */
+  async savesQuietly(calHref: string, ev: JsEvent): Promise<boolean> {
+    if (everybody(ev).every((p) => p.owner || p.agent === "client")) return true;
+    const announced = await this.announces(calHref);
+    if (announced === null) throw new JmapError("serverFail", UNKNOWN_SENDER.description);
+    return !announced && this.sender !== "server";
+  }
+
+  /**
    * RFC 6638 §7.1: SCHEDULE-AGENT says who sends the messages. It is on the
    * guests of the user's own meetings and on the organizer of others'. Where
    * the server does no scheduling, that is this proxy, so CLIENT is stored: a
@@ -1306,7 +1320,8 @@ const OUTCOMES: TakeOverOutcome[] = ["updated", "newer", "otherDays", "current",
 
 interface TakeOverResponse {
   accountId: string;
-  outcome: TakeOverOutcome;
+  /** For a guest's answer AnswerOutcome, and `proposal` for a mail that proposes another time, which is only reported. */
+  outcome: TakeOverOutcome | AnswerOutcome | "proposal";
   /** The events the outcome is about. */
   ids: string[];
   /** The sender the mail names, null when it doesn't name one address. */
@@ -1317,6 +1332,10 @@ interface TakeOverResponse {
    * server vouches for `from`.
    */
   headers: { name: string; value: string }[];
+  /** For an answer or a proposal: who it is from, null when the mail names nobody. */
+  guest?: Guest | null;
+  /** What an answer says, by day. */
+  answers?: DayAnswer[];
 }
 
 /**
@@ -1333,6 +1352,9 @@ interface TakeOverResponse {
  *
  * `addDays` puts a series in where the calendar holds single days of it, which
  * stay as the user has them (see addSeries).
+ *
+ * A guest's answer to a meeting of the user's (METHOD:REPLY) goes into the
+ * user's copy the same way, see takeAnswerOver.
  */
 export async function calendarEventTakeOver(
   args: { accountId: string; blobId: string; onlyCheck?: boolean; addDays?: boolean },
@@ -1352,8 +1374,13 @@ export async function calendarEventTakeOver(
 
   const text = blob.body.toString("utf8");
   if (blob.body.length > MAX_PARSE_BYTES || (await inTurn(() => hasMoreEntriesThan(text, MAX_INVITATION_ENTRIES)))) return answer("notAnUpdate");
-  const sent = await icalToEventsInSlices(text);
   const sentTree = await componentsInSlices(text);
+  const method = sentTree.find((c) => c.type === "VCALENDAR")?.props.find((p) => p.name === "METHOD")?.value.trim().toUpperCase();
+  if (method === "REPLY" || method === "COUNTER") {
+    const { ids, ...said } = await takeAnswerOver(sentTree, method, sender, args.onlyCheck === true, ctx);
+    return { ...answer("notFound", ids), ...said };
+  }
+  const sent = await icalToEventsInSlices(text);
   const uid = sent[0]?.uid;
   const named = sent[0] && (await inTurn(() => organizerOf(sent[0]!)));
   if (!uid || !named || !(await inTurn(() => isUsable(sentTree)))) return answer("notAnUpdate");
@@ -1399,4 +1426,62 @@ export async function calendarEventTakeOver(
   if (failed && !found.has("updated") && !found.has("newer")) throw failed.error;
   const outcome = OUTCOMES.find((o) => found.has(o)) ?? "notFound";
   return answer(outcome, found.get(outcome));
+}
+
+/**
+ * Puts a guest's answer into the user's own meeting, where the calendar server
+ * doesn't do that: their status and comment, nothing else, see takeAnswer. No
+ * mail goes out, and the meeting keeps its version.
+ */
+async function takeAnswerOver(
+  sent: Component[], method: "REPLY" | "COUNTER", sender: string | null, onlyCheck: boolean, ctx: CalendarCtx & { store: Store; pool: ImapPool },
+): Promise<Required<Pick<TakeOverResponse, "outcome" | "ids" | "guest" | "answers">>> {
+  const uids = new Set(sent.flatMap((c) => c.children).filter((c) => c.type === "VEVENT").map((c) => c.props.find((p) => p.name === "UID")?.value.trim()));
+  const [uid] = uids;
+  const said = sender ? await inSlices(readAnswer(sent, sender, sameMailbox)) : null;
+  if (method === "COUNTER") return { outcome: "proposal", ids: [], guest: said?.guest ?? null, answers: [] };
+  if (!sender || !said || !uid || uids.size !== 1) return { outcome: "notAnUpdate", ids: [], guest: said?.guest ?? null, answers: [] };
+
+  const client = makeClient(ctx);
+  const scheduling = new Scheduling(client, ctx, false);
+  const { ids } = await queryAll(ctx, { uid: unescapeValue(uid) });
+  const nothing = (outcome: AnswerOutcome, oldStatus: string | null = null): Taken => ({
+    outcome, guest: said.guest, answers: said.says.map((s) => ({ recurrenceId: null, status: s.status.toLowerCase(), oldStatus, comment: s.comment, outcome })),
+  });
+  type Taken = { outcome: AnswerOutcome; guest: Guest; answers: DayAnswer[] };
+  const found: (Taken & { id: string })[] = [];
+  let failed: { error: unknown } | null = null as { error: unknown } | null;
+  for (const id of ids) {
+    const parts = splitEventId(id)!;
+    const run = async (): Promise<Taken> => {
+      const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+      const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
+      const organizer = event && (await inTurn(() => organizerOf(event)));
+      if (!res || !event || !organizer || !(await scheduling.isOwn(organizer.email))) return nothing("notOrganizer");
+      const tree = await componentsInSlices(res.data);
+      const taken = await inSlices(takeAnswer(tree, said, sender, sameMailbox), takeOverLimits.maxMs).catch((e: unknown) => {
+        throw e instanceof TookTooLong ? new JmapError("serverFail", "the series has too many days and rules to be worked out") : e;
+      });
+      const as = (from: AnswerOutcome, to: AnswerOutcome): Taken => {
+        const answers = taken.answers.map((a) => (a.outcome === from ? { ...a, outcome: to } : a));
+        return { outcome: firstOf(answers.map((a) => a.outcome)), guest: taken.guest, answers };
+      };
+      if (taken.ics === null) return as("newer", "newer");
+      if (!(await scheduling.savesQuietly(parts.calHref, event))) return as("newer", "byServer");
+      if (onlyCheck) return as("newer", "newer");
+      await client.putEvent(parts.href, taken.ics, res.etag, { overwrite: true });
+      return as("newer", "updated");
+    };
+    try {
+      found.push({ id, ...(await eventTurn(`${ctx.account.id}\n${parts.href}`, run)) });
+    } catch (e) {
+      log.warn({ err: (e as Error).message, id }, "a copy of the event couldn't get a guest's answer");
+      failed ??= { error: e };
+    }
+  }
+  if (failed && !found.some((f) => f.outcome === "updated" || f.outcome === "newer")) throw failed.error;
+  const outcome = ANSWER_OUTCOMES.find((o) => found.some((f) => f.outcome === o));
+  if (!outcome) return { ids: [], ...nothing("notFound") };
+  const those = found.filter((f) => f.outcome === outcome);
+  return { outcome, ids: those.map((f) => f.id), guest: those[0]!.guest, answers: those[0]!.answers };
 }
