@@ -47,6 +47,10 @@ const UNSAVED_MS = 7 * 24 * 60 * 60_000;
 const REMEMBER_MS = 365 * 24 * 60 * 60_000;
 /** Recipients of invitations for one account in an hour, unless the operator sets another number. */
 export const MAX_PER_HOUR = 1000;
+/** After a message the mail server took this long not to confirm, no other is tried for a change that is saved anyway: clients give up after 30 s. */
+const MAX_WAIT_MS = 5000;
+/** The same after refusals, which come from a server that answers. */
+const MAX_REFUSALS_MS = 15_000;
 /** Copies for Sent that are held until the event is saved; more are filed at once. */
 const MAX_HELD_BYTES = 10 * 1024 * 1024;
 
@@ -142,6 +146,8 @@ export interface Delivery {
   told: boolean;
   /** Who didn't hear of a change that is saved all the same, and why. */
   notTold: string[];
+  /** The change is saved whoever can't be told: nothing is refused. */
+  savesAnyway?: boolean;
 }
 
 /**
@@ -186,26 +192,33 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
   const toldBefore: string[] = [];
   for (const [i, m] of messages.entries()) {
     try {
-      await sendOnce(m, keys[i]!, uid, ctx, delivery, now);
+      toldBefore.push(...(await sendOnce(m, keys[i]!, uid, ctx, delivery, now)));
     } catch (e) {
       // Later it can be sent, and once the meeting is gone nobody can cancel it any more.
       const canWait = m.method === "CANCEL" && !delivery.told && e instanceof Unreachable;
-      if (m.courtesy && !canWait) {
+      if (delivery.savesAnyway || (m.courtesy && !canWait)) {
         delivery.notTold.push((e as Error).message);
-        log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event was taken out of the calendar without telling everybody");
+        log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event is changed without telling everybody");
+        // The other messages would wait for the same server, and the client for the change.
+        const patience = e instanceof Unreachable ? -1 : e instanceof Unconfirmed ? MAX_WAIT_MS : MAX_REFUSALS_MS;
+        if (delivery.savesAnyway && Date.now() - now > patience) {
+          const others = messages.slice(i + 1).flatMap((x) => x.to.map((p) => p.email));
+          if (others.length) delivery.notTold.push(`so nothing was sent to ${listed([...new Set(others)])}`);
+          return;
+        }
         continue;
       }
       if (!toldBefore.length || !(e instanceof JmapError)) throw e;
       throw refuse(`${e.message}; ${listed(toldBefore)} already got the message`);
     }
-    delivery.told = true;
-    toldBefore.push(...m.to.map((p) => p.email));
     if (delivery.raws.reduce((sum, r) => sum + r.length, 0) > MAX_HELD_BYTES) await fileInSent(delivery.raws.splice(0), ctx);
   }
 }
 
 /** Nothing went out, and the same try can succeed later. */
 class Unreachable extends JmapError {}
+/** It isn't known whether it went out. */
+class Unconfirmed extends JmapError {}
 
 const UNCERTAIN = "the mail server didn't confirm that it took the message, so it may have gone out; wait 15 minutes before you send it again";
 
@@ -217,7 +230,11 @@ export const listed = (emails: string[]) => (emails.length > 3 ? `${emails.slice
 /** Addresses are personal data, so they stay out of the log unless the operator asks for them. */
 export const withoutAddresses = (s: string) => (process.env.LOG_SUBMISSION_ADDRESSES === "1" ? s : s.replace(/[^\s"(,]+@[^\s"),]+/g, "<address>"));
 
-async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: SchedulingCtx, delivery: Delivery, now: number): Promise<void> {
+/** What the message is remembered by that goes to those the server didn't take the first one for. */
+const keyOfRest = (key: string) => `rest ${key}`;
+
+/** Sends the message, unless it went out in an earlier try. Returns who has it now. */
+async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: SchedulingCtx, delivery: Delivery, now: number): Promise<string[]> {
   const { store, account } = ctx;
   if (!ctx.provider.smtp) throw refuse("no mail server for sending is set up for this account");
   const bad = m.to.find((p) => !isPlainAddress(p.email));
@@ -234,21 +251,35 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     account.id, key, { uid, messageId: id, method: m.method, sequence: m.sequence, at: Date.now() }, now - UNCERTAIN_MS, delivery.seen.get(key),
   );
   if (taken) {
-    if (taken.state === "sending") throw refuse(UNCERTAIN);
+    if (taken.state === "sending") throw new Unconfirmed("forbidden", UNCERTAIN);
     if (delivery.create && taken.state === "saved") throw refuse("the same event was just added by another request");
-    return;
+    delivery.told = true;
+    const emails = m.to.map((p) => p.email);
+    const missed = new Set(taken.state === "sent" ? store.missedInvitation(account.id, key, emails) : []);
+    const has = emails.filter((e) => !missed.has(e));
+    if (missed.size) {
+      // The earlier try went on without them. So does this one, whatever comes of it.
+      try {
+        has.push(...(await sendOnce({ ...m, to: m.to.filter((p) => missed.has(p.email)) }, keyOfRest(key), uid, ctx, delivery, now)));
+      } catch (e) {
+        if (delivery.savesAnyway || !(e instanceof JmapError)) throw e;
+        delivery.notTold.push(e.message);
+      }
+    }
+    return has;
   }
 
   let takeBack = () => {};
-  const invited = () => {
-    if (m.method === "REQUEST") store.putInvitedGuests(account.id, uid, m.to.map((p) => p.email), m.ends);
+  const invited = (without = new Set<string>()) => {
+    if (m.method === "REQUEST") store.putInvitedGuests(account.id, uid, m.to.map((p) => p.email).filter((email) => !without.has(email)), m.ends);
   };
   try {
     const raw = await mailOf(m, await m.build(), { name: identity.name === identity.email ? "" : identity.name, email: identity.email }, id, domain);
     // The same check a mail written by hand goes through.
     verifySubmissionIdentity(raw, identity.email, undefined, identities);
     // Whoever was invited may hear of every change.
-    takeBack = takeShare(ctx, m.to.filter((p) => !store.isInvitedGuest(account.id, uid, p.email)).length);
+    const unknown = m.to.filter((p) => !store.isInvitedGuest(account.id, uid, p.email)).map((p) => p.email);
+    takeBack = takeShare(ctx, unknown.length);
     const { sentTo, missed } = await submitToAll({
       provider: ctx.provider,
       creds: ctx.creds,
@@ -257,13 +288,29 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
       raw,
       // Somebody who can't get mail is no reason to keep a guest in a meeting,
       // nor to leave the others without word when it is deleted.
-      ...(m.method === "CANCEL" ? { mayMiss: m.courtesy ? () => true : isFinal } : {}),
+      // And when the change is saved anyway, one mistyped address isn't one to
+      // leave out all the others.
+      ...(delivery.savesAnyway && m.to.length > 1 ? { mayMiss: () => true } : m.method === "CANCEL" ? { mayMiss: m.courtesy ? () => true : isFinal } : {}),
     });
-    store.invitationSent(account.id, key);
-    invited();
     if (missed.length) delivery.notTold.push(`the mail server refused ${refusedList(missed)}`);
+    if (sentTo === 0) {
+      takeBack();
+      store.dropInvitationMail(account.id, key);
+      log.warn({ method: m.method, refused: missed.length }, "invitation mail not sent");
+      return [];
+    }
+    const without = new Set(missed.map((p) => p.email));
+    if (without.size) {
+      // Those who were refused count when a message reaches them.
+      takeBack();
+      takeBack = takeShare(ctx, unknown.filter((email) => !without.has(email)).length);
+    }
+    store.invitationSent(account.id, key, [...without]);
+    invited(without);
     log.info({ method: m.method, accepted: sentTo, messageId: `<${id}>` }, "invitation mail sent");
-    if (sentTo > 0) delivery.raws.push(raw);
+    delivery.raws.push(raw);
+    delivery.told = true;
+    return m.to.map((p) => p.email).filter((e) => !without.has(e));
   } catch (e) {
     const failed = e instanceof NotSentError ? e : new NotSentError((e as Error).message, false);
     if (failed.uncertain) invited();
@@ -273,7 +320,7 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     }
     if (e instanceof JmapError) throw e;
     log.warn({ method: m.method, recipients: m.to.length, err: withoutAddresses(failed.message), uncertain: failed.uncertain }, "invitation mail failed");
-    if (failed.uncertain) throw refuse(UNCERTAIN);
+    if (failed.uncertain) throw new Unconfirmed("forbidden", UNCERTAIN);
     if (failed.refused.length) {
       throw refuse(`the mail server refused ${refusedList(failed.refused)}, so nobody got the message`);
     }

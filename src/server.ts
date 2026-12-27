@@ -913,7 +913,7 @@ app.get("/jmap/session", async (req, reply) => {
   const provider = providerOf(account);
   // RFC 8620 §2: the session is never served from a cache.
   reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
-  return buildSession(cfg, account, provider, await sieveCapabilities(provider), publicUrlFor(cfg, req));
+  return buildSession(cfg, store.installationId, account, provider, await sieveCapabilities(provider), publicUrlFor(cfg, req));
 });
 
 // `/jmap` requests being answered, per account.
@@ -953,7 +953,7 @@ app.post("/jmap", async (req, reply) => {
       maxCallsInRequest: cfg.limits.maxCallsInRequest,
       maxObjectsInGet: cfg.limits.maxObjectsInGet,
       maxObjectsInSet: cfg.limits.maxObjectsInSet,
-      sessionState: sessionState(account, provider, knownSieveCapabilities(provider)),
+      sessionState: sessionState(store.installationId, account, provider, knownSieveCapabilities(provider)),
     });
     if (process.env.JMAP_DEBUG === "1") {
       log.info(

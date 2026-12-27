@@ -38,7 +38,7 @@ describe("capability allowlist", () => {
   // carddav backend was configured, but /jmap rejected any request `using`
   // it with 400 unknownCapability, so nothing ever reached the DAV server.
   it("accepts every capability the session can advertise", () => {
-    const session = buildSession(cfg, account, providerWithContacts);
+    const session = buildSession(cfg, "id", account, providerWithContacts);
     for (const cap of Object.keys(session.capabilities)) {
       expect(KNOWN_CAPABILITIES.has(cap), `KNOWN_CAPABILITIES is missing ${cap}`).toBe(true);
     }
@@ -50,9 +50,9 @@ describe("capability allowlist", () => {
   });
 
   it("advertises contacts only when carddav is configured", () => {
-    const withoutContacts = buildSession(cfg, account, { ...providerWithContacts, carddav: null });
+    const withoutContacts = buildSession(cfg, "id", account, { ...providerWithContacts, carddav: null });
     expect(Object.keys(withoutContacts.capabilities)).not.toContain("urn:ietf:params:jmap:contacts");
-    const withContacts = buildSession(cfg, account, providerWithContacts);
+    const withContacts = buildSession(cfg, "id", account, providerWithContacts);
     expect(Object.keys(withContacts.capabilities)).toContain("urn:ietf:params:jmap:contacts");
   });
 });
