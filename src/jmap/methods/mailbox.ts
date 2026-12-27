@@ -914,7 +914,8 @@ async function applyMailboxUpdate(
   // rolling this back — the alternative would be to track and revert).
   if ("isSubscribed" in patch) {
     const want = patch.isSubscribed === true;
-    if (!(await subscribe(ctx.client, row.name, want))) {
+    // Refused, but as it was already: nothing is missing, and a rename in the same call goes on.
+    if (!(await subscribe(ctx.client, row.name, want)) && (row.subscribed === 1) !== want) {
       throw new JmapError("serverFail", `the mail server refused to ${want ? "subscribe" : "unsubscribe"} the folder`);
     }
     // A rename in the same call takes it along as it is now.

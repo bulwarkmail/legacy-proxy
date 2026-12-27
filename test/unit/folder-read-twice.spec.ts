@@ -34,8 +34,13 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** What a folder answers with: `ends` the session, asks to come back `later`, doesn't `open`, refuses the `search` or the `fetch`. */
-type Trouble = "ends" | "later" | "open" | "search" | "fetch";
+/**
+ * What a folder answers with: `ends` the session, asks to come back `later`,
+ * doesn't `open`, is `broken` (as Dovecot says of files it can't read) or gets
+ * a `bad`, refuses the `search` or the `fetch`.
+ */
+type Trouble = "ends" | "later" | "open" | "broken" | "bad" | "search" | "fetch";
+const CODES: Partial<Record<Trouble, string>> = { later: "UNAVAILABLE", broken: "SERVERBUG" };
 const MAILS = ["INBOX", "Archive", "Lists", "Work", "Bills"];
 
 /** Folders of one mail each. `trouble` holds what happens the next times a folder is read. */
@@ -58,7 +63,7 @@ function server(trouble: Record<string, Trouble[]> = {}, folders = MAILS) {
           client.usable = false;
           throw new Error("Connection closed");
         }
-        if (what) throw Object.assign(new Error("Command failed"), { responseStatus: "NO", serverResponseCode: what === "later" ? "UNAVAILABLE" : undefined });
+        if (what) throw Object.assign(new Error("Command failed"), { responseStatus: what === "bad" ? "BAD" : "NO", serverResponseCode: CODES[what] });
         open = p;
         client.mailbox = { path: p, exists: 1, uidNext: 2, uidValidity: 7n };
         return { release: () => {} };
@@ -100,14 +105,6 @@ function server(trouble: Record<string, Trouble[]> = {}, folders = MAILS) {
       if (!spare.usable) spare = connection();
       return { client: spare, release: () => (log.returned++, free()) };
     },
-    withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => Promise<unknown>) => {
-      const lease = await pool.acquire();
-      try {
-        return await fn(lease.client);
-      } finally {
-        lease.release();
-      }
-    },
   };
   const ctx = { account, store, client: connection() as unknown as ImapFlow, pool: pool as unknown as ImapPool };
   const query = async (args: object = {}) => {
@@ -121,12 +118,15 @@ function server(trouble: Record<string, Trouble[]> = {}, folders = MAILS) {
 const unavailable = { type: "serverUnavailable" };
 
 describe("a search over all folders", () => {
-  it.each<Trouble>(["ends", "later", "search", "fetch"])("reads a folder once more on a new connection (%s)", async (what) => {
-    const { query, log } = server({ Lists: [what] });
-    expect(await query()).toBe(5);
-    expect(log.reads.filter((p) => p === "Lists")).toHaveLength(2);
-    expect(log.opened).toBe(1);
-  });
+  it.each<[Trouble, number]>([["ends", 1], ["bad", 1], ["later", 0], ["open", 0], ["broken", 0], ["search", 1], ["fetch", 0]])(
+    "reads a folder once more, on a new connection unless the server answered with a NO (%s)",
+    async (what, opened) => {
+      const { query, log } = server({ Lists: [what] });
+      expect(await query()).toBe(5);
+      expect(log.reads.filter((p) => p === "Lists")).toHaveLength(2);
+      expect(log.opened).toBe(opened);
+    },
+  );
 
   it.each<Trouble>(["ends", "later", "search", "fetch"])("fails when that fails too, and leaves the other folders alone (%s)", async (what) => {
     const { query, log } = server({ INBOX: [what, what, what] }, [...MAILS, ...Array.from({ length: 20 }, (_, i) => `More ${i}`)]);
@@ -136,15 +136,20 @@ describe("a search over all folders", () => {
     expect(log.reads.length).toBeLessThan(12);
   });
 
-  it("leaves out a folder the server won't open, without another try", async () => {
-    const { query, log } = server({ Lists: ["open", "open"] });
+  it.each<Trouble>(["open", "broken", "bad"])("leaves out a folder the server never opens (%s)", async (what) => {
+    const { query } = server({ Lists: [what, what, what, what] });
     expect(await query()).toBe(4);
-    expect(log.reads.filter((p) => p === "Lists")).toHaveLength(1);
+    expect(await query({ filter: { subject: "x" } })).toBe(4);
+  });
+
+  it("fails when a folder is broken only after the session ended", async () => {
+    const { query } = server({ Lists: ["ends", "broken"] });
+    await expect(query()).rejects.toMatchObject(unavailable);
   });
 
   it("fails when the request itself can't be asked", async () => {
     const { ctx, query } = server();
-    ctx.pool = { withConnection: async (_a: unknown, _r: unknown, fn: (c: unknown) => unknown) => fn(ctx.client) } as unknown as ImapPool;
+    ctx.pool = { acquire: async () => ({ client: ctx.client, release: () => {} }) } as unknown as ImapPool;
     ctx.client.search = async () => { throw Object.assign(new Error("OR needs operands"), { code: "InvalidSearchQuery" }); };
     await expect(query()).rejects.toMatchObject({ type: "unsupportedFilter" });
     expect(ctx.client.usable).toBe(true);
@@ -179,9 +184,17 @@ describe("the thread index", () => {
     expect((await buildThreadIndex(ctx)).byEmail.size).toBe(5);
   });
 
-  it("fails when several folders do, or when a filter needs the flags of all", async () => {
+  it("does without several folders that fail apart from each other, and those the server never opens", async () => {
+    const apart = server({ INBOX: ["ends", "ends"], Lists: ["ends", "ends"], Archive: ["ends", "ends"] });
+    expect((await buildThreadIndex(apart.ctx)).byEmail.size).toBe(2);
+    store.bumpState(account.id, "email");
+    const broken = server({ INBOX: ["broken", "broken"], Archive: ["broken", "broken"], Lists: ["broken", "broken"], Work: ["broken", "broken"] });
+    expect((await buildThreadIndex(broken.ctx, { withFlags: true })).flagsByEmail.size).toBe(1);
+  });
+
+  it("fails when several folders in a row do, or when a filter needs the flags of all", async () => {
     const twice: Trouble[] = ["ends", "ends"];
-    const several = server({ INBOX: [...twice], Archive: [...twice], Lists: [...twice] });
+    const several = server({ INBOX: [...twice], Bills: [...twice], Lists: [...twice] });
     await expect(buildThreadIndex(several.ctx)).rejects.toMatchObject(unavailable);
     expect(several.log.returned).toBe(6);
     const flags = server({ Archive: [...twice] });

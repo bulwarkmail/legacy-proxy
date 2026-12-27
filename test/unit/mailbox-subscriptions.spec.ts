@@ -131,6 +131,13 @@ it("says so when the server refuses the subscription itself", async () => {
   expect((await f.set({ update: { [work]: { isSubscribed: true } } })).notUpdated?.[work]).toMatchObject({ type: "serverFail" });
 });
 
+it("renames a folder in the same call when the subscription it asks for is there and the server refuses to repeat it", async () => {
+  const f = fakeServer(["INBOX", "Work"], ["Work"], { refuses: true });
+  const work = await f.id("Work");
+  expect((await f.set({ update: { [work]: { isSubscribed: true, name: "Projects" } } })).notUpdated).toBeNull();
+  expect((await f.list()).map((m) => m.name).sort()).toEqual(["INBOX", "Projects"]);
+});
+
 it("unsubscribes a deleted folder", async () => {
   const f = fakeServer(["INBOX", "Gone", "Other"], ["INBOX", "Gone"], { listsMissing: true });
   await f.set({ destroy: [await f.id("Gone"), await f.id("Other")] });

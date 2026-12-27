@@ -11,7 +11,7 @@ import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { withMailLineEnds } from "../../mapping/lineEnds.js";
-import { readFolder, withSecondTry } from "../../imap/readFolder.js";
+import { readFolder } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -685,8 +685,11 @@ async function postFilterByHasAttachment(
       missingUids.push(uid);
     }
     if (missingUids.length === 0) continue;
-    const judge = (client: ImapFlow) =>
-      readFolder(client, row.name, async () => {
+    // The candidates of a folder the server won't open fall out of the filter.
+    await readFolder(
+      ctx,
+      row.name,
+      async (client) => {
         const upserts: EmailCacheUpsert[] = [];
         const judged = new Set<number>();
         for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
@@ -708,9 +711,9 @@ async function postFilterByHasAttachment(
         ctx.store.upsertEmailCacheRows(upserts);
         // Email/get lists one whose structure can't be read as a message without attachments.
         if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
-      });
-    // The candidates of a folder the server won't open fall out of the filter.
-    await withSecondTry(ctx, row.name, judge, ctx.client);
+      },
+      ctx.client,
+    );
   }
   return ids.filter((id) => keep.has(id));
 }
@@ -895,13 +898,11 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
-  const scanFolder = async (idx: number, row: MboxRow, client: ImapFlow): Promise<SortableHit[]> => {
-    const found: SortableHit[] = [];
-    const wasOpen = isOpen(client, row.name);
+  const scanFolder = async (idx: number, row: MboxRow): Promise<SortableHit[]> => {
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
-    await readFolder(client, row.name, async () => {
+    const scan = async (client: ImapFlow, wasOpen: boolean): Promise<SortableHit[]> => {
       const status =
         client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
       const uidvalidity = Number(
@@ -914,7 +915,7 @@ async function emailQueryAccountWideFull(
       const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen, (found) => {
         if (liveBefore && liveBefore.uidValidity === uidvalidity) rememberFolderSearch(cacheKey, liveBefore, found);
       });
-      if (uids.length === 0) return;
+      if (uids.length === 0) return [];
 
       // Cross-folder merge needs receivedAt for every hit. Prefer the
       // cached internaldate (populated by the thread scan and Email/get) —
@@ -954,26 +955,23 @@ async function emailQueryAccountWideFull(
           ctx.store.upsertEmailCacheRows(upserts);
         }
       }
-      for (const uid of uids) {
-        const m2 = meta.get(uid);
-        found.push({ mailboxIdx: idx, uidvalidity, uid, ...m2 });
-      }
-    });
-    return found;
+      return uids.map((uid) => ({ mailboxIdx: idx, uidvalidity, uid, ...meta.get(uid) }));
+    };
+    // Unit-test contexts are built without a pool; fall back to the
+    // request's own connection, which reproduces the old serial walk.
+    return (await readFolder(ctx, row.name, scan, ctx.pool ? null : ctx.client)) ?? [];
   };
 
   // A folder that can't be read fails the query: without it the answer would
   // look complete. Only one the server won't open is left out, such as one
-  // deleted since the LIST.
+  // deleted since the LIST or one whose files are broken.
   let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     if (failed) return [];
     const cached = fromCache(t.idx, t.row);
     if (cached) return cached;
     try {
-      // Unit-test contexts are built without a pool; fall back to the
-      // request's own connection, which reproduces the old serial walk.
-      return await withSecondTry(ctx, t.row.name, (client) => scanFolder(t.idx, t.row, client), ctx.pool ? undefined : ctx.client);
+      return await scanFolder(t.idx, t.row);
     } catch (e) {
       failed = true;
       throw e;
