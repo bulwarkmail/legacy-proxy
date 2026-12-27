@@ -113,11 +113,11 @@ export function isFolderOf(client: ImapFlow, uidvalidity: number): boolean {
   return uidvalidity === 0 || live === undefined || Number(live) === uidvalidity;
 }
 
-// Response codes (RFC 5530) a server gives to a login it cannot serve right
-// now. imapflow flags every NO to LOGIN/AUTHENTICATE as an authentication
+// Response codes (RFC 5530) of a server that can't do right now what it was
+// asked. For a login, imapflow flags every NO to LOGIN/AUTHENTICATE as an authentication
 // failure; these mean "try again later", not "wrong credentials". Stalwart
 // answers a store error during the login with CONTACTADMIN.
-const TEMPORARY_LOGIN_CODES = new Set(["UNAVAILABLE", "SERVERBUG", "INUSE", "LIMIT", "CONTACTADMIN"]);
+const TEMPORARY_CODES = new Set(["UNAVAILABLE", "SERVERBUG", "INUSE", "LIMIT", "CONTACTADMIN"]);
 
 /**
  * True when the mail server refused the credentials themselves, as opposed to
@@ -126,8 +126,13 @@ const TEMPORARY_LOGIN_CODES = new Set(["UNAVAILABLE", "SERVERBUG", "INUSE", "LIM
 export function isCredentialRefusal(e: unknown): boolean {
   const err = e as { authenticationFailed?: unknown; serverResponseCode?: unknown } | null;
   if (!err || err.authenticationFailed !== true) return false;
-  const code = typeof err.serverResponseCode === "string" ? err.serverResponseCode.toUpperCase() : "";
-  return !TEMPORARY_LOGIN_CODES.has(code);
+  return !isTemporaryRefusal(e);
+}
+
+/** Whether the server's NO asks to try again later. */
+export function isTemporaryRefusal(e: unknown): boolean {
+  const code = (e as { serverResponseCode?: unknown } | null)?.serverResponseCode;
+  return typeof code === "string" && TEMPORARY_CODES.has(code.toUpperCase());
 }
 
 // The server's side of a failed IMAP command. imapflow puts the tagged NO/BAD

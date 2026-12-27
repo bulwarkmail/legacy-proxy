@@ -11,6 +11,7 @@ import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search
 import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { withMailLineEnds } from "../../mapping/lineEnds.js";
+import { readFolder, withSecondTry } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -684,11 +685,11 @@ async function postFilterByHasAttachment(
       missingUids.push(uid);
     }
     if (missingUids.length === 0) continue;
-    try {
-      await withMailbox(ctx.client, row.name, async () => {
+    const judge = (client: ImapFlow) =>
+      readFolder(client, row.name, async () => {
         const upserts: EmailCacheUpsert[] = [];
         const judged = new Set<number>();
-        for await (const msg of fetchByUid(ctx.client, missingUids, { uid: true, bodyStructure: true })) {
+        for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
           const uid = Number(msg.uid);
           const eid = uidByEid.get(uid);
           // A FLAGS-only FETCH pushed mid-command has no structure to judge by.
@@ -708,9 +709,8 @@ async function postFilterByHasAttachment(
         // Email/get lists one whose structure can't be read as a message without attachments.
         if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
       });
-    } catch {
-      // Skip folders we can't open; their candidates fall out of the filter.
-    }
+    // The candidates of a folder the server won't open fall out of the filter.
+    await withSecondTry(ctx, row.name, judge, ctx.client);
   }
   return ids.filter((id) => keep.has(id));
 }
@@ -901,7 +901,7 @@ async function emailQueryAccountWideFull(
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
-    await withMailbox(client, row.name, async () => {
+    await readFolder(client, row.name, async () => {
       const status =
         client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
       const uidvalidity = Number(
@@ -962,37 +962,23 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
-  let answered = 0;
-  let refused: JmapError | null = null;
+  // A folder that can't be read fails the query: without it the answer would
+  // look complete. Only one the server won't open is left out, such as one
+  // deleted since the LIST.
+  let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
+    if (failed) return [];
     const cached = fromCache(t.idx, t.row);
-    if (cached) {
-      answered++;
-      return cached;
-    }
+    if (cached) return cached;
     try {
       // Unit-test contexts are built without a pool; fall back to the
       // request's own connection, which reproduces the old serial walk.
-      const found = ctx.pool
-        ? await ctx.pool.withConnection(ctx.account, "bulk", (client) => scanFolder(t.idx, t.row, client))
-        : await scanFolder(t.idx, t.row, ctx.client);
-      answered++;
-      return found;
+      return await withSecondTry(ctx, t.row.name, (client) => scanFolder(t.idx, t.row, client), ctx.pool ? undefined : ctx.client);
     } catch (e) {
-      if (e instanceof JmapError && e.type === "serverUnavailable") refused = e;
-      // A folder can disappear between LIST and SELECT (concurrent mutation),
-      // and the DB may carry rows for folders the server no longer reports.
-      // Skip rather than fail the whole query - pinned-mailbox queries still
-      // surface mailbox errors loudly.
-      log.warn(
-        { mailbox: t.row.name, err: (e as Error).message },
-        "account-wide Email/query: skipping mailbox",
-      );
-      return [] as SortableHit[];
+      failed = true;
+      throw e;
     }
   });
-  // With no folder searched there is no result, not an empty one.
-  if (refused && answered === 0) throw refused;
   const hits: SortableHit[] = perFolder.flat();
 
   const effectiveSort: SortSpec[] = sort.length

@@ -141,6 +141,22 @@ function isNoselect(flags: Iterable<string> | undefined): boolean {
 }
 
 /**
+ * The folders that are there. A server may also list a deleted one as
+ * \\NonExistent as long as it is subscribed (RFC 5258, Cyrus does). One that
+ * has folders below it stays, as they are shown under it.
+ */
+function withoutDeleted<T extends { path: string; delimiter?: string; flags?: Iterable<string> }>(list: T[]): T[] {
+  const isMissing = (it: T) => [...(it.flags ?? [])].some((f) => f.toLowerCase() === "\\nonexistent");
+  if (!list.some(isMissing)) return list;
+  const parents = new Set<string>();
+  for (const it of list) {
+    if (isMissing(it) || !it.delimiter) continue;
+    for (let i = it.path.indexOf(it.delimiter); i > 0; i = it.path.indexOf(it.delimiter, i + 1)) parents.add(it.path.slice(0, i));
+  }
+  return list.filter((it) => !isMissing(it) || parents.has(it.path));
+}
+
+/**
  * `matchEmailState` also refreshes when the Email state moved since the last
  * LIST: a flag changed on another device moves only that, and a caller that
  * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
@@ -177,9 +193,11 @@ export async function listMailboxes(
   const emailState = store.getState(account.id, "email");
   const writes = writesOf(account.id);
   const endedBefore = writes.ended;
-  const list = await client.list({
-    statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
-  });
+  const list = withoutDeleted(
+    await client.list({
+      statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
+    }),
+  );
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
     const st = it.status;
@@ -721,6 +739,56 @@ function checkedLeaf(value: unknown, delim: string): string {
   return name;
 }
 
+/** Subscribes or unsubscribes a folder; false when the server didn't. */
+async function subscribe(client: ImapFlow, path: string, want: boolean): Promise<boolean> {
+  try {
+    return (await (want ? client.mailboxSubscribe(path) : client.mailboxUnsubscribe(path))) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The folder at `path` and the ones below it that are subscribed. */
+function subscribedFrom(store: Store, accountId: number, path: string, delim: string): string[] {
+  const below = path + delim;
+  const rows = store
+    .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND (name = ? OR substr(name, 1, length(?)) = ?)`)
+    .all(accountId, path, below, below) as { name: string }[];
+  return rows.map((r) => r.name);
+}
+
+/**
+ * Brings the subscriptions of a renamed folder and the ones below it along:
+ * most servers keep them under the old names, and programs that show only
+ * subscribed folders then hide the new ones. `before` are the paths that were
+ * subscribed. The folders are listed after the rename, so a name is only
+ * subscribed when it is there, and unsubscribed when it is gone. That a server
+ * refuses is no error: the folder has its new name.
+ */
+async function moveSubscriptions(
+  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  before: string[],
+  from: string,
+  to: string,
+): Promise<void> {
+  const known = new Map(
+    (ctx.store.prep(`SELECT id, name, subscribed FROM mailbox WHERE account_id = ?`).all(ctx.account.id) as {
+      id: number;
+      name: string;
+      subscribed: number;
+    }[]).map((r) => [r.name, r]),
+  );
+  const mark = ctx.store.prep(`UPDATE mailbox SET subscribed = 1 WHERE id = ?`);
+  for (const old of before) {
+    if (!known.has(old)) await subscribe(ctx.client, old, false);
+    const now = known.get(to + old.slice(from.length));
+    if (!now) continue;
+    // To a server that ignores case the old name can be the new one.
+    if (now.subscribed === 1 && now.name.toLowerCase() !== old.toLowerCase()) continue;
+    if (await subscribe(ctx.client, now.name, true)) mark.run(now.id);
+  }
+}
+
 async function applyMailboxCreate(
   payload: Record<string, unknown>,
   ctx: { account: AccountRow; client: ImapFlow; store: Store },
@@ -769,13 +837,8 @@ async function applyMailboxCreate(
   // puts it in front and answers with the path the folder has there.
   fullPath = made?.path ?? fullPath;
   if (made?.created === false) refuseExisting();
-  if (payload.isSubscribed !== false) {
-    try {
-      await ctx.client.mailboxSubscribe(fullPath);
-    } catch {
-      // SUBSCRIBE failures are non-fatal: the box exists either way.
-    }
-  }
+  // That a server refuses is no error: the folder exists either way.
+  if (payload.isSubscribed !== false) await subscribe(ctx.client, fullPath, true);
   // Repopulate the cache so the new row gets an id we can return.
   invalidateListCache(ctx.account.id);
   const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
@@ -851,12 +914,11 @@ async function applyMailboxUpdate(
   // rolling this back — the alternative would be to track and revert).
   if ("isSubscribed" in patch) {
     const want = patch.isSubscribed === true;
-    try {
-      if (want) await ctx.client.mailboxSubscribe(row.name);
-      else await ctx.client.mailboxUnsubscribe(row.name);
-    } catch (e) {
-      throw new JmapError("serverFail", `subscribe/unsubscribe failed: ${(e as Error).message}`);
+    if (!(await subscribe(ctx.client, row.name, want))) {
+      throw new JmapError("serverFail", `the mail server refused to ${want ? "subscribe" : "unsubscribe"} the folder`);
     }
+    // A rename in the same call takes it along as it is now.
+    ctx.store.prep(`UPDATE mailbox SET subscribed = ? WHERE id = ?`).run(want ? 1 : 0, row.id);
   }
 
   if (nextPath !== row.name) {
@@ -870,6 +932,7 @@ async function applyMailboxUpdate(
     } else if (renameParent === undefined) {
       nextParentId = row.parent_id;
     }
+    const subscribed = subscribedFrom(ctx.store, ctx.account.id, row.name, delim);
     await folderWrite(ctx.account.id, async () => {
       try {
         const renamed = await ctx.client.mailboxRename(row.name, nextPath);
@@ -882,6 +945,7 @@ async function applyMailboxUpdate(
     });
     invalidateListCache(ctx.account.id);
     await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
+    await moveSubscriptions(ctx, subscribed, row.name, nextPath);
   }
 
   if ("sortOrder" in patch) {
@@ -944,6 +1008,7 @@ async function applyMailboxDestroy(
     } catch (e) {
       throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
     }
+    if (row.subscribed === 1) await subscribe(ctx.client, row.name, false);
     // Its parent can be deleted by the same call.
     ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
   });
