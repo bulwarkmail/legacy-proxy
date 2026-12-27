@@ -177,6 +177,15 @@ describe("a change with several messages", () => {
     expect(why).toContain("wait 15 minutes");
   });
 
+  it("ends after a while when the mail server takes long to refuse everybody", async () => {
+    for (const email of [BEN, CARA, DORA]) servers.refuse.set(email, "451 try later");
+    servers.late = 8000;
+    const why = (await change()).notTold![idOf("m1")]!;
+    expect(connections.n).toBe(3);
+    expect(why).toContain("so nothing was sent to");
+    for (const email of [BEN, CARA, DORA]) expect(why).toContain(email);
+  });
+
   it("goes on when that is known at once", async () => {
     servers.late = 0;
     servers.hangUp = true;
@@ -241,6 +250,36 @@ describe("a moved event that isn't saved and is moved again", () => {
     await fail();
     expect(await drag()).not.toHaveProperty("notTold");
     expect(mails.slice(1).map((m) => m.to)).toEqual([[BEN], [CARA]]);
+  });
+
+  it("counts a guest who was refused at first once towards the hour's share", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 3_600_000 });
+    servers.perHour = 2;
+    const invite = () => update({ start: "2027-01-04T15:00:00", ...withGuests([BEN, CARA, "eva@corp.example", "finn@corp.example"]) });
+    servers.refuse.set("finn@corp.example", "451 try later");
+    servers.putFails = 503;
+    await invite();
+    servers.putFails = null;
+    servers.refuse.clear();
+    expect(await invite()).not.toHaveProperty("notTold");
+    expect(mails.at(-1)!.to).toEqual(["finn@corp.example"]);
+  });
+
+  it("reaches each of them once when they are refused in turn", async () => {
+    const DORA = "dora@corp.example";
+    await update(withGuests([BEN, CARA, DORA]));
+    mails.length = 0;
+    const move = async () => {
+      servers.putFails = 503;
+      await update({ start: "2027-01-04T15:00:00", ...withGuests([BEN, CARA, DORA]) });
+    };
+    for (const who of [CARA, DORA]) servers.refuse.set(who, "451 try later");
+    await move();
+    servers.refuse.delete(CARA);
+    await move();
+    servers.refuse.delete(DORA);
+    for (let i = 0; i < 3; i++) await move();
+    expect(mails.flatMap((m) => m.to)).toEqual([BEN, CARA, DORA]);
   });
 });
 

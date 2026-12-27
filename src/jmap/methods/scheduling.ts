@@ -49,6 +49,8 @@ const REMEMBER_MS = 365 * 24 * 60 * 60_000;
 export const MAX_PER_HOUR = 1000;
 /** After a message the mail server took this long not to confirm, no other is tried for a change that is saved anyway: clients give up after 30 s. */
 const MAX_WAIT_MS = 5000;
+/** The same after refusals, which come from a server that answers. */
+const MAX_REFUSALS_MS = 15_000;
 /** Copies for Sent that are held until the event is saved; more are filed at once. */
 const MAX_HELD_BYTES = 10 * 1024 * 1024;
 
@@ -186,7 +188,7 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
   store.pruneInvitationMail(now - REMEMBER_MS);
   const keys = messages.map((m) => keyOf(m, delivery.create));
   // Earlier tries at something else no longer count: what is sent now is newer.
-  store.invitationsPast(account.id, uid, [...keys, ...keys.map(keyOfRest)]);
+  store.invitationsPast(account.id, uid, keys);
   const toldBefore: string[] = [];
   for (const [i, m] of messages.entries()) {
     try {
@@ -198,7 +200,8 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
         delivery.notTold.push((e as Error).message);
         log.warn({ method: m.method, err: withoutAddresses((e as Error).message) }, "an event is changed without telling everybody");
         // The other messages would wait for the same server, and the client for the change.
-        if (delivery.savesAnyway && (e instanceof Unreachable || (e instanceof Unconfirmed && Date.now() - now > MAX_WAIT_MS))) {
+        const patience = e instanceof Unreachable ? -1 : e instanceof Unconfirmed ? MAX_WAIT_MS : MAX_REFUSALS_MS;
+        if (delivery.savesAnyway && Date.now() - now > patience) {
           const others = messages.slice(i + 1).flatMap((x) => x.to.map((p) => p.email));
           if (others.length) delivery.notTold.push(`so nothing was sent to ${listed([...new Set(others)])}`);
           return;
@@ -267,8 +270,7 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
   }
 
   let takeBack = () => {};
-  const invited = (missed: { email: string }[] = []) => {
-    const without = new Set(missed.map((p) => p.email));
+  const invited = (without = new Set<string>()) => {
     if (m.method === "REQUEST") store.putInvitedGuests(account.id, uid, m.to.map((p) => p.email).filter((email) => !without.has(email)), m.ends);
   };
   try {
@@ -276,7 +278,8 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
     // The same check a mail written by hand goes through.
     verifySubmissionIdentity(raw, identity.email, undefined, identities);
     // Whoever was invited may hear of every change.
-    takeBack = takeShare(ctx, m.to.filter((p) => !store.isInvitedGuest(account.id, uid, p.email)).length);
+    const unknown = m.to.filter((p) => !store.isInvitedGuest(account.id, uid, p.email)).map((p) => p.email);
+    takeBack = takeShare(ctx, unknown.length);
     const { sentTo, missed } = await submitToAll({
       provider: ctx.provider,
       creds: ctx.creds,
@@ -296,12 +299,17 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
       log.warn({ method: m.method, refused: missed.length }, "invitation mail not sent");
       return [];
     }
-    store.invitationSent(account.id, key, missed.map((p) => p.email));
-    invited(missed);
+    const without = new Set(missed.map((p) => p.email));
+    if (without.size) {
+      // Those who were refused count when a message reaches them.
+      takeBack();
+      takeBack = takeShare(ctx, unknown.filter((email) => !without.has(email)).length);
+    }
+    store.invitationSent(account.id, key, [...without]);
+    invited(without);
     log.info({ method: m.method, accepted: sentTo, messageId: `<${id}>` }, "invitation mail sent");
     delivery.raws.push(raw);
     delivery.told = true;
-    const without = new Set(missed.map((p) => p.email));
     return m.to.map((p) => p.email).filter((e) => !without.has(e));
   } catch (e) {
     const failed = e instanceof NotSentError ? e : new NotSentError((e as Error).message, false);

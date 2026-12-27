@@ -1456,7 +1456,8 @@ export class Store {
     const kept = new Set(keep);
     const rows = this.prep(`SELECT key, method FROM invitation_mail WHERE account_id = ? AND uid = ? AND state <> 'past'`).all(accountId, uid) as { key: string; method: string }[];
     for (const { key, method } of rows) {
-      if (kept.has(key)) continue;
+      // What went to those an earlier try missed belongs to the same message.
+      if (kept.has(key.replace(/^(?:rest )+/, ""))) continue;
       if (method !== "CANCEL") this.dropInvitationMail(accountId, key);
       else this.prep(`UPDATE OR REPLACE invitation_mail SET state = 'past', key = ? WHERE account_id = ? AND key = ?`).run(`past ${key}`, accountId, key);
     }
