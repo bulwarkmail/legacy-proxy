@@ -15,7 +15,7 @@ import {
 } from "../../src/jmap/methods/contacts.js";
 import type { AccountRow } from "../../src/state/store.js";
 import type { ProviderConfig } from "../../src/util/config.js";
-import { resetCardDavCaches } from "../../src/carddav/client.js";
+import { cachedBody, rememberVCard, resetCardDavCaches, vcardCacheLimits } from "../../src/carddav/client.js";
 
 // -- fake CardDAV server ------------------------------------------------------
 
@@ -269,6 +269,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -332,6 +333,82 @@ describe("CardDAV request caching", () => {
     await contactCardSet({ accountId: "7", destroy: [cardIds[0]!] }, ctx);
     expect(dav.calls.filter((c) => c.method === "PROPFIND" && c.path === HOME).length).toBeGreaterThan(listsBefore);
     expect(bookId).toBeTruthy();
+  });
+
+  /** What the server was asked for, by method and path. */
+  const asked = (method: string, path: string) => dav.calls.filter((c) => c.method === method && c.path === path).length;
+  const load = () => contactCardGet({ accountId: "7", ids: null }, ctx);
+  const card = (n: number) => ALICE.replace("alice-uid", `uid-${n}`).replace("FN:Alice", `FN:Alice ${n}`);
+  const names = async () => (await load()).list.map((c) => c.name?.full);
+
+  it("lists a book again only when the server names another version of it, however long a client takes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const [a, b] = [dav.addBook("a", "A", [["alice.vcf", ALICE]]), dav.addBook("b", "B", [["bob.vcf", card(2)]])];
+    await load();
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(20_000);
+      await load();
+    }
+    expect([asked("PROPFIND", a), asked("PROPFIND", b), asked("REPORT", a), asked("REPORT", b)]).toEqual([1, 1, 1, 1]);
+    // Changed by another program.
+    dav.books.get(b)!.resources.set(`${b}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 2 Example", "Alice 3 Example"]);
+    expect([asked("PROPFIND", a), asked("PROPFIND", b)]).toEqual([1, 2]);
+  });
+
+  it("lists a book without a version again with each list of books", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.bare = true;
+    await load();
+    await load();
+    expect([asked("PROPFIND", href), asked("REPORT", href)]).toEqual([1, 1]);
+    dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 3 Example"]);
+  });
+
+  it("doesn't take a listing for newer than it is when the book changes while it is read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    const { handle } = dav;
+    // The new card comes right after the listing, before the cards are read.
+    dav.handle = (...args) => {
+      const res = handle.apply(dav, args);
+      if (args[0] === "PROPFIND" && args[1].endsWith(href)) dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: '"new"' });
+      return res;
+    };
+    expect(await names()).toEqual(["Alice Example"]);
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 3 Example"]);
+  });
+
+  it("asks the server once for what a client asks for twice at the same time", async () => {
+    const href = dav.addBook("a", "A", Array.from({ length: 120 }, (_, i) => [`${i}.vcf`, card(i)]));
+    const [first, second] = await Promise.all([load(), load()]);
+    expect(first.list).toHaveLength(120);
+    expect(second.list.map((c) => c.uid).sort()).toEqual(first.list.map((c) => c.uid).sort());
+    expect([asked("PROPFIND", HOME), asked("PROPFIND", href), asked("REPORT", href)]).toEqual([1, 1, 3]);
+    // Not when a card was saved in between.
+    const reading = load();
+    await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+    expect(await names()).toContain("Bob");
+    await reading;
+  });
+
+  it("keeps cards by their size, not their number, the ones read last", () => {
+    const { maxChars } = vcardCacheLimits;
+    const kept = (n: number) => cachedBody(`k${n}`);
+    for (let n = 0; n < 6000; n++) rememberVCard(`k${n}`, "Zoë Žižek");
+    expect([kept(0), kept(5999)]).toEqual(["Zoë Žižek", "Zoë Žižek"]);
+    vcardCacheLimits.maxChars = 100_000;
+    try {
+      for (let n = 6000; n < 6005; n++) rememberVCard(`k${n}`, "x".repeat(30_000));
+    } finally {
+      vcardCacheLimits.maxChars = maxChars;
+    }
+    expect([5999, 6000, 6001, 6002, 6003, 6004].map((n) => kept(n)?.length)).toEqual([undefined, undefined, undefined, 30_000, 30_000, 30_000]);
   });
 
   it("reads a card back as it was just saved, created or deleted", async () => {

@@ -100,14 +100,15 @@ export interface ParsedLine {
  * properties, and non-ASCII content.
  */
 export function parseVCards(text: string): JsContact[] {
-  const lines = unfold(text).split(/\r?\n/);
+  // A photo is one line of up to some MB, so nothing here looks through a line without need.
+  const lines = unfold(text).split("\n");
   const out: JsContact[] = [];
   let current: ParsedLine[] | null = null;
 
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
-    const upper = line.toUpperCase();
+    const upper = line.length <= "BEGIN:VCARD".length ? line.toUpperCase() : "";
     if (upper === "BEGIN:VCARD") {
       current = [];
       continue;
@@ -227,6 +228,7 @@ function stripQuotes(s: string): string {
 }
 
 export function unescapeValue(v: string): string {
+  if (!v.includes("\\")) return v;
   return v.replace(/\\([nN,;:\\])/g, (_m, c: string) => (c === "n" || c === "N" ? "\n" : c));
 }
 
@@ -1060,7 +1062,7 @@ function inlineFile(p: ParsedLine): { mediaType: string; uri: string } | null {
       : p.name === "KEY"
         ? (Object.hasOwn(KEY_TYPES, type) ? KEY_TYPES[type]! : Object.values(KEY_TYPES).find((t) => t === `application/${type}`) ?? inline.fallback)
         : `${inline.family}/${type === "jpg" ? "jpeg" : type}`;
-  return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/\s+/g, "")}` };
+  return { mediaType, uri: `data:${mediaType};base64,${p.value.replace(/[ \t\r\n]+/g, "")}` };
 }
 
 /** A line of a vCard 2.1 for a 4.0 card: a file inside it becomes a data: URI, its other parameters stay. */

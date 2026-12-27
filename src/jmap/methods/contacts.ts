@@ -369,6 +369,8 @@ export async function contactCardGet(
   const list: ContactCardJson[] = [];
   const seenIds = new Set<string>();
   for (const { job, resources } of await fetchCards(client, jobs.values())) {
+    // Cards with photos take a while to convert: other requests get their turn in between.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     for (const r of resources) {
       const cards = parseVCards(r.data);
       const id = job.idByHref.get(r.href) ?? cardId(job.book.href, r.href);
