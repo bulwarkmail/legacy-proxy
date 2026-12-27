@@ -8,7 +8,7 @@ import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, noteOwnChange, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
 import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
@@ -1709,6 +1709,7 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
             : `MOVE to "${destMbox.name}" failed`,
         );
       }
+      noteOwnChange(ctx.account.id, destMbox.name, uids.length);
       for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
@@ -1907,6 +1908,7 @@ async function appendMessage(
     throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
   }
   if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  noteOwnChange(ctx.account.id, folder.name, 1);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
   const stored =

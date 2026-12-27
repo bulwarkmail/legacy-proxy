@@ -23,7 +23,7 @@ import type { ProviderConfig } from "../../util/config.js";
 import { log } from "../../util/log.js";
 import { JmapError } from "../errors.js";
 import { allIdentities } from "./identity.js";
-import { listMailboxes } from "./mailbox.js";
+import { listMailboxes, noteOwnChange } from "./mailbox.js";
 import { mailboxKey, sameMailbox, verifySubmissionIdentity } from "./submission.js";
 
 export interface SchedulingCtx {
@@ -446,6 +446,7 @@ export async function fileInSent(raws: Buffer[], ctx: SchedulingCtx): Promise<vo
       }
       if (!sent) throw new Error("the account has no Sent folder");
       for (const raw of raws) if (!(await client.append(sent.name, raw, ["\\Seen"]))) throw new Error("APPEND refused");
+      noteOwnChange(ctx.account.id, sent.name, raws.length);
     });
     ctx.store.bumpState(ctx.account.id, "email");
     ctx.store.bumpState(ctx.account.id, "mailbox");
