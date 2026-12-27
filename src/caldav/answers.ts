@@ -73,7 +73,9 @@ export function* readAnswer(sent: Component[], sender: string, same: (a: string,
     if (!line || !STATUSES.has(status) || !/^\d{1,10}$/.test(sequence) || Number(sequence) > MAX_SEQUENCE || (id && (id.params.RANGE || occurrenceKey(event, null) === null))) return null;
     if (guest && !same(guest.email, addressOf(line))) return null;
     guest ??= { email: line.value.replace(/^mailto:/i, ""), name: line.params.CN?.[0] || null };
-    says.push({ event, status, comment: commentIn(event, line), ...versionOf(event) });
+    const { sequence: to, stamp } = versionOf(event);
+    // With a clock that is ahead, all later answers would look older.
+    says.push({ event, status, comment: commentIn(event, line), sequence: to, stamp: Math.min(stamp, Date.now()) });
   }
   return guest && { guest, says };
 }
@@ -115,7 +117,8 @@ export function* takeAnswer(
   const master = events.find((v) => !prop(v, "RECURRENCE-ID"));
   const zone = master ? zoneOfStart(master) : events[0] ? zoneOfStart(events[0], "RECURRENCE-ID") : null;
   const days = new Map<string, Component>();
-  /** Where the guest stands in each event. */
+  const isGuest = (p: ParsedLine) => p.name === "ATTENDEE" && same(addressOf(p), guest.email);
+  /** Where the guest stands in each event; the last one when it has them twice, as clients are shown that. */
   const lines = new Map<Component, number>();
   let size = 0;
   for (const v of events) {
@@ -123,7 +126,7 @@ export function* takeAnswer(
     size += v.props.length;
     const key = occurrenceKey(v, zone);
     if (key !== null) days.set(key, v);
-    const at = v.props.findIndex((p) => p.name === "ATTENDEE" && same(addressOf(p), guest.email));
+    const at = v.props.map(isGuest).lastIndexOf(true);
     if (at >= 0) lines.set(v, at);
   }
   const known = [...lines][0];
@@ -144,11 +147,11 @@ export function* takeAnswer(
   const added = new Map<string, Component>();
   const now = (v: Component) => changed.get(v) ?? v;
   const lineIn = (v: Component): ParsedLine | null => (lines.has(v) ? now(v).props[lines.get(v)!]! : null);
-  const answered = (v: Component, at: number, { status, comment }: Said, note: string | null): Component => ({
+  const answered = (v: Component, { status, comment }: Said, note: string | null): Component => ({
     ...v,
     props: [
       ...v.props.filter((p) => p.name !== "LAST-MODIFIED").map((p) => {
-        if (p !== v.props[at]) return p;
+        if (!isGuest(p)) return p;
         const { [ANSWERED]: _a, [COMMENT]: _c, ...params } = p.params;
         return { ...p, params: { ...params, PARTSTAT: [status], ...(comment ? { [COMMENT]: [toParam(comment)] } : {}), ...(note ? { [ANSWERED]: [note] } : {}) } };
       }),
@@ -156,10 +159,10 @@ export function* takeAnswer(
     ],
   });
   const put = (v: Component, said: Said, note: string | null) => {
-    const next = answered(now(v), lines.get(v)!, said, note);
+    const next = answered(now(v), said, note);
     changed.set(v, next);
     // LAST-MODIFIED went to the end, and stood before the guest perhaps.
-    lines.set(v, next.props.findIndex((p) => p.name === "ATTENDEE" && same(addressOf(p), guest.email)));
+    lines.set(v, next.props.map(isGuest).lastIndexOf(true));
   };
 
   const answers: DayAnswer[] = [];
@@ -189,16 +192,16 @@ export function* takeAnswer(
       const own = dayOf(now(master!), slotLines(master!, key));
       size += own.props.length;
       if (size > takeOverLimits.maxLines) throw new JmapError("serverFail", "the series has too many days and people to be stored");
-      const at = own.props.findIndex((p) => p.name === "ATTENDEE" && same(addressOf(p), guest.email));
-      added.set(key, answered(own, at, said, note));
+      added.set(key, answered(own, said, note));
       continue;
     }
     if (key === null) {
-      // Changed days where the guest answered as for the series go along.
+      // Changed days where the guest answered as for the series go along, unless they were moved after the version the answer is to.
       const before = statusOn(line!);
-      for (const v of days.values()) {
+      for (const [k, v] of days) {
         const other = lineIn(v);
-        if (other && !answeredOn(other) && statusOn(other) === before) put(v, said, null);
+        const isMoved = said.sequence < versionOf(v).sequence && whenOf(v) !== whenOfSlot(target!, k);
+        if (other && !answeredOn(other) && statusOn(other) === before && !isMoved) put(v, said, null);
       }
     }
     put(target!, said, note);

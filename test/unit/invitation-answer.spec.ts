@@ -104,6 +104,28 @@ describe("a guest's answer to the user's meeting", () => {
     expect(statuses()).toEqual(["declined", "needs-action"]);
   });
 
+  it("isn't stuck with one that was written by a clock ahead of time", async () => {
+    keep("m1", calendar(null, meeting()));
+    expect(await outcome({ stamp: "20990101T080000Z" })).toBe("updated");
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(await outcome({ status: "DECLINED", stamp: new Date().toISOString().replace(/[-:]|\.\d{3}/g, "") })).toBe("updated");
+  });
+
+  it("can be tried again when the mail server doesn't say who sent the mail", async () => {
+    keep("m1", calendar(null, meeting()));
+    servers.noHeaders = true;
+    await expect(answer()).rejects.toMatchObject({ type: "serverUnavailable" });
+    servers.noHeaders = false;
+    expect(await outcome()).toBe("updated");
+  });
+
+  it("is on every line of a guest the event has twice", async () => {
+    keep("m1", calendar(null, [...meeting(), line("Ben@Other.example", "NEEDS-ACTION")]));
+    expect(await outcome()).toBe("updated");
+    expect(stored("m1")!.match(/PARTSTAT=[A-Z-]+(?=[^\r]*ben@)/gi)).toEqual(["PARTSTAT=ACCEPTED", "PARTSTAT=ACCEPTED"]);
+    expect(statuses()).toEqual(["accepted", "needs-action"]);
+  });
+
   it("changes no meeting of somebody else's, and none that isn't there", async () => {
     keep("m1", calendar(null, meeting().map((l) => l.replace(ME, "olga@other.example"))));
     expect(await outcome()).toBe("notOrganizer");
@@ -201,6 +223,31 @@ describe("a series", () => {
     expect(benOn(MON)).toBe("accepted");
     // The answer to a day from before the one to the series says nothing any more.
     expect(await open(calendar("REPLY", about("18", { status: "DECLINED", stamp: "20261201T090000Z", when: [] })))).toMatchObject({ outcome: "olderAnswer" });
+  });
+
+  it("leaves a day that was moved after the version the answer is to", async () => {
+    keep("m1", calendar(null, meeting(WEEKLY), day("11", "10", "NEEDS-ACTION"), day("18", "15", "NEEDS-ACTION")));
+    expect(await outcome({ seq: 1 })).toBe("updated");
+    const written = stored("m1")!.split("BEGIN:VEVENT").slice(2).map((v) => /PARTSTAT=([A-Z-]+)[^\r]*ben@/.exec(v)![1]);
+    expect(written).toEqual(["ACCEPTED", "NEEDS-ACTION"]);
+  });
+
+  it("takes an answer to an earlier version for a day that is still at its time", async () => {
+    keep("m1", calendar(null, meeting(WEEKLY)));
+    expect(await open(calendar("REPLY", about("11", { seq: 1 })))).toMatchObject({ outcome: "updated" });
+    expect(await open(calendar("REPLY", about("18", { seq: 1, when: ["DTSTART;TZID=Europe/Berlin:20270118T120000"] })))).toMatchObject({ outcome: "olderVersion" });
+  });
+
+  it("gets several answers from one mail, each on the guest's own line", async () => {
+    keep("m1", calendar(null, ["LAST-MODIFIED:20261201T080000Z", ...meeting(WEEKLY)], ["LAST-MODIFIED:20261201T080000Z", ...day("11", "10", "NEEDS-ACTION")]));
+    expect(await open(calendar("REPLY", says(), about("11", { status: "DECLINED", stamp: "20261203T080000Z" })))).toMatchObject({ outcome: "updated" });
+    expect(statuses()).toEqual(["accepted", "needs-action"]);
+    expect(benOn(MON)).toBe("declined");
+    expect(guestIn(event().recurrenceOverrides?.[MON]?.participants, CARL)?.participationStatus).toBe("needs-action");
+    expect(stored("m1")!.match(/LAST-MODIFIED/g)).toHaveLength(2);
+    // The day has gone along with the first answer; the next one to the series leaves it.
+    expect(await outcome({ status: "TENTATIVE", stamp: "20261204T080000Z" })).toBe("updated");
+    expect(benOn(MON)).toBe("declined");
   });
 
   it("knows which days it doesn't have, and takes the others of the same mail", async () => {
