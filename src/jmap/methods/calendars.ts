@@ -668,25 +668,32 @@ function withoutReplyFields(v: unknown): unknown {
   return out;
 }
 
-// Each occurrence as it reads, so an override that now spells out the
-// series' participants to answer for itself compares equal to one that didn't.
-function expanded(ev: JsEvent): JsEvent {
-  const base: JsEvent = { ...ev, recurrenceOverrides: null };
-  const occurrences: Record<string, unknown> = {};
-  for (const [key, patch] of Object.entries((ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>)) {
-    if (patch.excluded || Object.keys(patch).length === 0) {
-      occurrences[key] = patch;
-      continue;
-    }
-    const o = structuredClone(base);
-    applyPatch(o, patch);
-    occurrences[key] = o;
-  }
-  return { ...ev, recurrenceOverrides: occurrences };
+// A first answer adds an override. Compare it with the series at the
+// occurrence's own start, even when the answer spells out all participants.
+function expanded(base: JsEvent, key: string, patch: Record<string, unknown> | undefined): JsEvent {
+  if (patch?.excluded) return patch;
+  const day = { ...base, start: key };
+  if (!patch) return day;
+  const changed = structuredClone(day);
+  applyPatch(changed, patch);
+  return changed;
 }
 
 function isReply(before: JsEvent, after: JsEvent): boolean {
-  return JSON.stringify(withoutReplyFields(expanded(before))) === JSON.stringify(withoutReplyFields(expanded(after)));
+  const was = (before.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>;
+  const now = (after.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>;
+  const a = { ...before, recurrenceOverrides: null };
+  const b = { ...after, recurrenceOverrides: null };
+  const compare = (ev: JsEvent) => JSON.stringify(withoutReplyFields(ev));
+  if (compare(a) !== compare(b)) return false;
+  for (const key of new Set([...Object.keys(was), ...Object.keys(now)])) {
+    const left = was[key], right = now[key];
+    // An empty patch adds a date (RDATE). Answering it keeps the date,
+    // but adding or removing the date itself changes the series.
+    if ((!left || !right) && !Object.keys(left ?? right ?? {}).length) return false;
+    if (compare(expanded(a, key, left)) !== compare(expanded(b, key, right))) return false;
+  }
+  return true;
 }
 
 // Writes of one event take turns, so that a change made in two tabs is told

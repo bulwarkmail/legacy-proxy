@@ -720,6 +720,39 @@ it("treats every way of answering an invitation as a reply, and leaves each VEVE
   expect(seqs()).toEqual(["3", "3"]);
 });
 
+it.each([
+  ["a regular occurrence", "2026-10-12", ""],
+  ["an extra occurrence", "2026-10-13", "RDATE:20261013T100000Z"],
+])("keeps SEQUENCE on the first answer for %s", async (_, date, rdate) => {
+  const ctx = plainCtx();
+  const series = [
+    "BEGIN:VCALENDAR", "VERSION:2.0",
+    "BEGIN:VEVENT", "UID:s1", "DTSTART:20261005T100000Z", "DTEND:20261005T110000Z", "RRULE:FREQ=WEEKLY", "SUMMARY:S", "SEQUENCE:4", rdate,
+    "ORGANIZER:mailto:boss@example.org", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:mail@example.org", "END:VEVENT",
+    "END:VCALENDAR",
+  ].filter(Boolean).join("\r\n");
+  store.set("/cal/u/work/1.ics", { data: series, etag: `"1"` });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const seqs = () => [...store.get("/cal/u/work/1.ics")!.data.matchAll(/^SEQUENCE:(\d+)$/gm)].map((m) => m[1]);
+  const [ev] = (await calendarEventGet({ accountId: "1", ids: [id!] }, ctx)).list;
+  const mine = Object.entries(ev!.participants as Record<string, { email: string }>).find(([, p]) => p.email === "mail@example.org")![0];
+
+  const key = String(ev!.start).replace("2026-10-05", date);
+  await calendarEventSet(
+    { accountId: "1", update: { [id!]: { [`recurrenceOverrides/${key}`]: { [`participants/${mine}/participationStatus`]: "declined" } } } },
+    ctx,
+  );
+  expect(store.get("/cal/u/work/1.ics")!.data).toMatch(/PARTSTAT=DECLINED/);
+  expect(seqs()).toEqual(["4", "4"]);
+  if (rdate) expect(store.get("/cal/u/work/1.ics")!.data).toContain(rdate);
+
+  // A new title or a move onto the start of the series is still a change.
+  const later = String(ev!.start).replace("2026-10-05", "2026-10-19");
+  const change = rdate ? { title: "S, moved" } : { start: ev!.start };
+  await calendarEventSet({ accountId: "1", update: { [id!]: { [`recurrenceOverrides/${later}`]: change } } }, ctx);
+  expect(seqs()).toEqual(["5", "5", "5"]);
+});
+
 it("keeps an imported event's SEQUENCE and CREATED", async () => {
   const ctx = plainCtx();
   const [cal] = (await calendarGet({ accountId: "1" }, ctx)).list;
