@@ -1011,7 +1011,9 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   lines.push("END:VCARD");
   const inUse = new Set(lines.filter((l) => !GROUP_LABEL.test(l)).map((l) => groupOf(l).toLowerCase()));
   const labelOfNone = (l: string) => GROUP_LABEL.test(l) && labelled.has(groupOf(l).toLowerCase()) && !inUse.has(groupOf(l).toLowerCase());
-  return lines.filter((l) => !labelOfNone(l)).map(fold).join("\r\n") + "\r\n";
+  // Unchanged lines come straight from the stored card and can still
+  // contain a lone carriage return. Escape it before folding the line.
+  return lines.filter((l) => !labelOfNone(l)).map((l) => fold(l.replace(/\r/g, "\\n"))).join("\r\n") + "\r\n";
 }
 
 /** Lines of an existing vCard whose property we don't model, or with `managed` those we do (first VCARD only). */
