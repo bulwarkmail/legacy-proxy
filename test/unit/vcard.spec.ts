@@ -368,6 +368,32 @@ describe("serializeVCard", () => {
     expect(edited(stored, (c) => { c.phones = { p3: { number: "+49 30 3" } }; })).toEqual([...without("item1.", "TEL"), "TEL:+49 30 3"].sort());
   });
 
+  it.each(["3.0", "4.0"])("keeps line breaks in stored text when editing a %s card", (version) => {
+    const birthday = "BDAY;X-APPLE-OMIT-YEAR=1604:1604-06-21";
+    const stored = card(version, "NOTE:first\rsecond", "X-DETAIL:a\rb", birthday, "item1.TEL:+49 30 1", "item1.X-ABLabel:Büro");
+    const contact = parseVCards(stored)[0]!;
+    contact.name!.full = "New name";
+    const text = serializeVCard(contact, { preserveFrom: stored });
+    expect(linesOf(text)).toEqual(expect.arrayContaining([
+      `VERSION:${version}`, "FN:New name", "NOTE:first\\nsecond", "X-DETAIL:a\\nb", birthday, "item1.TEL:+49 30 1", "item1.X-ABLabel:Büro",
+    ]));
+    expect(parseVCards(text)[0]!.notes!["n1"]!.note).toBe("first\nsecond");
+  });
+
+  it("lets no text start a line of its own, whatever its line breaks", () => {
+    for (const br of ["\n", "\r\n", "\r"]) {
+      const x = `a${br}TEL:666`;
+      const year = `2000${br}TEL:666` as unknown as number;
+      const text = serializeVCard({
+        uid: x, kind: x, name: { full: x }, nicknames: { a: { name: x } }, emails: { a: { address: x } }, phones: { a: { number: x } }, notes: { a: { note: x } },
+        anniversaries: { a: { kind: "wedding", date: x }, b: { kind: "other", date: { "@type": "PartialDate", year, month: 1, day: 2 } } },
+      });
+      expect(text.split(/\r\n|\r|\n/)).not.toContain("TEL:666");
+      expect(text.replace(/\r\n/g, "")).not.toMatch(/[\r\n]/);
+      expect(parseVCards(text)[0]!.notes!["n1"]!.note).toBe("a\nTEL:666");
+    }
+  });
+
   it("tells two entries that say the same apart by their labels", () => {
     const lines = ["item1.TEL:+49 30 1", "item1.X-ABLabel:Front", "item2.TEL:+49 30 1", "item2.X-ABLabel:Back"];
     expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));

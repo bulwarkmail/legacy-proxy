@@ -794,7 +794,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
   };
 
   push("UID", {}, escapeValue(c.uid));
-  if (c.kind && c.kind !== "individual") push("KIND", {}, c.kind);
+  if (c.kind && c.kind !== "individual") push("KIND", {}, escapeValue(c.kind));
 
   const fn = fullName(c);
   push("FN", {}, escapeValue(fn));
@@ -877,7 +877,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
     if (!date) continue;
     const prop = an.kind === "birth" ? "BDAY" : an.kind === "death" ? "DEATHDATE" : "ANNIVERSARY";
     // Without VALUE=text a server can drop what is no date (Cyrus does).
-    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined, VALUE: read ? undefined : ["text"] }, read ? date : escapeValue(date), `anniversaries/${id}`);
+    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined, VALUE: read ? undefined : ["text"] }, escapeValue(date), `anniversaries/${id}`);
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
@@ -1011,7 +1011,9 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   lines.push("END:VCARD");
   const inUse = new Set(lines.filter((l) => !GROUP_LABEL.test(l)).map((l) => groupOf(l).toLowerCase()));
   const labelOfNone = (l: string) => GROUP_LABEL.test(l) && labelled.has(groupOf(l).toLowerCase()) && !inUse.has(groupOf(l).toLowerCase());
-  return lines.filter((l) => !labelOfNone(l)).map(fold).join("\r\n") + "\r\n";
+  // Unchanged lines come straight from the stored card and can still
+  // contain a lone carriage return. Escape it before folding the line.
+  return lines.filter((l) => !labelOfNone(l)).map((l) => fold(l.replace(/\r/g, "\\n"))).join("\r\n") + "\r\n";
 }
 
 /** Lines of an existing vCard whose property we don't model, or with `managed` those we do (first VCARD only). */
@@ -1288,7 +1290,7 @@ function formatDate(d: string | AnniversaryDate | undefined): string | null {
 export function escapeValue(v: string): string {
   return v
     .replace(/\\/g, "\\\\")
-    .replace(/\r?\n/g, "\\n")
+    .replace(/\r\n?|\n/g, "\\n")
     .replace(/,/g, "\\,")
     .replace(/;/g, "\\;");
 }
