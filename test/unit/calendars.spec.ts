@@ -27,7 +27,7 @@ let syncSeq = 0;
 // A second calendar with a ctag but no sync token, like mailbox.org's birthdays.
 let birthdaysCtag: string | null = null;
 // Calendar collections beyond "work", and what MKCALENDAR / PROPPATCH set.
-let collections = new Map<string, { name: string; color?: string; order?: string; desc?: string; components?: string[] }>();
+let collections = new Map<string, { name: string; color?: string; order?: string; desc?: string; components?: string; componentStatus?: number }>();
 // Open-Xchange (mailbox.org): MKCALENDAR with a description is refused, and
 // description or calendar-order are answered with 200 but not kept.
 let oxQuirks = false;
@@ -92,9 +92,11 @@ beforeEach(() => {
           (c.color ? `<x:calendar-color xmlns:x="http://apple.com/ns/ical/">${c.color}</x:calendar-color>` : "") +
           (c.order ? `<x:calendar-order xmlns:x="http://apple.com/ns/ical/">${c.order}</x:calendar-order>` : "") +
           (readOnly ? `<D:current-user-privilege-set><D:privilege><D:read/></D:privilege>${href.includes("birthdays") ? "" : "<D:privilege><D:write-content/></D:privilege>"}</D:current-user-privilege-set>` : "") +
-          (c.components ? `<C:supported-calendar-component-set>${c.components.map((n) => `<C:comp name="${n}"/>`).join("")}</C:supported-calendar-component-set>` : "") +
           (c.desc ? `<C:calendar-description>${c.desc}</C:calendar-description>` : "") +
-          (plainServer ? "" : `<D:sync-token>http://t/${syncSeq}</D:sync-token>`) + `</D:prop></D:propstat></D:response>`).join("") +
+          (plainServer ? "" : `<D:sync-token>http://t/${syncSeq}</D:sync-token>`) + `</D:prop></D:propstat>` +
+          (c.components !== undefined && body.includes("supported-calendar-component-set")
+            ? `<D:propstat><D:prop><C:supported-calendar-component-set>${c.components}</C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 ${c.componentStatus ?? 200}</D:status></D:propstat>`
+            : "") + `</D:response>`).join("") +
         (birthdaysCtag === null ? "" : `<D:response><D:href>/cal/u/bday/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Birthdays</D:displayname><CS:getctag xmlns:CS="http://calendarserver.org/ns/">${birthdaysCtag}</CS:getctag></D:prop></D:propstat></D:response>`),
       );
     if (init.method === "PROPFIND" && collections.has(path) && body.includes("getetag")) {
@@ -732,8 +734,18 @@ it("keeps an imported event's SEQUENCE and CREATED", async () => {
 });
 
 it("leaves out a collection that can't hold events", async () => {
-  collections.set("/cal/u/tasks/", { name: "Tasks", components: ["VTODO"] });
-  collections.set("/cal/u/both/", { name: "Both", components: ["VEVENT", "VTODO"] });
+  collections.set("/cal/u/tasks/", { name: "Tasks", components: '<C:comp name="VTODO"/>' });
+  collections.set("/cal/u/both/", { name: "Both", components: "<C:comp name='vevent'/><C:comp name='VTODO'/>" });
   const names = (await calendarGet({ accountId: "1" }, plainCtx())).list.map((c) => c.name).sort();
   expect(names).toEqual(["Both", "Work"]);
+});
+
+it.each([
+  ["missing", "", 404],
+  ["refused", '<C:comp name="VTODO"/>', 403],
+  ["incomplete", '<C:comp name="VTODO"/><C:comp/>', 200],
+])("keeps an existing calendar and its events when the component list is %s", async (_, components, componentStatus) => {
+  collections.set("/cal/u/work/", { name: "Work", components, componentStatus });
+  const result = await calendarEventGet({ accountId: "1" }, plainCtx());
+  expect(result.list.map((event) => event.uid)).toEqual(["u1"]);
 });

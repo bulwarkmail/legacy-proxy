@@ -379,8 +379,18 @@ function caldavTime(ms: number): string {
  * takes VTODO only; a collection that doesn't say takes every component.
  */
 function holdsEvents(chunk: string): boolean {
-  const supported = [...elements(firstElement(chunk, "supported-calendar-component-set")?.content ?? "", "comp")].map(
-    ({ attributes }) => /(?:^|\s)name\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.toUpperCase(),
-  );
-  return supported.length === 0 || supported.includes("VEVENT");
+  let reported = false;
+  for (const { content } of elements(chunk, "propstat")) {
+    const status = textOf(content, "status");
+    if (status && !/\s2\d\d(?:\s|$)/.test(status)) continue;
+    const set = firstElement(content, "supported-calendar-component-set");
+    if (!set) continue;
+    for (const { attributes } of elements(set.content, "comp")) {
+      const name = /(?:^|\s)name\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.trim();
+      // An incomplete list isn't enough to hide a calendar and all its events.
+      if (!name || name.toUpperCase() === "VEVENT") return true;
+      reported = true;
+    }
+  }
+  return !reported;
 }
