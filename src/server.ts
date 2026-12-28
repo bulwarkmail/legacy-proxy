@@ -16,6 +16,7 @@ import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js
 import { sealCredentials, openCredentials, seal, sealPlace, unseal, type Credentials } from "./auth/credentials.js";
 import { isTied, LoginForOtherServer, loginTargets, mailMoved, mayUse, mustSignInAgain, storedLogin, tie } from "./auth/storedLogin.js";
 import {
+  attemptTag,
   credentialTag,
   generationValid,
   makeSession,
@@ -27,15 +28,17 @@ import {
 import { blobCacheLimits, configureBlobCache } from "./jmap/blobs.js";
 import { currentEmailId } from "./jmap/movedEmails.js";
 import { buildSession, sessionState } from "./jmap/session.js";
-import { forgetSieveCapabilities, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
+import { finishSendingInTime } from "./jmap/methods/submission.js";
+import { forgetSieveCapabilities, keepSieveCapabilitiesIn, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
+import { requestBegins } from "./jmap/emailState.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
 import { EventSourceHub, type StreamSession } from "./jmap/eventsource.js";
 import { isSameMailbox } from "./imap/sameMailbox.js";
 import { imapErrorDetails, isCredentialRefusal, isFolderOf, openImap } from "./imap/client.js";
-import { LoginLimiter } from "./auth/loginLimit.js";
+import { LoginLimiter, type LoginOutcome } from "./auth/loginLimit.js";
 import { StoredPasswordChecks, type CheckAttemptResult } from "./auth/storedCheck.js";
 import { BasicLoginCache } from "./auth/basicCache.js";
 import { LOGIN_GRANT_HEADER, LoginGrants } from "./auth/loginGrant.js";
@@ -64,6 +67,7 @@ openOrExit(() => {
   if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
 });
 const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+keepSieveCapabilitiesIn(store);
 // The proxy's own page and the admin API (admin/routes.ts). ADMIN_PAGE=off
 // takes the page away, for deployments that are configured by file only.
 const settings = settingOrExit(() => new SettingsFile(cfg.dataDir));
@@ -210,6 +214,7 @@ const app = Fastify({
 const isSharedAddress = (req: { headers: Record<string, unknown>; ip: string; socket: { remoteAddress?: string } }): boolean =>
   req.headers["x-forwarded-for"] !== undefined && req.ip === req.socket.remoteAddress;
 let sharedAddressLoggedAt = -Infinity;
+let sharedHoldLogged = false;
 app.addHook("onRequest", async (req) => {
   if (!isSharedAddress(req) || Date.now() - sharedAddressLoggedAt < 60 * 60_000) return;
   sharedAddressLoggedAt = Date.now();
@@ -227,7 +232,21 @@ await app.register(compress, { global: true, threshold: 1024 });
 
 // Failed logins by callers without a session are counted before anything
 // reaches the mail server (see auth/loginLimit.ts).
-const logins = new LoginLimiter();
+const logins = new LoginLimiter({ onAddressHeld: warnSharedHold });
+
+/**
+ * One user name is held long before a whole address is, so a held address
+ * usually has many logins behind it. Without TRUST_PROXY that can be the
+ * reverse proxy, and everyone who comes through it. Logged once per start.
+ */
+function warnSharedHold(address: string): void {
+  if (cfg.trustProxy.length > 0 || sharedHoldLogged) return;
+  sharedHoldLogged = true;
+  log.warn(
+    { address },
+    "many logins from this address failed, so new logins from it are on hold for up to 15 minutes, and TRUST_PROXY is not set. If this is your reverse proxy, everyone behind it is on hold: set TRUST_PROXY to its address and have it send X-Forwarded-For, so each client is counted on its own",
+  );
+}
 
 // With LOGIN_GRANT_SECRET set, an address without an account here signs in
 // only with a grant from the operator's webmail (auth/loginGrant.ts).
@@ -424,6 +443,10 @@ function bridgeSecretOffered(...secrets: (string | undefined)[]): boolean {
   return !!gmailConfig && secrets.some((s) => isBridgeSecret(s));
 }
 
+/** The tag repeats of a sign-in are known by. After a change of the mail servers it is another one. */
+const attemptOf = (creds: Credentials, provider?: string): string =>
+  attemptTag(cfg.vaultKey, creds, provider, cfg.providers, cfg.defaultProvider);
+
 /**
  * The provider a login uses (see resolveLoginProvider), or null after
  * logging that the email domain has none. Discovery runs here, so callers
@@ -484,6 +507,28 @@ function loadDiscoveredProviders(): void {
   if (kept) log.info({ providers: kept }, "discovered providers kept by earlier logins loaded");
 }
 
+/**
+ * The provider a login goes to, or null when it is turned away before the mail
+ * server is asked. That ends `gate` and counts like a refused password, so a
+ * caller can't probe domains without limit. An exception ends it as well:
+ * other requests with the same password wait for it.
+ */
+async function admittedTo(
+  gate: { finish(outcome: LoginOutcome): void },
+  headers: Record<string, string | string[] | undefined>,
+  username: string,
+  provider?: string,
+) {
+  try {
+    const found = grantMissing(headers, username) ? null : await loginProvider(username, provider);
+    if (!found) gate.finish("unasked");
+    return found;
+  } catch (e) {
+    gate.finish("error");
+    throw e;
+  }
+}
+
 app.post("/api/login", async (req, reply) => {
   const body = parseLoginBody(req.body);
   if (!body) return reply.code(400).send({ error: "invalid login request" });
@@ -496,18 +541,14 @@ app.post("/api/login", async (req, reply) => {
     accessToken: body.accessToken,
   };
 
-  const gate = await logins.begin(req.ip, body.username);
-  if (!gate.ok) return sendLimited(reply, gate);
-  if (grantMissing(req.headers, body.username)) {
-    gate.finish("refused");
+  const gate = await logins.begin(req.ip, body.username, { attempt: attemptOf(creds, body.provider), client: reply.raw });
+  if (!gate.ok) {
+    if (gate.status !== 401) return sendLimited(reply, gate);
+    await logins.waitLikeRefusal(gate.waitMs, reply.raw);
     return reply.code(401).send({ error: "auth failed" });
   }
-  const found = await loginProvider(body.username, body.provider);
-  if (!found) {
-    // Like a refused password: a caller can't probe domains without limit.
-    gate.finish("refused");
-    return reply.code(401).send({ error: "auth failed" });
-  }
+  const found = await admittedTo(gate, req.headers, body.username, body.provider);
+  if (!found) return reply.code(401).send({ error: "auth failed" });
   const { name: providerName, provider } = found;
   // verify by opening an IMAP session once
   let probe;
@@ -898,7 +939,7 @@ app.get("/jmap/session", async (req, reply) => {
   const provider = providerOf(account);
   // RFC 8620 §2: the session is never served from a cache.
   reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
-  return buildSession(cfg, account, provider, await sieveCapabilities(provider), publicUrlFor(cfg, req));
+  return buildSession(cfg, store.installationId, account, provider, await sieveCapabilities(provider), publicUrlFor(cfg, req));
 });
 
 // `/jmap` requests being answered, per account.
@@ -931,6 +972,8 @@ app.post("/jmap", async (req, reply) => {
     });
   }
   jmapRequestsInFlight.set(account.id, running + 1);
+  // Also when the client hangs up.
+  reply.raw.once("close", requestBegins(account.id));
   try {
     const provider = providerOf(account);
     const out = await dispatch(env, {
@@ -938,7 +981,7 @@ app.post("/jmap", async (req, reply) => {
       maxCallsInRequest: cfg.limits.maxCallsInRequest,
       maxObjectsInGet: cfg.limits.maxObjectsInGet,
       maxObjectsInSet: cfg.limits.maxObjectsInSet,
-      sessionState: sessionState(account, provider, knownSieveCapabilities(provider)),
+      sessionState: sessionState(store.installationId, account, provider, knownSieveCapabilities(provider)),
     });
     if (process.env.JMAP_DEBUG === "1") {
       log.info(
@@ -1264,7 +1307,8 @@ const MAX_REVALIDATIONS_PER_ACCOUNT = 3;
 type AccountRow = import("./state/store.js").AccountRow;
 type AuthOutcome =
   | { ok: true; account: AccountRow; session: StreamSession }
-  | { ok: false; status: 401 }
+  // `waitMs`: for LoginLimiter.waitLikeRefusal, when the refusal comes from memory.
+  | { ok: false; status: 401; waitMs?: number }
   | { ok: false; status: 429 | 503; retryAfterSec: number; error?: string };
 const UNAUTHORIZED: AuthOutcome = { ok: false, status: 401 };
 
@@ -1275,8 +1319,10 @@ async function requireSession(
 ): Promise<{ account: AccountRow; session: StreamSession } | null> {
   const outcome = await authn(req);
   if (outcome.ok) return outcome;
-  if (outcome.status === 401) send401(req, reply);
-  else sendLimited(reply, outcome);
+  if (outcome.status === 401) {
+    if (outcome.waitMs) await logins.waitLikeRefusal(outcome.waitMs, reply.raw);
+    send401(req, reply);
+  } else sendLimited(reply, outcome);
   return null;
 }
 
@@ -1319,11 +1365,15 @@ async function authn(req: {
     if (username.length > MAX_USERNAME_LENGTH || password.length > MAX_SECRET_LENGTH) return UNAUTHORIZED;
     // The hold on this address and user name comes first: a held pair gets
     // 429 whatever it sends, a header validated earlier or one whose login
-    // is still running included.
+    // is still running included. While only the address is held, a login
+    // still valid in the cache is answered if this address signed in as that
+    // user before: others may share the address.
     const held = logins.check(req.ip, username);
-    if (held && !held.ok) return held;
+    if (held && !held.ok && !logins.validatedMayPass(req.ip, username)) return held;
 
     // The same credentials give the same key however the header spells them.
+    // The lookup compares keyed tags, never passwords, so the time it takes
+    // says nothing about how close a wrong password is.
     const tag = credentialTag(cfg.vaultKey, { mech: "PLAIN", username, password });
     const cached = basicCache.valid(tag);
     if (cached) {
@@ -1333,9 +1383,14 @@ async function authn(req: {
       const account = store.getAccountById(cached.accountId);
       // A login validated under an older credential generation is asked again.
       if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by) && hasLoginForServer(account)) {
+        logins.noteValidated(req.ip, username);
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);
+    }
+    if (held && !held.ok) {
+      logins.noteWhileHeld(req.ip, username);
+      return held;
     }
     // An entry left over from a validation that lapsed: this login re-validates
     // a signed-in client and takes a slot of the queue for those.
@@ -1359,7 +1414,9 @@ async function authn(req: {
       });
       basicLogins.set(runningKey, running);
     }
-    return running;
+    const outcome = await running;
+    if (outcome.ok) logins.noteValidated(req.ip, username);
+    return outcome;
   }
 
   return UNAUTHORIZED;
@@ -1378,17 +1435,10 @@ async function basicLogin(
 
   const creds: Credentials = { mech: "PLAIN", username, password };
 
-  const gate = await logins.begin(ip, username, { known });
+  const gate = await logins.begin(ip, username, { known, attempt: attemptOf(creds) });
   if (!gate.ok) return gate;
-  if (grantMissing(headers, username)) {
-    gate.finish("refused");
-    return UNAUTHORIZED;
-  }
-  const found = await loginProvider(username);
-  if (!found) {
-    gate.finish("refused");
-    return UNAUTHORIZED;
-  }
+  const found = await admittedTo(gate, headers, username);
+  if (!found) return UNAUTHORIZED;
   const { name: providerName, provider } = found;
   let probe;
   try {
@@ -1431,12 +1481,17 @@ app.addHook("preClose", async () => {
   }
 });
 
+// Read before the first request, which can send again: only what the last run left.
+const halfSent = store.listSending();
+let stopFinishing = () => {};
+
 const port = cfg.port;
 app
   .listen({ port, host: process.env.LISTEN_HOST ?? "0.0.0.0" })
   .then(() => {
     log.info({ port, version: VERSION, ...(cfg.publicUrlSet === false ? {} : { publicUrl: cfg.publicUrl }) }, "legacy-proxy listening");
     if (pageOn) access.announceSetup();
+    stopFinishing = finishSendingInTime({ store, pool }, halfSent);
   })
   .catch((e) => {
     log.fatal({ err: e }, "failed to listen");
@@ -1454,6 +1509,7 @@ const shutdown = async () => {
     await app.close();
     clearTimeout(cut);
     calendarWatcher.stop();
+    stopFinishing();
     clearInterval(settingsTimer);
     clearInterval(orphanTimer);
     await idleManager.closeAll();

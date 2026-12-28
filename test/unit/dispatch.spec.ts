@@ -166,6 +166,13 @@ describe("dispatch", () => {
     expect((out.methodResponses[0]![1] as { type: string }).type).toBe("unknownMethod");
   });
 
+  it("offers taking an invitation's newer version over only with its capability", async () => {
+    const ran = { ...ctx, methods: { "CalendarEvent/takeOver": async () => ({}) } };
+    const answers = await Promise.all([["urn:ietf:params:jmap:calendars"], ["https://bulwarkmail.com/ns/jmap/invitation-updates"]].map(async (using) =>
+      (await dispatch({ using, methodCalls: [["CalendarEvent/takeOver", {}, "a"]] }, ran)).methodResponses[0]![0]));
+    expect(answers).toEqual(["error", "CalendarEvent/takeOver"]);
+  });
+
   it("rejects an envelope over the call limit", async () => {
     const tiny = { ...ctx, maxCallsInRequest: 2 };
     await expect(
@@ -189,4 +196,15 @@ describe("dispatch", () => {
     );
     expect(out.createdIds).toEqual({ tmp: "real-id" });
   });
+});
+
+it("answers any method with an error of its own when its arguments are nested too deeply", async () => {
+  const deep = () => JSON.parse('{"conditions":['.repeat(3000) + "]}".repeat(3000)) as Record<string, unknown>;
+  const names = ["Core/echo", "Email/query", "Mailbox/query", "ContactCard/query", "CalendarEvent/query", "Email/get", "Email/set", "Nothing/there"];
+  const out = await dispatch(
+    { using: [CORE, MAIL], methodCalls: [...names.map((name, i): MethodCall => [name, { filter: deep() }, `c${i}`]), echo("last", { a: 1 })] },
+    ctx,
+  );
+  expect(out.methodResponses.slice(0, -1).map(([name, r]) => [name, r.type])).toEqual(names.map(() => ["error", "invalidArguments"]));
+  expect(out.methodResponses.at(-1)).toEqual(["Core/echo", { a: 1 }, "last"]);
 });

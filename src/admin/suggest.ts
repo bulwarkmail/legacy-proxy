@@ -18,7 +18,7 @@ import { cleanDomain, cleanHost, defaultPath, type NewMailServer, type Security,
 
 export type Source = "autoconfig" | "srv" | "probe" | "guess";
 export interface Note {
-  code: "gmail_app_password" | "microsoft_no_password" | "certificate_name" | "certificate_untrusted";
+  code: "gmail_app_password" | "microsoft_no_password" | "certificate_name" | "certificate_untrusted" | "sieve_not_found" | "sieve_no_encryption";
   params: Params;
 }
 export interface Suggestion {
@@ -255,6 +255,9 @@ class Search {
       const s = await this.answers("sieve", { ...at, security: "starttls", login: this.found.imap!.settings.login });
       if (s) return void (this.found.sieve = { settings: s, source });
     }
+    // One without encryption is only for the same machine or network, so that is the owner's to choose.
+    const plain = await this.answers("sieve", { host: imapHost, port: 4190, security: "none", login: "address" });
+    this.note(plain ? "sieve_no_encryption" : "sieve_not_found", { host: imapHost });
   }
 
   private async dav(service: "carddav" | "caldav", imapHost: string): Promise<void> {

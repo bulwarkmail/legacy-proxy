@@ -237,6 +237,8 @@ describe("SieveScript state", () => {
     const after = await vacationGet({ accountId }, ctx);
     expect(after.list[0]).toMatchObject({ isEnabled: true, textBody: "Away." });
     expect(after.state).not.toBe(before.state);
+    expect(fake.active).toBe("vacation");
+    expect(fake.scripts.get("vacation")).toMatch(/^vacation :days 1 "Away\."/m);
 
     // A write that leaves the active script alone leaves the response alone.
     await set({ create: { c1: { name: "other", blobId: upload(FILTERS) } } });
@@ -731,6 +733,16 @@ describe("the responder's script", () => {
     expect(fake.active).toBe("rules");
   });
 
+  it("reads as off in the active slot without the action, and is switched on by its activation", async () => {
+    fake.scripts.set("vacation", responder("disabled", "Away"));
+    fake.active = "vacation";
+    expect(await stored()).toMatchObject({ isEnabled: false, textBody: "Away" });
+    await set({ onSuccessActivateScript: await idOf("vacation") });
+    expect(fake.active).toBe("vacation");
+    expect(fake.scripts.get("vacation")).toMatch(/^vacation :days 1 "Away"/m);
+    expect(await stored()).toMatchObject({ isEnabled: true, textBody: "Away" });
+  });
+
   it("is read under its old name without being moved", async () => {
     fake.scripts.set("bulwark-vacation", responder("enabled", "Hi"));
     fake.active = "bulwark-vacation";
@@ -849,7 +861,7 @@ describe("session", () => {
   const caps = { implementation: "FakeSieve 1.0", extensions: ["fileinto", "include"], notify: [], maxRedirects: 4 };
 
   it("advertises RFC 9661 when the provider has ManageSieve, implementation at the session level only", () => {
-    const session = buildSession(cfg, ctx.account, ctx.provider, caps);
+    const session = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(session.capabilities["urn:ietf:params:jmap:sieve"]).toEqual({ implementation: "FakeSieve 1.0" });
     expect(session.accounts[accountId]!.accountCapabilities["urn:ietf:params:jmap:sieve"]).toMatchObject({
       sieveExtensions: ["fileinto", "include"],
@@ -857,20 +869,20 @@ describe("session", () => {
       notificationMethods: null,
     });
     expect(session.primaryAccounts["urn:ietf:params:jmap:sieve"]).toBe(accountId);
-    const without = buildSession(cfg, ctx.account, { ...ctx.provider, sieve: null }, caps);
+    const without = buildSession(cfg, "id", ctx.account, { ...ctx.provider, sieve: null }, caps);
     expect(without.capabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
   });
 
   it("leaves RFC 9661 out while the server's capabilities are not known, and changes its state with them", () => {
-    const unknown = buildSession(cfg, ctx.account, ctx.provider, null);
+    const unknown = buildSession(cfg, "id", ctx.account, ctx.provider, null);
     expect(unknown.capabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.accounts[accountId]!.accountCapabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.primaryAccounts).not.toHaveProperty("urn:ietf:params:jmap:sieve");
-    expect(unknown.state).toBe(`s${accountId}`);
+    expect(unknown.state).toBe(`s${accountId}-id`);
 
-    const known = buildSession(cfg, ctx.account, ctx.provider, caps);
+    const known = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(known.state).not.toBe(unknown.state);
-    expect(buildSession(cfg, ctx.account, ctx.provider, { ...caps, extensions: ["fileinto"] }).state).not.toBe(known.state);
-    expect(buildSession(cfg, ctx.account, ctx.provider, { ...caps }).state).toBe(known.state);
+    expect(buildSession(cfg, "id", ctx.account, ctx.provider, { ...caps, extensions: ["fileinto"] }).state).not.toBe(known.state);
+    expect(buildSession(cfg, "id", ctx.account, ctx.provider, { ...caps }).state).toBe(known.state);
   });
 });

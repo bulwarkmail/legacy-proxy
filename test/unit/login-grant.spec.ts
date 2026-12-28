@@ -186,4 +186,29 @@ describe("with LOGIN_GRANT_SECRET", () => {
     });
     expect(other.statusCode).toBe(401);
   });
+
+  it("lets the same password in with a grant after it was turned away without one", async () => {
+    const remoteAddress = nextIp();
+    const payload = { username: "late@gmx.test", password: "pw" };
+    expect((await app.inject({ method: "POST", url: "/api/login", payload, remoteAddress })).statusCode).toBe(401);
+    const headers = { "x-bulwark-login-grant": grantFor("late@gmx.test") };
+    expect((await app.inject({ method: "POST", url: "/api/login", payload, headers, remoteAddress })).statusCode).toBe(200);
+  });
+
+  it("answers the same sign-in again after an error in the proxy's own database", async () => {
+    const { Store } = await import("../../src/state/store.js");
+    const ways = [
+      (username: string, remoteAddress: string) => app.inject({ method: "POST" as const, url: "/api/login", payload: { username, password: "pw" }, remoteAddress }),
+      (username: string, remoteAddress: string) => app.inject({ method: "GET" as const, url: "/jmap/session", headers: { authorization: basic(username, "pw") }, remoteAddress }),
+    ];
+    for (const [i, send] of ways.entries()) {
+      const from = nextIp();
+      const broken = vi.spyOn(Store.prototype, "hasAccountForUsername").mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      expect((await send(`locked-${i}@gmx.test`, from)).statusCode).toBe(500);
+      broken.mockRestore();
+      expect((await send(`locked-${i}@gmx.test`, from)).statusCode).toBe(401);
+    }
+  });
 });

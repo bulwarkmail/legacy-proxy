@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { parseVCards } from "../../src/carddav/vcard.js";
 import { eventToIcal, icalToEvent, icalToEvents, localToUtc, utcToLocal } from "../../src/caldav/ical.js";
 
 const series = [
@@ -415,6 +416,66 @@ describe("overrides that differ only in what the master also has", () => {
   });
 });
 
+describe("a changed day of a series", () => {
+  const stored = (start: string, end: string, day: string[]) =>
+    [
+      "BEGIN:VCALENDAR", "VERSION:2.0",
+      "BEGIN:VEVENT", "UID:s", `DTSTART${start}`, `DTEND${end}`, "RRULE:FREQ=DAILY", "SUMMARY:Daily", "END:VEVENT",
+      "BEGIN:VEVENT", "UID:s", ...day, "SUMMARY:Daily", "LOCATION:Room 2", "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+  const berlin = [";TZID=Europe/Berlin:20270201T090000", ";TZID=Europe/Berlin:20270201T100000"] as const;
+  const zoned = ["RECURRENCE-ID;TZID=Europe/Berlin:20270202T090000", "DTSTART;TZID=Europe/Berlin:20270202T090000", "DTEND;TZID=Europe/Berlin:20270202T100000"];
+  const datesOf = (ics: string) => ics.slice(ics.lastIndexOf("BEGIN:VEVENT")).split("\r\n").filter((l) => /^(RECURRENCE-ID|DTSTART|DTEND)/.test(l));
+
+  it.each([
+    ["in a zone", ...berlin, zoned],
+    ["with a length of its own", ...berlin, [zoned[0]!, zoned[1]!, "DTEND;TZID=Europe/Berlin:20270202T120000"]],
+    ["at the same wall clock in another zone", ...berlin, [zoned[0]!, "DTSTART;TZID=America/New_York:20270202T090000", "DTEND;TZID=America/New_York:20270202T100000"]],
+    ["at the same instant in another zone", ...berlin, [zoned[0]!, "DTSTART;TZID=America/New_York:20270202T030000", "DTEND;TZID=America/New_York:20270202T040000"]],
+    ["across a clock change", ";TZID=Europe/Berlin:20270327T090000", ";TZID=Europe/Berlin:20270327T100000",
+      ["RECURRENCE-ID;TZID=Europe/Berlin:20270328T090000", "DTSTART;TZID=Europe/Berlin:20270328T090000", "DTEND;TZID=Europe/Berlin:20270328T100000"]],
+    ["without a zone", ":20270201T090000", ":20270201T100000", ["RECURRENCE-ID:20270202T090000", "DTSTART:20270202T090000", "DTEND:20270202T100000"]],
+    ["in UTC", ":20270201T090000Z", ":20270201T100000Z", ["RECURRENCE-ID:20270202T090000Z", "DTSTART:20270202T090000Z", "DTEND:20270202T100000Z"]],
+    ["moved to another time", ...berlin, [zoned[0]!, "DTSTART;TZID=Europe/Berlin:20270202T150000", "DTEND;TZID=Europe/Berlin:20270202T160000"]],
+    ["moved to another date", ...berlin, [zoned[0]!, "DTSTART;TZID=Europe/Berlin:20270220T090000", "DTEND;TZID=Europe/Berlin:20270220T100000"]],
+    ["in a whole-day series, moved by a day", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270204", "DTEND;VALUE=DATE:20270205"]],
+    ["in a whole-day series", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270203", "DTEND;VALUE=DATE:20270204"]],
+    ["in a whole-day series, two days long", ";VALUE=DATE:20270201", ";VALUE=DATE:20270202",
+      ["RECURRENCE-ID;VALUE=DATE:20270203", "DTSTART;VALUE=DATE:20270203", "DTEND;VALUE=DATE:20270205"]],
+  ])("keeps its date and time when the series is saved: %s", (_name, start, end, day) => {
+    const ics = stored(start, end, day);
+    expect(datesOf(eventToIcal({ ...icalToEvent(ics, "e", "c")!, title: "New title" }, ics))).toEqual(day);
+  });
+
+  it.each([
+    ["in a zone", ...berlin, "2027-02-05T09:00:00", [";TZID=Europe/Berlin:20270205T090000", ";TZID=Europe/Berlin:20270205T100000"]],
+    ["after a clock change", ...berlin, "2027-04-05T09:00:00", [";TZID=Europe/Berlin:20270405T090000", ";TZID=Europe/Berlin:20270405T100000"]],
+    ["without a zone", ":20270201T090000", ":20270201T100000", "2027-02-05T09:00:00", [":20270205T090000", ":20270205T100000"]],
+    ["in UTC", ":20270201T090000Z", ":20270201T100000Z", "2027-02-05T09:00:00", [":20270205T090000Z", ":20270205T100000Z"]],
+    ["in a whole-day series", ";VALUE=DATE:20270201", ";VALUE=DATE:20270203", "2027-02-05T00:00:00", [";VALUE=DATE:20270205", ";VALUE=DATE:20270207"]],
+  ])("is on its own day when it is changed for the first time, without a start: %s", (_name, start, end, key, [from, to]) => {
+    const ics = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:s", `DTSTART${start}`, `DTEND${end}`, "RRULE:FREQ=DAILY", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    const out = eventToIcal({ ...icalToEvent(ics, "e", "c")!, recurrenceOverrides: { [key]: { title: "Only here" } } }, ics);
+    expect(datesOf(out)).toEqual([`RECURRENCE-ID${from}`, `DTSTART${from}`, `DTEND${to}`]);
+  });
+
+  it.each([
+    [{ title: "Only here" }, "DTSTART;TZID=Europe/Berlin:20270205T090000", "DTEND;TZID=Europe/Berlin:20270205T100000"],
+    [{ start: null, duration: "PT2H" }, "DTSTART;TZID=Europe/Berlin:20270205T090000", "DTEND;TZID=Europe/Berlin:20270205T110000"],
+    [{ timeZone: "America/New_York" }, "DTSTART;TZID=America/New_York:20270205T090000", "DTEND;TZID=America/New_York:20270205T100000"],
+    [{ start: "2027-02-06T08:00:00" }, "DTSTART;TZID=Europe/Berlin:20270206T080000", "DTEND;TZID=Europe/Berlin:20270206T090000"],
+  ])("writes the patch %j of a client on the day it names", (patch, start, end) => {
+    const out = eventToIcal({
+      uid: "s", title: "Daily", start: "2027-02-01T09:00:00", timeZone: "Europe/Berlin", duration: "PT1H",
+      recurrenceRule: { frequency: "daily" }, recurrenceOverrides: { "2027-02-05T09:00:00": patch },
+    });
+    expect(datesOf(out)).toEqual(["RECURRENCE-ID;TZID=Europe/Berlin:20270205T090000", start, end]);
+  });
+});
+
 describe("generated VTIMEZONE", () => {
   it("places a transition that isn't on a UTC hour at the right minute", () => {
     const out = eventToIcal({ uid: "nf", title: "x", start: "2026-07-01T09:00:00", timeZone: "America/St_Johns", duration: "PT1H" } as never);
@@ -620,4 +681,82 @@ describe("what an edit keeps of the stored event", () => {
     expect(occurrence).toMatch(/^ACTION:AUDIO$/m);
     expect(occurrence).toMatch(/^ACTION:EMAIL$/m);
   });
+});
+
+describe("long lines", () => {
+  it("reads an invitation with 50,000 parameters on a line without a pause", () => {
+    for (const param of [";A", ";A=b"]) {
+      const ics = ["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:1", "DTSTART:20270105T100000Z", `ATTENDEE;PARTSTAT=ACCEPTED${param.repeat(50_000)}:mailto:bob@example.org`, "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+      const start = performance.now();
+      const [ev] = icalToEvents(ics);
+      expect(performance.now() - start).toBeLessThan(1000);
+      expect(Object.values(ev!.participants as object)).toMatchObject([{ email: "bob@example.org", participationStatus: "accepted" }]);
+    }
+  });
+
+  // One date an hour from 1990 on, in basic format.
+  const hour = (i: number) => new Date(Date.UTC(1990, 0, 1, i)).toISOString().replace(/[-:]|\.\d+Z/g, "");
+  const read = (lines: string[]) => {
+    const start = performance.now();
+    const events = icalToEvents(["BEGIN:VCALENDAR", ...lines, "END:VCALENDAR"].join("\r\n"));
+    return { events, ms: performance.now() - start };
+  };
+
+  it("reads a series with 30,000 days left out without a pause", () => {
+    const dates = Array.from({ length: 30_000 }, (_, i) => hour(i));
+    const { events, ms } = read(["BEGIN:VEVENT", "UID:1", "DTSTART;TZID=Europe/Berlin:19900101T000000", "RRULE:FREQ=HOURLY", `EXDATE;TZID=Europe/Berlin:${dates.join(",")}`, "END:VEVENT"]);
+    expect(ms).toBeLessThan(1500);
+    const overrides = events[0]!.recurrenceOverrides as Record<string, unknown>;
+    expect(Object.keys(overrides)).toHaveLength(30_000);
+    expect(overrides["1990-01-01T01:00:00"]).toEqual({ excluded: true });
+  });
+
+  it("reads a series with a long description and many changed days without a pause", () => {
+    const days = Array.from({ length: 6000 }, (_, i) => ["BEGIN:VEVENT", "UID:1", `RECURRENCE-ID:${hour(i)}Z`, `DTSTART:${hour(i)}Z`, `SUMMARY:Day ${i}`, "END:VEVENT"]).flat();
+    const { events, ms } = read(["BEGIN:VEVENT", "UID:1", "DTSTART:19900101T000000Z", "RRULE:FREQ=HOURLY", "SUMMARY:Day 0", `DESCRIPTION:${"x".repeat(1_000_000)}`, "END:VEVENT", ...days]);
+    expect(ms).toBeLessThan(1500);
+    const overrides = events[0]!.recurrenceOverrides as Record<string, Record<string, unknown>>;
+    expect(overrides["1990-01-01T00:00:00"]).toEqual({ description: "" });
+    expect(overrides["1990-01-01T01:00:00"]).toEqual({ title: "Day 1", description: "" });
+  });
+
+  // The n-th way to write the zone in capital and small letters.
+  const spelling = (n: number) => [..."america/argentina/buenos_aires"].map((c, i) => ((n >> i) & 1 ? c.toUpperCase() : c)).join("");
+
+  it("keeps one formatter for a zone however it is written", () => {
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    const { events } = read(["BEGIN:VEVENT", "UID:1", "DTSTART;TZID=Europe/Berlin:19900101T000000", "RRULE:FREQ=HOURLY",
+      ...Array.from({ length: 5000 }, (_, i) => `EXDATE;TZID=${spelling(i)}:${hour(i)}`), "END:VEVENT"]);
+    const count = made.mock.calls.length;
+    made.mockRestore();
+    expect(Object.keys(events[0]!.recurrenceOverrides as object)).toHaveLength(5000);
+    expect(count).toBeLessThan(10);
+  });
+
+  it("takes only the ASCII spelling of a zone's name", () => {
+    expect(utcToLocal(0, "ASIA/BANGKOK")).toBe("1970-01-01T07:00:00");
+    // U+212A, the Kelvin sign, is a "k" in lower case.
+    expect(() => utcToLocal(0, "Asia/Bang\u212Aok")).toThrow(RangeError);
+  });
+
+  it("knows a zone again after a file full of unknown ones", () => {
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    read(["BEGIN:VEVENT", "UID:1", "DTSTART:19900101T000000Z", "RRULE:FREQ=HOURLY",
+      ...Array.from({ length: 5000 }, (_, i) => `EXDATE;TZID=Nowhere/Zone${i}:${hour(i)}`), "END:VEVENT"]);
+    const count = made.mock.calls.length;
+    made.mockRestore();
+    expect(count).toBeLessThan(1100);
+    expect(eventToIcal({ uid: "2", title: "x", start: "2026-06-01T09:00:00", duration: "PT1H", timeZone: "Pacific/Chatham" })).toContain("DTSTART;TZID=Pacific/Chatham:");
+    expect(icalToEvent("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:3\r\nDTSTART;TZID=Pacific/Norfolk:20260601T090000\r\nEND:VEVENT\r\nEND:VCALENDAR", "3", "c")!.timeZone).toBe("Pacific/Norfolk");
+  });
+});
+
+it.each(["constructor", "toString", "__proto__"])("reads an event and a contact that name %s as zone, kind and type", (name) => {
+  const ics = `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART;TZID=${name}:20260601T090000\r\nATTENDEE;CUTYPE=${name}:mailto:a@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR`;
+  const [ev] = icalToEvents(ics);
+  expect(ev).toMatchObject({ start: "2026-06-01T09:00:00", timeZone: null });
+  const participants = { p: { "@type": "Participant", email: "a@example.org", roles: { attendee: true }, kind: name } };
+  expect(eventToIcal({ ...ev!, participants })).toContain("\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:a@example.org\r\n");
+  const [card] = parseVCards(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nKEY;ENCODING=b;TYPE=${name}:QUJD\r\nEND:VCARD`);
+  expect(Object.values(card!.cryptoKeys!)[0]).toMatchObject({ mediaType: "application/octet-stream" });
 });

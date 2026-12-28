@@ -4,7 +4,7 @@
 // directly is counted by its own address, whatever it writes in the header.
 
 import fs from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { bootProxy, startFakeImap, type FakeImap } from "./fake-imap.js";
 
@@ -62,6 +62,26 @@ describe("TRUST_PROXY", () => {
     const before = imap.failedLogins;
     expect((await login("203.0.113.2", "wrong")).statusCode).toBe(401);
     expect(imap.failedLogins - before).toBe(1);
+  });
+
+  it("logs no hint to set it when a client's address is held", async () => {
+    const { log } = await import("../../src/util/log.js");
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    try {
+      const from = (username: string) =>
+        app.inject({
+          method: "POST",
+          url: "/api/login",
+          remoteAddress: "127.0.0.1",
+          headers: { "x-forwarded-for": "203.0.113.30" },
+          payload: { username, password: "wrong" },
+        });
+      for (let i = 0; i < 50; i++) expect((await from(`nobody${i}@test.local`)).statusCode).toBe(401);
+      expect((await from("carol@test.local")).statusCode).toBe(429);
+      expect(warn.mock.calls.some((args) => (args as unknown[]).some((a) => String(a).includes("TRUST_PROXY")))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("counts a caller that reaches the port directly by its own address, whatever it forwards", async () => {

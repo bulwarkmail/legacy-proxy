@@ -250,7 +250,7 @@ export function generateScript(
   // We only set the fields the JMAP client gave us. (`:from` would be the
   // reply's sender address, so no date goes there.)
   const params: string[] = [":days 1"];
-  if (v.subject) params.push(`:subject "${escape(v.subject)}"`);
+  if (v.subject) params.push(`:subject "${escape(v.subject.replace(/[\r\n]+/g, " "))}"`);
   // The answer is plain text, made from the HTML when that is all there is (RFC 8621 §8).
   const body = v.textBody || (v.htmlBody ? htmlToText(v.htmlBody) : "") || (v.textBody ?? "I am away.");
   const action = `vacation ${params.join(" ")} "${escape(body)}";`;
@@ -330,9 +330,9 @@ export async function readVacation(client: SieveClient, forWrite = false): Promi
     return { ...BLANK, isEnabled: active };
   }
   return {
-    // A script that does not hold the slot answers when it carries the
-    // action and something that runs includes it.
-    isEnabled: active || (carriesAction(body) && (await runsIncluded(client, ours.name))),
+    // The script answers when it carries the action, and holds the slot or
+    // something that runs includes it.
+    isEnabled: carriesAction(body) && (active || (await runsIncluded(client, ours.name))),
     subject: readMarker(body, "subject"),
     textBody: readMarker(body, "text"),
     htmlBody: readMarker(body, "html"),

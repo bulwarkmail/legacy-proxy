@@ -124,6 +124,8 @@ function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
     const value = c[field];
     if (!value) continue;
     const terms = searchTerms(value, gmail);
+    // Leaving the condition out would match every message.
+    if (terms.length === 0) throw new UnsupportedFilter(`${field} holds nothing to search for`);
     if (gmail) {
       const prefix = field === "text" || field === "body" ? "" : `${field}:`;
       for (const term of terms) appendGmRaw(out, prefix + quoteGmail(term));

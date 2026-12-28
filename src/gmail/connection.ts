@@ -148,8 +148,8 @@ export class GmailConnection {
   /**
    * Exchanges a sign-in code. When Google handed out a refresh token with the required access, the grant is
    * stored as by connect(). Otherwise the code only proves who signed in: that is enough for an account whose
-   * grant is already stored, and any other account is reported as needing consent. The stored grant is never
-   * replaced by one without offline access.
+   * grant is stored and still accepted by Google, and any other account is reported as needing consent. The
+   * stored grant is never replaced by one without offline access.
    */
   async signIn(code: string, verifier: string): Promise<{ email: string; needsConsent: boolean }> {
     const { client, tokens, scopes, granted } = await this.exchange(code, verifier);
@@ -172,7 +172,18 @@ export class GmailConnection {
       (!savedScopes ||
         savedScopes.includes(GMAIL_MODIFY) ||
         (!this.config.writeEnabled && savedScopes.includes(GMAIL_READONLY)));
-    return { email, needsConsent: !stillGranted };
+    return { email, needsConsent: !stillGranted || (await this.isRefused(saved.credentials.refreshToken!)) };
+  }
+  /** Whether Google says the refresh token is no longer valid. An answer it can't give right now is no refusal. */
+  private async isRefused(refreshToken: string): Promise<boolean> {
+    const client = this.createClient();
+    client.setCredentials({ refresh_token: refreshToken });
+    try {
+      await client.getAccessToken();
+      return false;
+    } catch (error) {
+      return (error as { response?: { data?: { error?: unknown } } } | null)?.response?.data?.error === "invalid_grant";
+    }
   }
   /** Refreshes expired access tokens and persists their replacements across restarts. */
   refreshSnapshot(email: string): Promise<GmailSnapshot> {

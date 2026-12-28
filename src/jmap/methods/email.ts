@@ -3,13 +3,17 @@ import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
+import { buildPreview, dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
-import { listMailboxes, liveMailboxStatus, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
+import { uidsByDate } from "../dateOrder.js";
+import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
+import { withMailLineEnds } from "../../mapping/lineEnds.js";
+import { readFolder } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
@@ -19,7 +23,7 @@ import { isGmailAccountWideContentSearch } from "../gmailSearch.js";
 import { unescapePointerToken } from "../refs.js";
 import { buildRfc822, checkEmailCreate, headerProperties, MissingBlobError, type BodyStructurePart, type JmapEmailCreate } from "../../mapping/buildMime.js";
 import { readBlob } from "../blobs.js";
-import { currentEmailId, rememberMove } from "../movedEmails.js";
+import { currentEmailId, findMoved, rememberMoves, traceBeforeMove, type MoveTrace } from "../movedEmails.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { MAX_SIZE_ATTACHMENTS_PER_EMAIL } from "../capabilities.js";
 import {
@@ -39,6 +43,7 @@ interface MailCtx {
   client: ImapFlow;
   store: Store;
   pool?: ImapPool;
+  emailState?: EmailStateView;
 }
 
 export interface EmailQueryArgs {
@@ -56,7 +61,7 @@ export interface EmailQueryArgs {
 }
 
 // We honor any of the JMAP-defined sort properties: receivedAt (the fast
-// path; equivalent to UID order in single-mailbox queries) plus size, from,
+// path, see jmap/dateOrder.ts) plus size, from,
 // to, subject, sentAt, hasKeyword. Anything else falls through to
 // unsupportedSort. Non-receivedAt sorts trigger a per-match FETCH; that's
 // fine for the v0.1 scale but a server-side SORT extension would be the
@@ -139,7 +144,25 @@ function openModseq(client: ImapFlow): number {
   return Number((status as { highestModseq?: bigint } | null)?.highestModseq ?? 0n);
 }
 
-// UID SEARCH through the search cache. A pooled connection that already had
+async function searchUids(client: ImapFlow, imapFilter: ReturnType<typeof compileFilter>): Promise<number[]> {
+  let searchResult;
+  try {
+    searchResult = await client.search(imapFilter, { uid: true });
+  } catch (e) {
+    // An OR or NOT over a condition IMAP can't express (hasAttachment)
+    // leaves the operator without an operand.
+    if ((e as { code?: unknown }).code === "InvalidSearchQuery") throw unsupportedFilter((e as Error).message);
+    throw e;
+  }
+  // imapflow answers false when the server refused the SEARCH, which says
+  // nothing about what the folder holds.
+  if (!Array.isArray(searchResult)) {
+    throw new JmapError("serverUnavailable", "the mail server refused the search; try again later");
+  }
+  return searchResult as number[];
+}
+
+// `search` through the search cache. A pooled connection that already had
 // the folder selected learns about new mail, and the new HIGHESTMODSEQ, only
 // with its next command, so the modseq guard alone kept serving the old list.
 // A hit therefore also needs the Email state unchanged (IDLE bumps it when
@@ -149,7 +172,7 @@ async function cachedSearch(
   store: Store,
   accountId: number,
   cacheKey: string,
-  imapFilter: ReturnType<typeof compileFilter>,
+  search: () => Promise<number[]>,
   wasOpen: boolean,
   onSearched?: (uids: number[]) => void,
 ): Promise<number[]> {
@@ -159,16 +182,7 @@ async function cachedSearch(
     return cached.uids;
   }
   if (wasOpen) await client.noop();
-  let searchResult;
-  try {
-    searchResult = await client.search(imapFilter, { uid: true });
-  } catch (e) {
-    // An OR or NOT over a condition IMAP can't express (hasAttachment, a text
-    // of wildcards only) leaves the operator without an operand.
-    if ((e as { code?: unknown }).code === "InvalidSearchQuery") throw unsupportedFilter((e as Error).message);
-    throw e;
-  }
-  const uids = Array.isArray(searchResult) ? (searchResult as number[]) : [];
+  const uids = await search();
   onSearched?.(uids);
   searchCache.set(cacheKey, {
     uids,
@@ -243,6 +257,7 @@ export function rememberFolderSearch(key: string, live: LiveMailboxStatus, uids:
 
 /** Forget every folder search result (tests start each from scratch). */
 export function resetFolderSearchCache(): void {
+  searchCache.clear();
   folderSearchCache.clear();
   folderSearchCacheUids = 0;
 }
@@ -413,13 +428,13 @@ export async function emailQuery(
     ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
     : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
 
-  let orderedIds = full.ids;
+  let orderedIds: IdList = full.ids;
 
   const wantsHasAttachment = findHasAttachment(filter);
   // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
   // BODYSTRUCTURE for every hit walks All Mail a second time.
   if (wantsHasAttachment !== null && ctx.account.kind !== "gmail") {
-    orderedIds = await postFilterByHasAttachment(ctx, orderedIds, wantsHasAttachment);
+    orderedIds = await postFilterByHasAttachment(ctx, orderedIds.slice(), wantsHasAttachment);
   }
 
   const noneKw = findNoneInThreadHaveKeyword(filter);
@@ -442,7 +457,7 @@ export async function emailQuery(
       }
       threadHasKeyword.set(tid, any);
     }
-    orderedIds = orderedIds.filter((id) => {
+    orderedIds = orderedIds.slice().filter((id) => {
       const tid = indexed.byEmail.get(id);
       if (!tid) return true; // unknown thread → don't drop
       return !threadHasKeyword.get(tid);
@@ -453,7 +468,7 @@ export async function emailQuery(
     const indexed = await buildThreadIndex(ctx);
     const seen = new Set<string>();
     const dedup: string[] = [];
-    for (const id of orderedIds) {
+    for (const id of orderedIds.slice()) {
       const tid = indexed.byEmail.get(id) ?? id;
       if (seen.has(tid)) continue;
       seen.add(tid);
@@ -464,8 +479,8 @@ export async function emailQuery(
 
   // A client anchors on the copy it was shown, which may not be the All Mail id.
   const anchor =
-    searchScope && args.anchor !== undefined && !orderedIds.includes(args.anchor)
-      ? orderedIds.find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
+    searchScope && args.anchor != null && orderedIds.indexOf(args.anchor) < 0
+      ? orderedIds.slice().find((id) => preferVisibleCopy(ctx, id) === args.anchor) ?? args.anchor
       : args.anchor;
   const start = resolveQueryStart(orderedIds, { ...args, anchor });
   const page = orderedIds.slice(start, start + lim);
@@ -678,16 +693,21 @@ async function postFilterByHasAttachment(
       missingUids.push(uid);
     }
     if (missingUids.length === 0) continue;
-    try {
-      await withMailbox(ctx.client, row.name, async () => {
+    // The candidates of a folder the server won't open fall out of the filter.
+    await readFolder(
+      ctx,
+      row.name,
+      async (client) => {
         const upserts: EmailCacheUpsert[] = [];
-        for await (const msg of fetchByUid(ctx.client, missingUids, { uid: true, bodyStructure: true })) {
+        const judged = new Set<number>();
+        for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
           const uid = Number(msg.uid);
           const eid = uidByEid.get(uid);
           // A FLAGS-only FETCH pushed mid-command has no structure to judge by.
           if (!eid || !msg.bodyStructure) continue;
           const has = bodyStructureHasAttachment(msg.bodyStructure);
           if (has === want) keep.add(eid);
+          judged.add(uid);
           upserts.push({
             accountId: ctx.account.id,
             mailboxId: mailboxIdx,
@@ -697,10 +717,11 @@ async function postFilterByHasAttachment(
           });
         }
         ctx.store.upsertEmailCacheRows(upserts);
-      });
-    } catch {
-      // Skip folders we can't open; their candidates fall out of the filter.
-    }
+        // Email/get lists one whose structure can't be read as a message without attachments.
+        if (!want) for (const uid of missingUids) if (!judged.has(uid)) keep.add(uidByEid.get(uid)!);
+      },
+      ctx.client,
+    );
   }
   return ids.filter((id) => keep.has(id));
 }
@@ -711,6 +732,46 @@ function bodyStructureHasAttachment(bs: unknown): boolean {
   return selectBodies(structureToBodyParts(bs, () => null)).hasAttachment;
 }
 
+/** The ids of a result in its order. */
+interface IdList {
+  readonly length: number;
+  indexOf(id: string): number;
+  slice(start?: number, end?: number): string[];
+}
+
+/** The ids of one folder's messages. Only those asked for are made: a list needs 50 of them, whatever the folder holds. */
+class FolderIds implements IdList {
+  constructor(
+    /** Oldest first. */
+    private readonly uids: number[],
+    private readonly oldestFirst: boolean,
+    private readonly folder: { accountIdx: number; mailboxIdx: number; uidvalidity: number },
+  ) {}
+
+  get length(): number {
+    return this.uids.length;
+  }
+
+  indexOf(id: string): number {
+    let at: ReturnType<typeof decodeEmailId>;
+    try {
+      at = decodeEmailId(id);
+    } catch {
+      return -1;
+    }
+    const { accountIdx, mailboxIdx, uidvalidity } = this.folder;
+    if (at.accountIdx !== accountIdx || at.mailboxIdx !== mailboxIdx || at.uidvalidity !== uidvalidity) return -1;
+    const i = this.uids.indexOf(at.uid);
+    return i < 0 || this.oldestFirst ? i : this.uids.length - 1 - i;
+  }
+
+  slice(start = 0, end = this.uids.length): string[] {
+    const n = this.uids.length;
+    const page = this.oldestFirst ? this.uids.slice(start, end) : this.uids.slice(Math.max(0, n - end), Math.max(0, n - start)).reverse();
+    return page.map((uid) => encodeEmailId({ ...this.folder, uid }));
+  }
+}
+
 async function emailQuerySingleMailboxFull(
   ctx: MailCtx,
   filter: Filter,
@@ -719,7 +780,7 @@ async function emailQuerySingleMailboxFull(
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
-): Promise<{ ids: string[]; queryState: string }> {
+): Promise<{ ids: IdList; queryState: string }> {
   const m = decodeMailboxId(inMailbox);
   const mboxRow = ctx.store
     .prep(`SELECT * FROM mailbox WHERE id = ? AND account_id = ?`)
@@ -729,7 +790,7 @@ async function emailQuerySingleMailboxFull(
   if (mboxRow.noselect === 1) {
     return {
       ids: [],
-      queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+      queryState: reportedEmailStateString(ctx),
     };
   }
 
@@ -741,20 +802,24 @@ async function emailQuerySingleMailboxFull(
     );
 
     const cacheKey = searchCacheKey(ctx.account.id, m.mailboxIdx, uidvalidity, filter);
-    const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen);
-    let orderedUids: number[];
-    // Fast path: a pure receivedAt sort (or no sort) is UID order in a single
-    // mailbox — SEARCH already returned UIDs ascending, so no FETCH at all.
-    // Virtually every client sends `[{property:"receivedAt",isAscending:false}]`,
-    // so this is the path folder listing takes.
+    const search = () => searchUids(ctx.client, imapFilter);
+    let ids: IdList;
+    // Fast path: a pure receivedAt sort (or no sort) needs no FETCH, the
+    // server or the UIDs give the order. Virtually every client sends
+    // `[{property:"receivedAt",isAscending:false}]`, so this is the path
+    // folder listing takes.
     const pureReceivedAt =
       sort.length === 0 || (sort.length === 1 && sort[0]!.property === "receivedAt");
     if (pureReceivedAt) {
       // Explicit comparator: RFC 8620 defaults isAscending to true. No
       // comparator at all: keep the legacy newest-first default.
-      const uidAscending = sort.length > 0 ? sort[0]!.isAscending !== false : ascending;
-      orderedUids = uidAscending ? uids : uids.slice().reverse();
+      const oldestFirst = sort.length > 0 ? sort[0]!.isAscending !== false : ascending;
+      const folder = { id: m.mailboxIdx, name: mboxRow.name, uidvalidity };
+      const byDate = () => uidsByDate(ctx.client, folder, imapFilter, search, ctx);
+      const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, `${cacheKey}|by date`, byDate, wasOpen);
+      ids = new FolderIds(uids, oldestFirst, { accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity });
     } else {
+      const uids = await cachedSearch(ctx.client, ctx.store, ctx.account.id, cacheKey, search, wasOpen);
       const meta = await fetchSortMetadata(ctx.client, uids, needsFetch);
       const hits: SortableHit[] = uids.map((uid) => ({
         mailboxIdx: m.mailboxIdx,
@@ -763,23 +828,17 @@ async function emailQuerySingleMailboxFull(
         ...meta.get(uid),
       }));
       hits.sort((a, b) => compareHits(a, b, sort));
-      orderedUids = hits.map((h) => h.uid);
+      ids = hits.map((h) => encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity, uid: h.uid }));
     }
-    const orderedIds = orderedUids.map((uid) =>
-      encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: m.mailboxIdx, uidvalidity, uid }),
-    );
     return {
-      ids: orderedIds,
+      ids,
       // queryState is intentionally the account-wide counter rather than the
       // per-mailbox (uidvalidity, modseq) tuple. Email/queryChanges has only
       // the account state to compare against — tying them together lets the
       // "no-change" fast path return an empty diff without recomputing the
       // search server-side. Mailbox-specific staleness still surfaces via
       // the search cache.
-      queryState: encodeEmailState({
-        uidvalidity: 0,
-        modseq: ctx.store.getState(ctx.account.id, "email"),
-      }),
+      queryState: reportedEmailStateString(ctx),
     };
   });
 }
@@ -806,7 +865,7 @@ async function emailQueryAccountWideFull(
   ascending: boolean,
   needsFetch: boolean,
   scope: Set<number> | null = null,
-): Promise<{ ids: string[]; queryState: string }> {
+): Promise<{ ids: IdList; queryState: string }> {
   const otherThan = findInMailboxOtherThan(filter);
   const excludedIdxs = new Set<number>();
   if (otherThan) {
@@ -885,13 +944,11 @@ async function emailQueryAccountWideFull(
     return found;
   };
 
-  const scanFolder = async (idx: number, row: MboxRow, client: ImapFlow): Promise<SortableHit[]> => {
-    const found: SortableHit[] = [];
-    const wasOpen = isOpen(client, row.name);
+  const scanFolder = async (idx: number, row: MboxRow): Promise<SortableHit[]> => {
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
-    await withMailbox(client, row.name, async () => {
+    const scan = async (client: ImapFlow, wasOpen: boolean): Promise<SortableHit[]> => {
       const status =
         client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
       const uidvalidity = Number(
@@ -901,10 +958,10 @@ async function emailQueryAccountWideFull(
       const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
       // Only a SEARCH that just ran vouches for the modseq read before it; a
       // searchCache hit may be older than that.
-      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, imapFilter, wasOpen, (found) => {
+      const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, () => searchUids(client, imapFilter), wasOpen, (found) => {
         if (liveBefore && liveBefore.uidValidity === uidvalidity) rememberFolderSearch(cacheKey, liveBefore, found);
       });
-      if (uids.length === 0) return;
+      if (uids.length === 0) return [];
 
       // Cross-folder merge needs receivedAt for every hit. Prefer the
       // cached internaldate (populated by the thread scan and Email/get) —
@@ -944,34 +1001,26 @@ async function emailQueryAccountWideFull(
           ctx.store.upsertEmailCacheRows(upserts);
         }
       }
-      for (const uid of uids) {
-        const m2 = meta.get(uid);
-        found.push({ mailboxIdx: idx, uidvalidity, uid, ...m2 });
-      }
-    });
-    return found;
+      return uids.map((uid) => ({ mailboxIdx: idx, uidvalidity, uid, ...meta.get(uid) }));
+    };
+    // Unit-test contexts are built without a pool; fall back to the
+    // request's own connection, which reproduces the old serial walk.
+    return (await readFolder(ctx, row.name, scan, ctx.pool ? null : ctx.client)) ?? [];
   };
 
+  // A folder that can't be read fails the query: without it the answer would
+  // look complete. Only one the server won't open is left out, such as one
+  // deleted since the LIST or one whose files are broken.
+  let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
+    if (failed) return [];
     const cached = fromCache(t.idx, t.row);
     if (cached) return cached;
     try {
-      // Unit-test contexts are built without a pool; fall back to the
-      // request's own connection, which reproduces the old serial walk.
-      if (!ctx.pool) return await scanFolder(t.idx, t.row, ctx.client);
-      return await ctx.pool.withConnection(ctx.account, "bulk", (client) =>
-        scanFolder(t.idx, t.row, client),
-      );
+      return await scanFolder(t.idx, t.row);
     } catch (e) {
-      // A folder can disappear between LIST and SELECT (concurrent mutation),
-      // and the DB may carry rows for folders the server no longer reports.
-      // Skip rather than fail the whole query - pinned-mailbox queries still
-      // surface mailbox errors loudly.
-      log.warn(
-        { mailbox: t.row.name, err: (e as Error).message },
-        "account-wide Email/query: skipping mailbox",
-      );
-      return [] as SortableHit[];
+      failed = true;
+      throw e;
     }
   });
   const hits: SortableHit[] = perFolder.flat();
@@ -990,7 +1039,7 @@ async function emailQueryAccountWideFull(
   );
   return {
     ids: orderedIds,
-    queryState: encodeEmailState({ uidvalidity: 0, modseq: ctx.store.getState(ctx.account.id, "email") }),
+    queryState: reportedEmailStateString(ctx),
   };
 }
 
@@ -1106,7 +1155,7 @@ export async function emailGet(
   const projected = list.map((e) => projectEmailForGet(e, args.properties));
   return {
     accountId: args.accountId,
-    state: accountEmailState(ctx.store, ctx.account.id),
+    state: reportedEmailStateString(ctx),
     list: projected,
     notFound,
   };
@@ -1198,8 +1247,8 @@ export async function emailSet(
 ): Promise<EmailSetResponse> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
 
@@ -1234,8 +1283,10 @@ export async function emailSet(
     changes.incomplete;
   if (mutated) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", changes);
-    if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
+    changeEmailState(ctx, () => {
+      ctx.store.recordChanges(ctx.account.id, "email", changes);
+      if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
+    });
     // Folder counts (totalEmails / unreadEmails) move whenever we add, move,
     // delete, or change Seen — so any successful Email/set mutation also
     // invalidates the Mailbox state. Without this, clients keyed on
@@ -1254,7 +1305,7 @@ export async function emailSet(
   return {
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState: reportedEmailStateString(ctx),
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
     updated: Object.keys(updated).length ? updated : null,
@@ -1519,7 +1570,9 @@ async function applyEmailUpdatesBatched(
       const forAll = err instanceof JmapError && err.type !== "serverFail";
       // Without the MOVE extension a move is a copy and then a delete. When
       // the delete was refused the copies are there, and a retry would add more.
-      const copied = destMbox !== null && !forAll && !ctx.client.capabilities.has("MOVE");
+      // A connection lost during a move leaves open whether it was done.
+      const lost = ctx.client.usable === false;
+      const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
       if (forAll || copied || ops.length === 1) {
         for (const op of ops) out.notUpdated[op.id] = toSetError(err);
         if (copied) {
@@ -1550,12 +1603,17 @@ async function applyEmailUpdatesBatched(
 interface UpdateResult {
   /** UIDs the source folder no longer holds. */
   gone: Set<number>;
-  /** After a move: the new email id by old UID, where the server told it (UIDPLUS). */
+  /** After a move: the new email id by old UID, where the server told it (UIDPLUS) or the message was found. */
   newIds: Map<number, string>;
 }
 
-/** The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is answered with OK. */
-async function missingUids(client: ImapFlow, uids: number[]): Promise<Set<number>> {
+/**
+ * The UIDs of `uids` the open folder doesn't hold. A STORE or MOVE on them is
+ * answered with OK. `synced` says the folder was opened just now: in one that
+ * was open before, the server still lists what another client has deleted.
+ */
+async function missingUids(client: ImapFlow, uids: number[], synced: boolean): Promise<Set<number>> {
+  if (!synced) await client.noop();
   const missing = new Set(uids);
   const look = async () => {
     for (const set of uidSets(missing)) {
@@ -1620,10 +1678,14 @@ async function storeFlags(
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
 async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
+  const idIn = (folder: MailboxLookup, validity: number, uid: number) =>
+    encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, uidvalidity: validity, uid });
   const newIds = new Map<number, string>();
+  let trace: MoveTrace | null = null;
+  const wasOpen = isOpen(ctx.client, srcMbox.name);
   const gone = await withMailbox(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, uidvalidity)) throw notFound();
-    const gone = await missingUids(ctx.client, ops.map((o) => o.uid));
+    const gone = await missingUids(ctx.client, ops.map((o) => o.uid), !wasOpen);
     const uids = ops.map((o) => o.uid).filter((uid) => !gone.has(uid));
     if (uids.length === 0) return gone;
     // Flag changes precede the move: after MOVE the source UIDs are gone.
@@ -1635,32 +1697,35 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
       if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
     }
     if (destMbox) {
+      if (!ctx.client.capabilities.has("UIDPLUS")) {
+        trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
+      }
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
       if (!moved) {
-        throw new JmapError("serverFail", `MOVE to "${destMbox.name}" failed`);
-      }
-      for (const [uid, newUid] of moved.uidMap ?? []) {
-        newIds.set(
-          uid,
-          encodeEmailId({
-            accountIdx: ctx.account.id,
-            mailboxIdx: destMbox.id,
-            uidvalidity: Number(moved.uidValidity ?? 0n),
-            uid: newUid,
-          }),
+        throw new JmapError(
+          "serverFail",
+          ctx.client.usable === false
+            ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
+            : `MOVE to "${destMbox.name}" failed`,
         );
       }
+      noteOwnChange(ctx.account.id, destMbox.name, uids.length);
+      noteOwnRemoval(ctx.account.id, srcMbox.name);
+      for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
   });
   if (destMbox) {
+    if (trace && newIds.size === 0) {
+      // The move is done, so what fails here only leaves the new ids unknown.
+      const found = await findMoved(ctx.client, destMbox.name, trace).catch(() => new Map<number, number>());
+      for (const [uid, newUid] of found) newIds.set(uid, idIn(destMbox, (trace as MoveTrace).uidValidity, newUid));
+    }
     // Source rows are gone; the copies in destMbox have new UIDs that the
     // next scan / Email/get will cache under their own ids.
     ctx.store.deleteEmailCacheUids(ctx.account.id, srcMbox.id, ops.map((o) => o.uid));
-    for (const op of ops) {
-      const newId = newIds.get(op.uid);
-      if (newId) rememberMove(ctx.store, ctx.account.id, op.currentId, newId);
-    }
+    const moved = ops.filter((o) => !gone.has(o.uid));
+    rememberMoves(ctx.store, ctx.account.id, new Map(moved.map((o) => [o.currentId, newIds.get(o.uid) ?? null])));
   }
   return { gone, newIds };
 }
@@ -1698,6 +1763,7 @@ async function applyEmailDestroysBatched(
       await withMailbox(ctx.client, g.mbox.name, async () => {
         if (!isFolderOf(ctx.client, g.uidvalidity)) throw notFound();
         await deleteMessages(ctx.client, uids);
+        noteOwnRemoval(ctx.account.id, g.mbox.name);
       });
       ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
       for (const e of g.entries) {
@@ -1720,11 +1786,12 @@ async function applyEmailDestroysBatched(
   }
 }
 
+/** Answers with the folders it changed, for refreshMailboxCounts. */
 export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
-): Promise<void> {
+): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
@@ -1760,8 +1827,7 @@ export async function applyEmailUpdate(
   if (newMailboxIds !== null) {
     if (newMailboxIds.length === 0) {
       // Empty mailboxIds = email removed from all mailboxes ⇒ destroy.
-      await applyEmailDestroy(id, ctx);
-      return;
+      return [await applyEmailDestroy(id, ctx)];
     }
     if (newMailboxIds.length > 1) {
       throw new JmapError(
@@ -1778,6 +1844,7 @@ export async function applyEmailUpdate(
 
   const { gone } = await runUpdate([{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }], ctx);
   if (gone.has(parts.uid)) throw notFound();
+  return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
 
 /**
@@ -1834,8 +1901,17 @@ async function appendMessage(
   flags: string[],
   idate: Date | undefined,
 ): Promise<string> {
-  const res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  let res;
+  try {
+    res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
+  } catch (e) {
+    // Why it was refused says what to do about it: a quota, a size, a mail with NUL bytes.
+    const { responseStatus, responseText } = e as { responseStatus?: string; responseText?: string };
+    if (responseStatus !== "NO" || !responseText) throw e;
+    throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
+  }
   if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  noteOwnChange(ctx.account.id, folder.name, 1);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
   const stored =
@@ -1940,17 +2016,20 @@ async function deleteMessages(client: ImapFlow, uids: number[]): Promise<void> {
   if (deleted === false && exists !== 0) throw new JmapError("serverFail", "the mail server refused to delete the message");
 }
 
+/** Answers with the folder it was in. */
 async function applyEmailDestroy(
   id: string,
   ctx: MailCtx,
-): Promise<void> {
+): Promise<number> {
   const parts = locateEmail(id, ctx);
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
   await withMailbox(ctx.client, mbox.name, async () => {
     if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
     await deleteMessages(ctx.client, [parts.uid]);
+    noteOwnRemoval(ctx.account.id, mbox.name);
   });
+  return mbox.id;
 }
 
 /** Where the message with this id is now, also when it was moved since the client learned the id. */
@@ -2002,6 +2081,52 @@ interface ParsedEmail {
   textBody: { partId: string; type: string }[] | null;
   htmlBody: { partId: string; type: string }[] | null;
   bodyValues: Record<string, { value: string; isEncodingProblem: false; isTruncated: false }> | null;
+  hasAttachment: boolean;
+  attachments?: ParsedAttachment[];
+  preview?: string;
+  headers?: { name: string; value: string }[];
+}
+
+interface ParsedAttachment {
+  partId: string;
+  /** Null when the account's upload storage has no room for the part. */
+  blobId: string | null;
+  size: number;
+  name: string | null;
+  type: string;
+  charset: null;
+  disposition: string | null;
+  cid: string | null;
+  language: null;
+  location: null;
+}
+
+// As much of a body as a preview is made from.
+const PREVIEW_SOURCE_CHARS = 20_000;
+
+/**
+ * Stores part `partId` of the upload `blobId` as an upload of its own, so it
+ * can be downloaded and attached like one, and answers its blobId; null when
+ * that would exceed the account's upload storage. Its id follows from the
+ * two, so a message parsed again takes no more room.
+ */
+function storeUploadPart(
+  ctx: { account: AccountRow; store: Store; maxUploadStorage: number },
+  blobId: string,
+  partId: string,
+  part: { type: string; body: Buffer },
+): string | null {
+  const id = `${blobId}-${partId}`;
+  if (ctx.store.getUpload(id, ctx.account.id)) return id;
+  if (ctx.store.uploadBytes(ctx.account.id) + part.body.length > ctx.maxUploadStorage) return null;
+  ctx.store.putUpload({ id, accountId: ctx.account.id, ctype: part.type, body: part.body });
+  return id;
+}
+
+/** The header block at the start of a raw message. */
+function headerBlockOf(raw: Buffer): Buffer {
+  const ends = [raw.indexOf("\r\n\r\n"), raw.indexOf("\n\n")].filter((i) => i >= 0);
+  return ends.length ? raw.subarray(0, Math.min(...ends)) : raw;
 }
 
 // Email/parse: turn a previously-uploaded RFC822 blob into a JMAP Email
@@ -2009,14 +2134,15 @@ interface ParsedEmail {
 // importing it into a mailbox. We use mailparser (already a dep), which also
 // handles QP/base64 transfer encoding for body parts internally.
 export async function emailParse(
-  args: { accountId: string; blobIds: string[] },
-  ctx: { account: AccountRow; store: Store },
+  args: { accountId: string; blobIds: string[]; properties?: string[] | null },
+  ctx: { account: AccountRow; store: Store; maxUploadStorage: number },
 ): Promise<{ accountId: string; parsed: Record<string, ParsedEmail>; notParsable: string[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const { simpleParser } = await import("mailparser");
   const parsed: Record<string, ParsedEmail> = {};
   const notFound: string[] = [];
   const notParsable: string[] = [];
+  const wants = (property: string) => args.properties == null || args.properties.includes(property);
   for (const blobId of args.blobIds ?? []) {
     if (!blobId.startsWith("U")) {
       notFound.push(blobId);
@@ -2030,8 +2156,9 @@ export async function emailParse(
     try {
       // Without the text-to-HTML step (it linkifies the text, which costs far
       // more than the size of the text). Email/parse returns `text` and
-      // `html`, not mailparser's `textAsHtml`.
-      const m = await simpleParser(upload.body, { skipTextToHtml: true });
+      // `html`, not mailparser's `textAsHtml`. The `cid:` links stay as they
+      // are: they name parts listed in `attachments`.
+      const m = await simpleParser(upload.body, { skipTextToHtml: true, keepCidLinks: true });
       const collect = (
         f: { value?: { name?: string; address?: string }[] }
           | { value?: { name?: string; address?: string }[] }[]
@@ -2061,6 +2188,25 @@ export async function emailParse(
         htmlBody.push({ partId: "2", type: "text/html" });
         bodyValues["2"] = { value: m.html, isEncodingProblem: false, isTruncated: false };
       }
+      const attachments = wants("attachments")
+        ? m.attachments.map((a, i): ParsedAttachment => {
+            const partId = String(i + 3);
+            const type = (a.contentType || "application/octet-stream").toLowerCase();
+            return {
+              partId,
+              blobId: storeUploadPart(ctx, blobId, partId, { type, body: a.content }),
+              size: a.content.length,
+              name: a.filename ?? null,
+              type,
+              charset: null,
+              // mailparser calls a part that doesn't say an attachment.
+              disposition: a.headers.has("content-disposition") ? a.contentDisposition?.toLowerCase() || null : null,
+              cid: a.cid || null,
+              language: null,
+              location: null,
+            };
+          })
+        : null;
       parsed[blobId] = {
         id: null,
         threadId: null,
@@ -2086,6 +2232,14 @@ export async function emailParse(
         textBody: textBody.length ? textBody : null,
         htmlBody: htmlBody.length ? htmlBody : null,
         bodyValues: Object.keys(bodyValues).length ? bodyValues : null,
+        hasAttachment: m.attachments.length > 0,
+        ...(attachments ? { attachments } : {}),
+        ...(wants("preview")
+          ? { preview: buildPreview((m.text || m.html || "").slice(0, PREVIEW_SOURCE_CHARS), !m.text) }
+          : {}),
+        ...(args.properties?.includes("headers")
+          ? { headers: headersToEmailHeaders(parseHeaderBlock(headerBlockOf(upload.body))) }
+          : {}),
       };
     } catch {
       notParsable.push(blobId);
@@ -2115,8 +2269,8 @@ export async function emailImport(
   notCreated: Record<string, SetError> | null;
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
   const created: Record<string, { id: string; blobId: string; threadId: string; size: number }> = {};
@@ -2130,16 +2284,15 @@ export async function emailImport(
   }
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", {
-      created: Object.values(created).map((c) => c.id),
-    });
+    const ids = Object.values(created).map((c) => c.id);
+    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids }));
     ctx.store.bumpState(ctx.account.id, "mailbox");
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, mailboxIdxsOf(Object.values(created).map((c) => c.id))).catch(() => {});
   }
   return {
     accountId: args.accountId,
     oldState,
-    newState: accountEmailState(ctx.store, ctx.account.id),
+    newState: reportedEmailStateString(ctx),
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
@@ -2192,12 +2345,13 @@ async function applyEmailImport(
     }
   }
   const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
-  const emailId = await appendMessage(ctx, target, upload.body, flags, idate);
+  const raw = withMailLineEnds(upload.body);
+  const emailId = await appendMessage(ctx, target, raw, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
     threadId: emailId,
-    size: upload.body.length,
+    size: raw.length,
   };
 }
 
@@ -2356,11 +2510,11 @@ export async function emailCopy(
       "cross-account Email/copy is not supported by the IMAP backend",
     );
   }
-  const oldState = accountEmailState(ctx.store, ctx.account.id);
-  if (args.ifInState != null && args.ifInState !== oldState) {
+  const oldState = reportedEmailStateString(ctx);
+  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
-  if (args.ifFromInState != null && args.ifFromInState !== oldState) {
+  if (args.ifFromInState != null && args.ifFromInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifFromInState does not match current Email state");
   }
 
@@ -2397,10 +2551,8 @@ export async function emailCopy(
 
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
-    ctx.store.recordChanges(ctx.account.id, "email", {
-      created: Object.values(created).map((c) => c.id),
-      destroyed: destroyedNow,
-    });
+    const ids = Object.values(created).map((c) => c.id);
+    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }));
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
@@ -2409,7 +2561,7 @@ export async function emailCopy(
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
 
-  const newState = accountEmailState(ctx.store, ctx.account.id);
+  const newState = reportedEmailStateString(ctx);
   const response: EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     fromAccountId: args.fromAccountId,
     accountId: args.accountId,
@@ -2475,6 +2627,7 @@ async function applyEmailCopy(
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
     const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
     if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    noteOwnChange(ctx.account.id, target.name, 1);
     // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
     const uid = res.uidMap?.get(srcParts.uid);
     if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };

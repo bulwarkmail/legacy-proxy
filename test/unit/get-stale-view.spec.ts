@@ -96,7 +96,8 @@ it("asks again only for the uids the first FETCH missed", async () => {
 
   server.push(3);
   expect((await get([2, 3])).list).toHaveLength(2);
-  expect(calls.fetch).toEqual(["2:3", "3"]);
+  // Once to see whether the server has it at all, and again after the NOOP.
+  expect(calls.fetch).toEqual(["2:3", "3", "3"]);
 });
 
 it("reports a uid the server does not have as not found, after one NOOP", async () => {

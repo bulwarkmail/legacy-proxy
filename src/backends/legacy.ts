@@ -57,6 +57,7 @@ import {
   calendarEventParse,
   calendarEventQuery,
   calendarEventSet,
+  calendarEventTakeOver,
   calendarsAvailable,
   calendarEventChanges,
   calendarUserAddresses,
@@ -67,6 +68,8 @@ import { threadGet, threadChanges } from "../jmap/methods/threads.js";
 import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.js";
 import { resolveProvider } from "../auth/providers.js";
 import { storedLogin } from "../auth/storedLogin.js";
+import { EmailStateView } from "../jmap/emailState.js";
+import { INVITATION_UPDATES_CAPABILITY } from "../jmap/capabilities.js";
 import type { MethodTable } from "../jmap/router.js";
 
 export interface LegacyContext {
@@ -75,14 +78,19 @@ export interface LegacyContext {
   store: Store;
   account: AccountRow;
   dispatcher: PushDispatcher;
+  /** The capabilities the client names in the request. */
+  using?: ReadonlySet<string>;
 }
 
-type Handler = (args: Record<string, unknown>, ctx: LegacyContext) => Promise<unknown>;
+/** With what holds for one request. */
+type RequestContext = LegacyContext & { emailState: EmailStateView };
+
+type Handler = (args: Record<string, unknown>, ctx: RequestContext) => Promise<unknown>;
 
 // What the CalDAV-backed handlers need: the account, its provider and the
 // mail credentials (davOptions picks a separate DAV login from them).
 async function calendarCtx(c: LegacyContext): Promise<CalendarCtx> {
-  return { account: c.account, ...storedLogin(c.cfg, c.account) };
+  return { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store, pool: c.pool, invitationsPerHour: c.cfg.limits?.maxInvitationsPerHour };
 }
 
 // What the ManageSieve-backed handlers need.
@@ -207,9 +215,11 @@ function makeMethodTable(): Record<string, Handler> {
     "CalendarEvent/get": async (a, c) => calendarEventGet(a as never, await calendarCtx(c)),
     "Calendar/set": async (a, c) => calendarSet(a as never, await calendarCtx(c)),
     "CalendarEvent/changes": async (a, c) => calendarEventChanges(a as never, await calendarCtx(c)),
-    "CalendarEvent/set": async (a, c) => calendarEventSet(a as never, await calendarCtx(c)),
+    "CalendarEvent/set": async (a, c) =>
+      calendarEventSet(a as never, { ...(await calendarCtx(c)), explainsRefusals: c.using?.has(INVITATION_UPDATES_CAPABILITY) }),
     "CalendarEvent/parse": async (a, c) =>
       calendarEventParse(a as never, { account: c.account, store: c.store, pool: c.pool }),
+    "CalendarEvent/takeOver": async (a, c) => calendarEventTakeOver(a as never, { ...(await calendarCtx(c)), store: c.store, pool: c.pool }),
     "CalendarEventNotification/query": async (a, c) => calendarEventNotificationQuery(a as never, c.account),
     "CalendarEventNotification/get": async (a, c) => calendarEventNotificationGet(a as never, c.account),
     "ParticipantIdentity/get": async (a, c) =>
@@ -236,37 +246,41 @@ function makeMethodTable(): Record<string, Handler> {
       ),
     "Email/query": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailQuery(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        emailQuery(a as never, { account: c.account, client, store: c.store, pool: c.pool, emailState: c.emailState }),
       ),
     "Email/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        emailGet(a as never, { account: c.account, client, store: c.store, pool: c.pool, emailState: c.emailState }),
       ),
     "Email/set": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailSet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        emailSet(a as never, { account: c.account, client, store: c.store, pool: c.pool, emailState: c.emailState }),
       ),
     "Email/changes": async (a, c) =>
       emailChanges(a as never, { account: c.account, store: c.store }),
     "Email/queryChanges": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailQueryChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        emailQueryChanges(a as never, { account: c.account, client, store: c.store, pool: c.pool, emailState: c.emailState }),
       ),
     "Email/copy": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailCopy(a as never, { account: c.account, client, store: c.store }),
+        emailCopy(a as never, { account: c.account, client, store: c.store, emailState: c.emailState }),
       ),
     "Email/import": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        emailImport(a as never, { account: c.account, client, store: c.store }),
+        emailImport(a as never, { account: c.account, client, store: c.store, emailState: c.emailState }),
       ),
     "Email/parse": async (a, c) =>
-      emailParse(a as never, { account: c.account, store: c.store }),
+      emailParse(a as never, {
+        account: c.account,
+        store: c.store,
+        maxUploadStorage: c.cfg.limits.maxUploadStoragePerAccount,
+      }),
     "SearchSnippet/get": async (a, c) =>
       searchSnippetGet(a as never, { account: c.account }),
     "Thread/get": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
-        threadGet(a as never, { account: c.account, client, store: c.store, pool: c.pool }),
+        threadGet(a as never, { account: c.account, client, store: c.store, pool: c.pool, emailState: c.emailState }),
       ),
     "Thread/changes": async (a, c) =>
       c.pool.withConnection(c.account, "interactive", (client) =>
@@ -289,6 +303,7 @@ function makeMethodTable(): Record<string, Handler> {
           account: c.account,
           client,
           store: c.store,
+          emailState: c.emailState,
         }),
       ),
     "Identity/get": async (a, c) =>
@@ -319,8 +334,9 @@ function makeMethodTable(): Record<string, Handler> {
 const TABLE = makeMethodTable();
 
 /** Bind the legacy transports to the authenticated account for one request. */
-export function makeLegacyMethods(ctx: LegacyContext): MethodTable {
+export function makeLegacyMethods(context: LegacyContext): MethodTable {
+  const ctx = { ...context, emailState: new EmailStateView(context.store, context.account.id) };
   return Object.fromEntries(
-    Object.entries(TABLE).map(([name, handler]) => [name, (args: Record<string, unknown>) => handler(args, ctx)]),
+    Object.entries(TABLE).map(([name, handler]) => [name, (args: Record<string, unknown>, using?: ReadonlySet<string>) => handler(args, { ...ctx, using })]),
   );
 }

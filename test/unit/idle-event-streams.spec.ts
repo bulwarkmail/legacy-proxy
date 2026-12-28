@@ -17,7 +17,8 @@ vi.mock("../../src/imap/client.js", async (importOriginal) => ({
 
 import { openImap } from "../../src/imap/client.js";
 import { Store, type AccountRow } from "../../src/state/store.js";
-import { PushIdleManager } from "../../src/push/idle.js";
+import { FOLDERS_MS, PushIdleManager } from "../../src/push/idle.js";
+import { listMailboxes, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
 import { EventSourceHub } from "../../src/jmap/eventsource.js";
 import { sealCredentials, sealPlace } from "../../src/auth/credentials.js";
 import type { AppConfig } from "../../src/util/config.js";
@@ -56,11 +57,16 @@ function fakeReply() {
 /** An ImapFlow stand-in that records its `exists` handler and its logout. */
 function imapClient() {
   const handlers = new Map<string, (ev: unknown) => void>();
+  /** Messages by folder. */
+  const folders: Record<string, number> = { INBOX: 1, Lists: 1 };
   return {
     handlers,
+    folders,
+    list: vi.fn(async () => Object.entries(folders).map(([p, n]) => ({ path: p, name: p, delimiter: "/", flags: new Set<string>(), subscribed: true, status: { messages: n, unseen: 0, uidNext: n + 1, uidValidity: 1n } }))),
     on: vi.fn((event: string, fn: (ev: unknown) => void) => handlers.set(event, fn)),
     mailboxOpen: vi.fn(async () => ({})),
     noop: vi.fn(async () => {}),
+    idle: vi.fn(async () => {}),
     logout: vi.fn(async () => {}),
   };
 }
@@ -72,6 +78,7 @@ const dirs: string[] = [];
 
 beforeEach(async () => {
   vi.useFakeTimers();
+  resetMailboxListCache();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-proxy-idle-streams-"));
   dirs.push(dir);
   store = new Store(dir);
@@ -139,6 +146,86 @@ describe("the IDLE worker of an account without a push subscription", () => {
     expect(written.some((w) => w.startsWith("event: state"))).toBe(true);
 
     reply.raw.end();
+    await idle.closeAll();
+  });
+
+  it("waits for new mail from the start, and again after each command", async () => {
+    const { hub, idle, clients } = setup();
+    const reply = fakeReply();
+    hub.add(account, reply, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(clients[0].idle).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS / 2);
+    expect(clients[0].list).toHaveBeenCalledTimes(1);
+    expect(clients[0].idle).toHaveBeenCalledTimes(2);
+    // The client lists the folders: then a NOOP does for a server that tells of new mail at a command only.
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS - 1000);
+    await listMailboxes(clients[0] as never, account, store, { force: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(clients[0].list).toHaveBeenCalledTimes(2);
+    expect(clients[0].noop).toHaveBeenCalledTimes(1);
+    expect(clients[0].idle).toHaveBeenCalledTimes(3);
+    reply.raw.end();
+    await vi.advanceTimersByTimeAsync(GRACE_MS);
+    await idle.closeAll();
+  });
+
+  it("tells of mail in another folder within half a minute, as long as somebody listens", async () => {
+    const { hub, idle, clients } = setup();
+    const moved: string[] = [];
+    store.setStateListener((_id, kind) => moved.push(kind));
+    const reply = fakeReply();
+    hub.add(account, reply, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS + 10);
+    moved.length = 0;
+    clients[0].folders.Lists = 2;
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS);
+    expect(moved.sort()).toEqual(["email", "mailbox"]);
+    // Mail in the inbox was told by IDLE already.
+    moved.length = 0;
+    clients[0].folders.INBOX = 2;
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS);
+    expect(moved).toEqual([]);
+    reply.raw.end();
+    await vi.advanceTimersByTimeAsync(10);
+    const asked = clients[0].list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(GRACE_MS - 1000);
+    expect(clients[0].list).toHaveBeenCalledTimes(asked);
+    await idle.closeAll();
+  });
+
+  it("lists no folders on a connection that was lost or ended", async () => {
+    const { hub, idle, clients } = setup();
+    const reply = fakeReply();
+    hub.add(account, reply, null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    clients[0].handlers.get("close")!({});
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS * 2);
+    expect(clients[0].list).not.toHaveBeenCalled();
+    // The next connection does it, and once each time.
+    expect(clients).toHaveLength(2);
+    const asked = clients[1].list.mock.calls.length;
+    expect(asked).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS);
+    expect(clients[1].list).toHaveBeenCalledTimes(asked + 1);
+    await idle.closeAll();
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS * 3);
+    expect(clients[1].list).toHaveBeenCalledTimes(asked + 1);
+    reply.raw.end();
+  });
+
+  it("asks a server less often that takes long over its folders, and goes on when it fails", async () => {
+    const { hub, idle, clients } = setup();
+    hub.add(account, fakeReply(), null, { pingSec: 300 });
+    await vi.advanceTimersByTimeAsync(10);
+    const { list } = clients[0];
+    const answer = list.getMockImplementation()!;
+    list.mockImplementation(async () => (await new Promise((r) => setTimeout(r, 3000)), answer()));
+    await vi.advanceTimersByTimeAsync(FOLDERS_MS / 2 + 3000 + 55_000);
+    expect(list).toHaveBeenCalledTimes(1);
+    list.mockImplementation(async () => { throw new Error("Command failed"); });
+    await vi.advanceTimersByTimeAsync(10_000 + FOLDERS_MS);
+    expect(list).toHaveBeenCalledTimes(3);
     await idle.closeAll();
   });
 

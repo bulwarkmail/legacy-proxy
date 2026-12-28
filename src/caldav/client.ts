@@ -5,9 +5,10 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, escapeXml, extractHref, freshEntry, hasResourceType, httpError, rememberVCard, splitResponses, textOf, type CardDavOpts,
+  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
+import { elements } from "../util/xml.js";
 
 export interface CalendarInfo {
   href: string;
@@ -19,6 +20,8 @@ export interface CalendarInfo {
   syncToken: string | null;
   /** Apple's calendar-order, the user's sort position. */
   order: number | null;
+  /** The current user's privileges on the calendar, null when not reported. */
+  privileges: string[] | null;
 }
 
 export interface ICalResource {
@@ -80,6 +83,15 @@ export function resetCalDavCaches(): void {
   etagCache.clear();
 }
 
+/** The address of a mailto: URI; one that isn't percent-encoded properly is taken as written. */
+function decodeAddress(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 export class CalDavClient extends CardDavClient {
   constructor(opts: Omit<CardDavOpts, "caldav">) {
     super({ ...opts, caldav: true });
@@ -95,14 +107,28 @@ export class CalDavClient extends CardDavClient {
     if (cached) return cached.addrs;
     const principal = await this.discoverPrincipal();
     const xml = await this.propfind(principal, 0, ["urn:ietf:params:xml:ns:caldav calendar-user-address-set"]);
-    const set = /<(?:[A-Za-z][\w-]*:)?calendar-user-address-set\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?calendar-user-address-set>/i.exec(xml)?.[1] ?? "";
-    const entries = [...set.matchAll(/<(?:[A-Za-z][\w-]*:)?href\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?href>/gi)]
-      .map((m) => ({ preferred: /preferred\s*=\s*"1"/.test(m[1] ?? ""), value: (m[2] ?? "").trim() }))
+    const set = [...elements(xml, "calendar-user-address-set")].find((e) => e.content.trim())?.content ?? "";
+    const entries = [...elements(set, "href")]
+      .map((e) => ({ preferred: /preferred\s*=\s*"1"/.test(e.attributes), value: e.content.trim() }))
       .filter((e) => /^mailto:/i.test(e.value));
     entries.sort((a, b) => Number(b.preferred) - Number(a.preferred));
-    const addrs = [...new Set(entries.map((e) => decodeURIComponent(e.value.replace(/^mailto:/i, ""))))];
-    addressCache.set(this.cacheKey, { addrs, at: Date.now() });
+    const addrs = [...new Set(entries.map((e) => decodeAddress(e.value.replace(/^mailto:/i, ""))))];
+    rememberEntry(addressCache, this.cacheKey, { addrs, at: Date.now() }, ADDRESS_TTL_MS);
     return addrs;
+  }
+
+  /**
+   * Whether the server sends invitations and answers by itself: RFC 6638 §2
+   * has it say `calendar-auto-schedule` in the DAV header of an OPTIONS
+   * answer. Asked anew each time, as sending depends on it. Throws when the
+   * server doesn't answer or sends no such header.
+   */
+  async schedulesItself(calHref: string): Promise<boolean> {
+    const res = await this.raw("OPTIONS", calHref, null);
+    await res.body?.cancel().catch(() => {});
+    const dav = res.headers.get("dav");
+    if (!res.ok || !dav) throw new Error(`CalDAV OPTIONS ${res.status}: ${dav ? "refused" : "no DAV header"}`);
+    return dav.split(",").some((t) => t.trim().toLowerCase() === "calendar-auto-schedule");
   }
 
   // -- calendar collections (RFC 4791 MKCALENDAR, PROPPATCH, DELETE) ----------
@@ -156,6 +182,7 @@ export class CalDavClient extends CardDavClient {
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "http://apple.com/ns/ical/ calendar-order",
+      "DAV:current-user-privilege-set",
     ]);
     const out: CalendarInfo[] = [];
     for (const r of splitResponses(xml)) {
@@ -164,7 +191,7 @@ export class CalDavClient extends CardDavClient {
       const color = textOf(r, "calendar-color");
       out.push({
         href,
-        displayName: textOf(r, "displayname") || decodeURIComponent(href.replace(/\/+$/, "").split("/").pop() ?? href),
+        displayName: textOf(r, "displayname") || leafName(href),
         description: textOf(r, "calendar-description") || null,
         // Apple's #RRGGBBAA -> #RRGGBB
         color: color ? color.slice(0, 7) : null,
@@ -172,6 +199,7 @@ export class CalDavClient extends CardDavClient {
         ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         syncToken: textOf(r, "sync-token") || null,
         order: Number.isFinite(Number.parseInt(textOf(r, "calendar-order") ?? "", 10)) ? Number.parseInt(textOf(r, "calendar-order")!, 10) : null,
+        privileges: currentUserPrivileges(r),
       });
     }
     // Neither getctag nor sync-token is required by RFC 4791. For a calendar
@@ -180,23 +208,21 @@ export class CalDavClient extends CardDavClient {
     await mapWithConcurrency(out.filter((c) => !c.ctag), 4, async (c) => {
       c.ctag = await this.memberDigest(c.href).catch(() => null);
     });
-    calListCache.set(this.cacheKey, { cals: out, at: Date.now() });
+    rememberEntry(calListCache, this.cacheKey, { cals: out, at: Date.now() }, CAL_LIST_TTL_MS);
     return out;
   }
 
   private async memberDigest(calHref: string): Promise<string | null> {
     const xml = await this.propfind(calHref, 1, ["DAV:getetag"]);
-    const members: string[] = [];
-    const self = normalizeHref(calHref).replace(/\/+$/, "");
+    const members: { href: string; etag: string | null }[] = [];
+    const self = withoutTrailingSlashes(normalizeHref(calHref));
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
       // The collection answers for itself too, possibly written differently.
-      if (!href || normalizeHref(href).replace(/\/+$/, "") === self || hasResourceType(r, "collection")) continue;
-      const etag = textOf(r, "getetag");
-      if (!etag) return null;
-      members.push(`${href}\u0000${etag}`);
+      if (!href || withoutTrailingSlashes(normalizeHref(href)) === self || hasResourceType(r, "collection")) continue;
+      members.push({ href, etag: textOf(r, "getetag") });
     }
-    return "etags:" + crypto.createHash("sha1").update(members.sort().join("\u0000")).digest("base64url");
+    return etagDigest(members);
   }
 
   /** Hrefs of the VEVENT resources in a calendar, optionally overlapping [after, before) (UTC ms). */
@@ -276,8 +302,7 @@ export class CalDavClient extends CardDavClient {
       changed.push(href);
     }
     // The new token follows the responses at the top level.
-    const tokens = [...xml.matchAll(/<(?:[A-Za-z][\w-]*:)?sync-token\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?sync-token>/gi)];
-    const next = tokens.at(-1)?.[1]?.trim();
+    const next = [...elements(xml, "sync-token")].filter((e) => e.content.trim()).at(-1)?.content.trim();
     return next ? { token: next, changed, removed } : null;
   }
 
@@ -285,10 +310,14 @@ export class CalDavClient extends CardDavClient {
    * PUT an iCalendar resource. `ifMatch` makes the write conditional on the stored version. Without it a
    * create sends `If-None-Match: *`; `overwrite` is for an update whose
    * resource came without an etag, which can only be written unconditionally.
+   * `noReply` asks a server that schedules by itself to send no answer for this write (RFC 6638 §8.1).
    */
-  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean } = {}): Promise<{ etag: string | null }> {
+  async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean; noReply?: boolean } = {}): Promise<{ etag: string | null }> {
     this.forget(href);
-    return this.putResource(href, ics, { ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite });
+    return this.putResource(href, ics, {
+      ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite,
+      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+    });
   }
 
   /** Throws notFound when the server has no such resource. */

@@ -10,6 +10,7 @@ import { encodeCounterState } from "../../state/states.js";
 import { JmapError } from "../errors.js";
 import { log } from "../../util/log.js";
 import { PushTargetError, resolvePushTarget } from "../../util/pushTarget.js";
+import { takeVerification } from "../../push/verifyLimit.js";
 
 interface SetError {
   type: string;
@@ -108,12 +109,6 @@ const MAX_SUBS_PER_ACCOUNT = 50;
 // How long a subscription may wait for its verification code to come back.
 const MAX_UNVERIFIED_MS = 24 * 60 * 60_000;
 
-// PushVerification rate limit per spec: do not flood a freshly verified
-// endpoint. We store the timestamp of the last send and refuse to re-send
-// the verification payload faster than this — covers the "client rapidly
-// re-creates while debugging" case.
-const VERIFY_MIN_INTERVAL_MS = 60_000;
-
 // Default expiry when the client doesn't request one. JMAP clients are
 // expected to refresh well before this; making it generous keeps a single
 // browser session alive across long laptop sleeps without re-verifying.
@@ -182,6 +177,11 @@ export async function pushSubscriptionSet(
         properties: ["url"],
         description: err instanceof PushTargetError ? err.message : "push URL refused",
       };
+      continue;
+    }
+
+    if (!takeVerification(ctx.store, ctx.account.id)) {
+      notCreated[creationKey] = { type: "rateLimit", description: "Too many push subscriptions created, try again in a few minutes" };
       continue;
     }
 
@@ -471,7 +471,3 @@ function constantTimeEquals(a: string, b: string): boolean {
   const bb = Buffer.from(b);
   return crypto.timingSafeEqual(ab, bb);
 }
-
-// Suppress the rate-limit constant being flagged as unused until we wire it
-// into the dispatcher's resend path.
-void VERIFY_MIN_INTERVAL_MS;

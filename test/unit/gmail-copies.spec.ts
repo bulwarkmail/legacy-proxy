@@ -60,3 +60,36 @@ it("does not collapse a trash-only message into a different All Mail message", (
   expect(collapsed.members.map((row) => row.uid).sort((a, b) => a - b)).toEqual([40, 100]);
   expect(collapsed.aliases).toEqual([]);
 });
+
+it("names one copy of a message that is in the inbox, under a label and in All Mail", () => {
+  const collapsed = collapseGmailCopies([
+    copy({ uid: 10, role: "inbox", mailboxId: 1 }),
+    copy({ uid: 20, role: null, mailboxId: 4 }),
+    copy({ uid: 100, role: "all", mailboxId: 2 }),
+  ]);
+  expect(collapsed.members.map((row) => row.uid)).toEqual([10]);
+  expect(collapsed.aliases.map((row) => row.uid)).toEqual([20, 100]);
+});
+
+it("keeps two messages of the same second, one in the inbox and one under a label", () => {
+  const collapsed = collapseGmailCopies([
+    copy({ uid: 10, role: "inbox", mailboxId: 1 }),
+    copy({ uid: 20, role: null, mailboxId: 4 }),
+    copy({ uid: 100, role: "all", mailboxId: 2 }),
+    copy({ uid: 101, role: "all", mailboxId: 2 }),
+  ]);
+  expect(collapsed.members.map((row) => row.uid)).toEqual([10, 20, 100, 101]);
+  expect(collapsed.aliases).toEqual([]);
+});
+
+it("takes the copies of several messages from one folder", () => {
+  const collapsed = collapseGmailCopies([
+    copy({ uid: 5, role: null, mailboxId: 4 }),
+    copy({ uid: 20, role: null, mailboxId: 4 }),
+    copy({ uid: 9, role: null, mailboxId: 5 }),
+    copy({ uid: 10, role: null, mailboxId: 5 }),
+    copy({ uid: 100, role: "all", mailboxId: 2 }),
+    copy({ uid: 101, role: "all", mailboxId: 2 }),
+  ]);
+  expect(collapsed.members.map((row) => row.uid)).toEqual([5, 20]);
+});

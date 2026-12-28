@@ -3,6 +3,7 @@
 // globalThis.fetch. The fake speaks just enough PROPFIND / REPORT / PUT /
 // DELETE / MKCOL / PROPPATCH to exercise the real client + handlers.
 
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   addressBookGet,
@@ -15,7 +16,7 @@ import {
 } from "../../src/jmap/methods/contacts.js";
 import type { AccountRow } from "../../src/state/store.js";
 import type { ProviderConfig } from "../../src/util/config.js";
-import { resetCardDavCaches } from "../../src/carddav/client.js";
+import { CardDavClient, cachedBody, rememberVCard, resetCardDavCaches, vcardCacheLimits } from "../../src/carddav/client.js";
 
 // -- fake CardDAV server ------------------------------------------------------
 
@@ -29,6 +30,10 @@ interface Book {
   resources: Map<string, Resource>;
   /** Reported as current-user-privilege-set when set. */
   privileges?: string[];
+  /** The ctag it names however it changes. */
+  frozen?: string;
+  /** Answers displayname, getctag and sync-token as a server that has none: empty, in a 404 propstat. */
+  bare?: boolean;
 }
 
 const HOME = "/books/u/";
@@ -36,6 +41,13 @@ const PRINCIPAL = "/principals/u/";
 
 class FakeDav {
   books = new Map<string, Book>();
+  /** Reported on the home as the default book when set. */
+  defaultBook?: string;
+  /** The status it answers a new book with, when it makes none. */
+  noBooks = 0;
+  logins = new Set(["u:p"]);
+  /** Paths in the home that something other than an address book has. */
+  taken = new Set<string>();
   calls: Array<{ method: string; path: string; headers: Record<string, string>; body: string }> = [];
   private etagSeq = 0;
 
@@ -54,7 +66,7 @@ class FakeDav {
   handle(method: string, url: string, headers: Record<string, string>, body: string): Response {
     const path = decodeURIComponent(new URL(url).pathname);
     this.calls.push({ method, path, headers, body });
-    if (headers["authorization"] !== "Basic " + Buffer.from("u:p").toString("base64")) {
+    if (!this.logins.has(Buffer.from(headers["authorization"]?.slice("Basic ".length) ?? "", "base64").toString())) {
       return new Response("nope", { status: 401 });
     }
     // Strict servers (Radicale) reject XML with a namespace-prefixed name
@@ -83,7 +95,14 @@ class FakeDav {
   }
 
   private bookResponse(href: string, b: Book): string {
-    const ctag = Array.from(b.resources.values()).map((r) => r.etag).join("");
+    if (b.bare) {
+      return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
+        <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+      </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop>
+        <D:displayname/><CS:getctag/><D:sync-token/>
+      </D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>`;
+    }
+    const ctag = b.frozen ?? Array.from(b.resources.values()).map((r) => r.etag).join("");
     return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>
       <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
       <D:displayname>${esc(b.displayName)}</D:displayname>
@@ -106,7 +125,7 @@ class FakeDav {
       </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`);
     }
     if (path === HOME) {
-      const self = `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      const self = `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>${this.defaultBook ? `<C:default-addressbook-URL><D:href>${this.defaultBook}</D:href></C:default-addressbook-URL>` : ""}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
       if (depth === "0") return this.ms(self);
       return this.ms(self + Array.from(this.books.entries()).map(([h, b]) => this.bookResponse(h, b)).join(""));
     }
@@ -177,7 +196,8 @@ class FakeDav {
   }
 
   private mkcol(path: string, body: string): Response {
-    if (this.books.has(path)) return new Response("exists", { status: 405 });
+    if (this.noBooks) return new Response("no", { status: this.noBooks });
+    if (this.books.has(path) || this.taken.has(path)) return new Response("exists", { status: 405 });
     if (!path.startsWith(HOME)) return new Response("conflict", { status: 409 });
     if (!/<C:addressbook\/>/.test(body)) return new Response("not an addressbook", { status: 403 });
     const name = /<D:displayname>([^<]*)<\/D:displayname>/.exec(body)?.[1] ?? "";
@@ -253,6 +273,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -317,6 +338,232 @@ describe("CardDAV request caching", () => {
     expect(dav.calls.filter((c) => c.method === "PROPFIND" && c.path === HOME).length).toBeGreaterThan(listsBefore);
     expect(bookId).toBeTruthy();
   });
+
+  /** What the server was asked for, by method and path. */
+  const asked = (method: string, path: string) => dav.calls.filter((c) => c.method === method && c.path === path).length;
+  const load = () => contactCardGet({ accountId: "7", ids: null }, ctx);
+  const card = (n: number) => ALICE.replace("alice-uid", `uid-${n}`).replace("FN:Alice", `FN:Alice ${n}`);
+  const names = async () => (await load()).list.map((c) => c.name?.full);
+
+  it("lists a book again only when the server names another version of it, however long a client takes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const [a, b] = [dav.addBook("a", "A", [["alice.vcf", ALICE]]), dav.addBook("b", "B", [["bob.vcf", card(2)]])];
+    await load();
+    for (let i = 0; i < 4; i++) {
+      vi.advanceTimersByTime(20_000);
+      await load();
+    }
+    expect([asked("PROPFIND", a), asked("PROPFIND", b), asked("REPORT", a), asked("REPORT", b)]).toEqual([1, 1, 1, 1]);
+    // Changed by another program.
+    dav.books.get(b)!.resources.set(`${b}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 2 Example", "Alice 3 Example"]);
+    expect([asked("PROPFIND", a), asked("PROPFIND", b)]).toEqual([1, 2]);
+  });
+
+  it("lists a book without a version again with each list of books", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.bare = true;
+    await load();
+    await load();
+    expect([asked("PROPFIND", href), asked("REPORT", href)]).toEqual([1, 1]);
+    dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 3 Example"]);
+  });
+
+  it("doesn't take a listing for newer than it is when the book changes while it is read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    const { handle } = dav;
+    // The new card comes right after the listing, before the cards are read.
+    dav.handle = (...args) => {
+      const res = handle.apply(dav, args);
+      if (args[0] === "PROPFIND" && args[1].endsWith(href)) dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: '"new"' });
+      return res;
+    };
+    expect(await names()).toEqual(["Alice Example"]);
+    vi.advanceTimersByTime(20_000);
+    expect(await names()).toEqual(["Alice Example", "Alice 3 Example"]);
+  });
+
+  it("asks the server once for what a client asks for twice at the same time", async () => {
+    const href = dav.addBook("a", "A", Array.from({ length: 120 }, (_, i) => [`${i}.vcf`, card(i)]));
+    const [first, second] = await Promise.all([load(), load()]);
+    expect(first.list).toHaveLength(120);
+    expect(second.list.map((c) => c.uid).sort()).toEqual(first.list.map((c) => c.uid).sort());
+    expect([asked("PROPFIND", HOME), asked("PROPFIND", href), asked("REPORT", href)]).toEqual([1, 1, 3]);
+    // Not when a card was saved in between.
+    const reading = load();
+    await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+    expect(await names()).toContain("Bob");
+    await reading;
+  });
+
+  /** Holds the answer to the next request like this one, as the server had it when it was asked, until `go` is called. */
+  function hold(method: string, path: string): { go: () => void; asked: Promise<void> } {
+    let go!: () => void;
+    let isAsked!: () => void;
+    const released = new Promise<void>((r) => (go = r));
+    const asked = new Promise<void>((r) => (isAsked = r));
+    const { handle } = dav;
+    dav.handle = ((...args: Parameters<FakeDav["handle"]>) => {
+      const res = handle.apply(dav, args);
+      if (args[0] !== method || !args[1].endsWith(path)) return res;
+      dav.handle = handle;
+      isAsked();
+      return released.then(() => res);
+    }) as never;
+    return { go, asked };
+  }
+  const as = (username: string, password: string, host = "dav.test"): ContactCtx =>
+    ({ account: { id: 7, username }, provider: { ...provider, carddav: { ...provider.carddav!, host } }, creds: { mech: "PLAIN", username, password } }) as ContactCtx;
+
+  it.each([
+    ["password", as("u", "p2")],
+    ["user", as("v", "p")],
+    ["server", as("u", "p", "dav2.test")],
+  ])("shares no answer with another %s", async (_what, other) => {
+    dav.logins = new Set(["u:p", "u:p2", "v:p"]);
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    await Promise.all([load(), contactCardGet({ accountId: "7", ids: null }, other)]);
+    expect([asked("PROPFIND", HOME), asked("PROPFIND", href), asked("REPORT", href)]).toEqual([2, 2, 2]);
+    resetCardDavCaches();
+    dav.logins = new Set(["u:p"]);
+    const [right, wrong] = await Promise.allSettled([load(), contactCardGet({ accountId: "7", ids: null }, as("u", "wrong"))]);
+    expect([right.status, wrong.status]).toEqual(["fulfilled", "rejected"]);
+  });
+
+  it.each(["PROPFIND", "REPORT"])("gives nobody what was asked for before a card was saved (%s)", async (method) => {
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.frozen = "1";
+    const { cardIds } = await ids();
+    resetCardDavCaches();
+    const held = hold(method, href);
+    const early = load();
+    await held.asked;
+    await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } }, update: { [cardIds[0]!]: { "name/full": "Alice Changed" } } }, ctx);
+    // Both while the first is still on its way, and once it is there.
+    expect((await names()).sort()).toEqual(["Alice Changed", "Bob"]);
+    held.go();
+    await early;
+    expect((await names()).sort()).toEqual(["Alice Changed", "Bob"]);
+  });
+
+  it("doesn't keep a list of books or cards that a write overtook", async () => {
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    for (const path of [HOME, href]) {
+      resetCardDavCaches();
+      dav.books.get(href)!.frozen = "1";
+      const held = hold("PROPFIND", path);
+      const early = load();
+      await held.asked;
+      const file = `${path.length}.vcf`;
+      await new CardDavClient({ host: "dav.test", port: 443, secure: true, basePath: "/", creds: ctx.creds }).putResource(href + file, card(path.length));
+      held.go();
+      await early;
+      const before = asked("PROPFIND", path);
+      expect(await names()).toContain(`Alice ${path.length} Example`);
+      expect(asked("PROPFIND", path)).toBe(before + 1);
+    }
+  });
+
+  it("knows a listing by the version from before it, also when the books are listed meanwhile", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    const client = new CardDavClient({ host: "dav.test", port: 443, secure: true, basePath: "/", creds: ctx.creds });
+    await client.listAddressBooks();
+    const held = hold("PROPFIND", href);
+    const early = client.listResources(href);
+    await held.asked;
+    dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(20_000);
+    await client.listAddressBooks();
+    held.go();
+    expect(await early).toHaveLength(1);
+    expect(await client.listResources(href)).toHaveLength(2);
+  });
+
+  it("lists a book again after two minutes when its version never moves", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.frozen = "1";
+    await load();
+    dav.books.get(href)!.resources.set(`${href}new.vcf`, { data: card(3), etag: dav.nextEtag() });
+    vi.advanceTimersByTime(119_000);
+    expect(await names()).toHaveLength(1);
+    vi.advanceTimersByTime(2_000);
+    expect(await names()).toHaveLength(2);
+  });
+
+  it("gives another state than before #157, when cards came in another form", async () => {
+    const href = dav.addBook("a", "A", [["alice.vcf", ALICE]]);
+    const ctag = `"${dav.books.get(href)!.resources.get(`${href}alice.vcf`)!.etag}"`;
+    const before = createHash("sha1").update(`${href}\0${ctag}\0`).digest("base64url").slice(0, 16);
+    const { state } = await load();
+    expect(state).not.toBe(before);
+    expect(state).toBe(createHash("sha1").update(`2\0${href}\0${ctag}\0`).digest("base64url").slice(0, 16));
+  });
+
+  it("keeps cards by their size, not their number, the ones read last", () => {
+    const { maxChars } = vcardCacheLimits;
+    const kept = (n: number) => cachedBody(`k${n}`);
+    for (let n = 0; n < 6000; n++) rememberVCard(`k${n}`, "Zoë Žižek");
+    expect([kept(0), kept(5999)]).toEqual(["Zoë Žižek", "Zoë Žižek"]);
+    vcardCacheLimits.maxChars = 100_000;
+    try {
+      for (let n = 6000; n < 6005; n++) rememberVCard(`k${n}`, "x".repeat(30_000));
+    } finally {
+      vcardCacheLimits.maxChars = maxChars;
+    }
+    expect([5999, 6000, 6001, 6002, 6003, 6004].map((n) => kept(n)?.length)).toEqual([undefined, undefined, undefined, 30_000, 30_000, 30_000]);
+  });
+
+  it("reads a card back as it was just saved, created or deleted", async () => {
+    dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+    const [alice] = (await contactCardGet({ accountId: "7", ids: null }, ctx)).list;
+    const rename = (full: string) => contactCardSet({ accountId: "7", update: { [alice!.id]: { "name/full": full } } }, ctx);
+
+    expect((await rename("Alice One")).notUpdated).toBeNull();
+    const back = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    expect(back.list.map((c) => c.name?.full)).toEqual(["Alice One"]);
+    expect((await rename("Alice Two")).notUpdated).toBeNull();
+
+    const made = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } }, destroy: [alice!.id] }, ctx);
+    expect((await contactCardQuery({ accountId: "7" }, ctx)).ids).toEqual([made.created!["c"]!.id]);
+  });
+
+  it("names a book by its folder and notices changes when the server offers neither name nor ctag", async () => {
+    const href = dav.addBook("synced", "", [["alice.vcf", ALICE]]);
+    dav.books.get(href)!.bare = true;
+    const first = await addressBookGet({ accountId: "7", ids: null }, ctx);
+    expect(first.list.map((b) => b.name)).toEqual(["synced"]);
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).toBe(first.state);
+    dav.books.get(href)!.resources.get(href + "alice.vcf")!.etag = dav.nextEtag();
+    resetCardDavCaches();
+    expect((await addressBookGet({ accountId: "7", ids: null }, ctx)).state).not.toBe(first.state);
+  });
+
+  it("answers a change made elsewhere together with the state that has it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const href = dav.addBook("default", "Default", [["alice.vcf", ALICE]]);
+      const { state } = await addressBookGet({ accountId: "7", ids: null }, ctx);
+      vi.advanceTimersByTime(10_000);
+      await contactCardGet({ accountId: "7", ids: null }, ctx);
+      const card = dav.books.get(href)!.resources.get(href + "alice.vcf")!;
+      card.data = card.data.replace("Alice Example", "Alice Elsewhere");
+      card.etag = dav.nextEtag();
+      vi.advanceTimersByTime(6_000);
+      const got = await contactCardGet({ accountId: "7", ids: null }, ctx);
+      expect(got.state).not.toBe(state);
+      expect(got.list[0]!.name?.full).toBe("Alice Elsewhere");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
@@ -324,6 +571,48 @@ async function ids(): Promise<{ bookId: string; cardIds: string[] }> {
   const q = await contactCardQuery({ accountId: "7" }, ctx);
   return { bookId: books.list[0]!.id, cardIds: q.ids };
 }
+
+// -- ContactCard/query ----------------------------------------------------------
+
+describe("ContactCard/query", () => {
+  const vcard = (uid: string, ...lines: string[]) =>
+    ["BEGIN:VCARD", "VERSION:4.0", `UID:${uid}`, ...lines, "END:VCARD", ""].join("\r\n");
+
+  it("finds cards by uid, text and address book, and pages by anchor", async () => {
+    dav.addBook("personal", "Personal", [
+      ["1.vcf", vcard("u1", "FN:Anna Berg", "EMAIL:anna@example.test")],
+      ["2.vcf", vcard("u2", "FN:Bernd Tal", "TEL:+49 30 88-44", "NOTE:Met Anna")],
+    ]);
+    const work = dav.addBook("work", "Work", [["3.vcf", vcard("u3", "FN:Carl Tal", "ORG:Berg GmbH")]]);
+    const workId = Buffer.from(work).toString("base64url");
+    const uids = async (filter: Record<string, unknown> | null) => {
+      const { ids: found, total } = await contactCardQuery({ accountId: "7", filter }, ctx);
+      expect(total).toBe(found.length);
+      return (await contactCardGet({ accountId: "7", ids: found }, ctx)).list.map((c) => c.uid);
+    };
+
+    expect(await uids(null)).toEqual(["u1", "u2", "u3"]);
+    expect(await uids({ uid: "u2" })).toEqual(["u2"]);
+    expect(await uids({ uid: "new" })).toEqual([]);
+    expect(await uids({ text: "BERG" })).toEqual(["u1", "u3"]);
+    expect(await uids({ name: "anna" })).toEqual(["u1"]);
+    expect(await uids({ phone: "308844" })).toEqual(["u2"]);
+    expect(await uids({ inAddressBook: workId })).toEqual(["u3"]);
+    expect(await uids({ operator: "AND", conditions: [{ text: "tal" }, { text: "anna" }] })).toEqual(["u2"]);
+    expect(await uids({ operator: "OR", conditions: [{ uid: "u1" }, { inAddressBook: workId }] })).toEqual(["u1", "u3"]);
+    expect(await uids({ operator: "NOT", conditions: [{ inAddressBook: workId, text: "berg" }] })).toEqual(["u1", "u2"]);
+
+    // The page after a card, as a client reads a long list.
+    const all = (await contactCardQuery({ accountId: "7" }, ctx)).ids;
+    expect(await contactCardQuery({ accountId: "7", anchor: all[0]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 1, total: 3, ids: [all[1]] });
+    expect(await contactCardQuery({ accountId: "7", anchor: all[2]!, anchorOffset: 1, limit: 1 }, ctx)).toMatchObject({ position: 3, ids: [] });
+    await expect(contactCardQuery({ accountId: "7", anchor: "gone" }, ctx)).rejects.toMatchObject({ type: "anchorNotFound" });
+
+    await expect(contactCardQuery({ accountId: "7", filter: { updatedAfter: "2026-01-01T00:00:00Z" } }, ctx)).rejects.toMatchObject({
+      type: "unsupportedFilter",
+    });
+  });
+});
 
 // -- ContactCard/set ------------------------------------------------------------
 
@@ -445,6 +734,73 @@ describe("ContactCard/set", () => {
     expect(put.body.match(/^FN:/gm)).toHaveLength(1);
   });
 
+  const MOVER = ["BEGIN:VCARD", "VERSION:4.0", "UID:m", "FN:Mo", "N:Mo;;;;", 'ADR;TYPE=home;LABEL="Altweg 1, Berlin":;;Altweg 1;Berlin;;10115;Germany', 'TEL;TYPE="voice,home":+49 30 1', "END:VCARD", ""].join("\r\n");
+  const NEW_PLACE = [{ kind: "name", value: "Neuweg" }, { kind: "number", value: "2" }, { kind: "locality", value: "Bonn" }, { kind: "country", value: "Germany" }];
+  it.each<[string, (a: Record<string, unknown>) => Record<string, unknown>, string]>([
+    ["the components", () => ({ "addresses/a1/components": NEW_PLACE }), "ADR;TYPE=home:;;Neuweg 2;Bonn;;;Germany"],
+    ["the address as it was read, with other components", (a) => ({ addresses: { a1: { ...a, components: NEW_PLACE } } }), "ADR;TYPE=home:;;Neuweg 2;Bonn;;;Germany"],
+    ["something else of it", () => ({ "addresses/a1/contexts": { work: true } }), "ADR;TYPE=work;LABEL=\"Altweg 1, Berlin\":;;Altweg 1;Berlin;;10115;Germany"],
+    ["the address without its plain fields, as webmails do for one nobody touched", ({ components, full, contexts }) => ({ addresses: { a1: { components, full, contexts } } }), "ADR;TYPE=home;LABEL=\"Altweg 1, Berlin\":;;Altweg 1;Berlin;;10115;Germany"],
+    ["that a plain field goes", () => ({ "addresses/a1/postcode": null }), "ADR;TYPE=home:;;Altweg 1;Berlin;;;Germany"],
+    ["the address with one plain field less", ({ postcode: _gone, ...a }) => ({ addresses: { a1: a } }), "ADR;TYPE=home:;;Altweg 1;Berlin;;;Germany"],
+    ["a plain field", () => ({ "addresses/a1/street": "Neuweg 2" }), "ADR;TYPE=home:;;Neuweg 2;Berlin;;10115;Germany"],
+  ])("changes an address when a client sends %s", async (_what, patch, line) => {
+    dav.addBook("personal", "Personal", [["mo.vcf", MOVER]]);
+    const { list } = await contactCardGet({ accountId: "7", ids: null }, ctx);
+    const res = await contactCardSet({ accountId: "7", update: { [list[0]!.id]: patch(list[0]!.addresses!.a1!) } }, ctx);
+    expect(res.notUpdated).toBeNull();
+    expect(dav.calls.find((c) => c.method === "PUT")!.body.replace(/\r\n /g, "")).toContain(`${line}\r\n`);
+  });
+
+  it("removes the only plain field an address has", async () => {
+    dav.addBook("personal", "Personal", [["mo.vcf", MOVER.replace(/ADR.*/, "ADR:PO 1;;;Berlin;;;")]]);
+    const { cardIds } = await ids();
+    await contactCardSet({ accountId: "7", update: { [cardIds[0]!]: { "addresses/a1/locality": null } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain("ADR:PO 1;;;;;;\r\n");
+  });
+
+  // What clients were given before #157, or make of it.
+  it.each<[unknown, string]>([
+    ["1604-02-29", "BDAY;X-APPLE-OMIT-YEAR=1604;VALUE=date:1604-02-29"],
+    ["1604-02-28", "BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    [{ "@type": "PartialDate", year: 1604, month: 2, day: 28 }, "BDAY;X-APPLE-OMIT-YEAR=1604:1604-02-28"],
+    [{ "@type": "PartialDate", year: 1984, month: 2, day: 29 }, "BDAY:19840229"],
+  ])("makes no birth year of the one an iPhone's card leaves out, when a client sends %j", async (date, line) => {
+    dav.addBook("personal", "Personal", [["mo.vcf", ALICE.replace("VERSION:4.0", "VERSION:3.0").replace("X-CUSTOM", "BDAY;X-APPLE-OMIT-YEAR=1604;VALUE=date:1604-02-29\r\nX-CUSTOM")]]);
+    const { cardIds } = await ids();
+    await contactCardSet({ accountId: "7", update: { [cardIds[0]!]: { "anniversaries/b1/date": date } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain(`${line}\r\n`);
+  });
+
+  it("takes the components of a new address before its plain fields, and those where it has no component", async () => {
+    dav.addBook("personal", "Personal");
+    await contactCardSet({ accountId: "7", create: { c: { name: { full: "Mo" }, addresses: { a: { street: "Altweg 1", postcode: "53111", components: NEW_PLACE } } } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain("ADR:;;Neuweg 2;Bonn;;53111;Germany");
+  });
+
+  it("keeps the types of a changed number that another program wrote in one pair of quotes", async () => {
+    dav.addBook("personal", "Personal", [["mo.vcf", MOVER]]);
+    const { cardIds } = await ids();
+    await contactCardSet({ accountId: "7", update: { [cardIds[0]!]: { "phones/p1/number": "+49 30 2" } } }, ctx);
+    expect(dav.calls.find((c) => c.method === "PUT")!.body).toContain("TEL;TYPE=home,voice:+49 30 2");
+  });
+
+  it("names the properties it can't store and leaves the card as it was", async () => {
+    dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+    const { cardIds } = await ids();
+    const res = await contactCardSet(
+      {
+        accountId: "7",
+        create: { c: { name: { full: "Bob" }, version: "1.0", language: null, localizations: { de: {} }, media: { p: { kind: "photo", blobId: "b1" } } } },
+        update: { [cardIds[0]!]: { "name/full": "Al", "vendor.example:x": 1 } },
+      },
+      ctx,
+    );
+    expect(res.notCreated?.["c"]).toMatchObject({ type: "invalidProperties", properties: ["localizations", "media"] });
+    expect(res.notUpdated?.[cardIds[0]!]).toMatchObject({ type: "invalidProperties", properties: ["vendor.example:x"] });
+    expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
   it("removes a sub-property when patched with null", async () => {
     dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
     const { cardIds } = await ids();
@@ -563,6 +919,15 @@ describe("AddressBook/set", () => {
     expect(pp.body).toContain("<D:displayname>Renamed</D:displayname>");
   });
 
+  it("refuses to make another book the default, and accepts the one that is", async () => {
+    const first = Buffer.from(dav.addBook("personal", "Personal")).toString("base64url");
+    const second = Buffer.from(dav.addBook("work", "Work")).toString("base64url");
+    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: second }, ctx)).rejects.toMatchObject({
+      type: "invalidArguments",
+    });
+    await expect(addressBookSet({ accountId: "7", onSuccessSetIsDefault: first }, ctx)).resolves.toMatchObject({ notUpdated: null });
+  });
+
   it("rejects unsupported properties and empty names", async () => {
     const href = dav.addBook("personal", "Personal");
     const id = Buffer.from(href).toString("base64url");
@@ -589,6 +954,96 @@ describe("AddressBook/set", () => {
     const ok = await addressBookSet({ accountId: "7", destroy: [id], onDestroyRemoveContents: true }, ctx);
     expect(ok.destroyed).toEqual([id]);
     expect(dav.books.has(href)).toBe(false);
+  });
+});
+
+describe("the webmail's book of trusted senders", () => {
+  const NEW = { accountId: "7", create: { c: { name: { full: "Bob" } } } };
+  const books = async () => (await addressBookGet({ accountId: "7", ids: null }, ctx)).list.map((b) => [b.name, b.isDefault]);
+  const putIn = () => dav.calls.filter((c) => c.method === "PUT").map((c) => c.path.slice(0, c.path.lastIndexOf("/") + 1));
+
+  it.each([
+    ["first", ["Trusted Senders", "Contacts", "Family"]],
+    ["last", ["Contacts", "Family", "Trusted Senders"]],
+  ])("is not the default when the server lists it %s", async (_where, names) => {
+    for (const name of names) dav.addBook(name.toLowerCase().replace(" ", "-"), name);
+    expect(await books()).toEqual(names.map((n) => [n, n === "Contacts"]));
+    expect((await contactCardSet(NEW, ctx)).notCreated).toBeNull();
+    expect(putIn()).toEqual([`${HOME}contacts/`]);
+  });
+
+  it("leaves the default to the book the server names, when that one can be written to", async () => {
+    dav.addBook("contacts", "Contacts");
+    dav.defaultBook = dav.addBook("family", "Family");
+    expect(await books()).toEqual([["Contacts", false], ["Family", true]]);
+    resetCardDavCaches();
+    dav.books.get(dav.defaultBook)!.privileges = ["read"];
+    expect(await books()).toEqual([["Contacts", true], ["Family", false]]);
+  });
+
+  it("gets a book for contacts beside it when it is the only one", async () => {
+    const trusted = dav.addBook("trusted-senders", "Trusted Senders");
+    expect(await books()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    await contactCardSet(NEW, ctx);
+    // A trusted sender names the book and stays in it.
+    await contactCardSet({ accountId: "7", create: { t: { name: { full: "T" }, addressBookIds: { [Buffer.from(trusted).toString("base64url")]: true } } } }, ctx);
+    expect(putIn()).toEqual([`${HOME}contacts/`, trusted]);
+  });
+
+  it("gets that book from a new contact too, and once for requests that come in at once", async () => {
+    dav.addBook("trusted-senders", "Trusted Senders");
+    const [card, list, other] = await Promise.all([contactCardSet(NEW, ctx), books(), books()]);
+    expect(card.notCreated).toBeNull();
+    expect(putIn()).toEqual([`${HOME}contacts/`]);
+    for (const l of [list, other]) expect(l).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    expect(dav.calls.filter((c) => c.method === "MKCOL")).toHaveLength(1);
+  });
+
+  it("gets that book beside one that can only be read", async () => {
+    dav.books.get(dav.addBook("company", "Company"))!.privileges = ["read"];
+    dav.addBook("trusted-senders", "Trusted Senders");
+    expect(await books()).toEqual([["Company", false], ["Trusted Senders", false], ["Contacts", true]]);
+  });
+
+  it.each([
+    ["it is at contacts/ itself", "contacts", []],
+    ["a calendar has contacts/", "trusted-senders", [`${HOME}contacts/`]],
+  ])("gets that book at a free path when %s", async (_why, slug, taken) => {
+    dav.addBook(slug, "Trusted Senders");
+    dav.taken = new Set(taken);
+    expect(await books()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    expect([...dav.books.keys()]).toEqual([`${HOME}${slug}/`, `${HOME}contacts-2/`]);
+  });
+
+  it.each([
+    ["refuses another book", 71, 61, () => { dav.noBooks = 403; }],
+    ["has no free path for one", 72, 61, () => { dav.taken = new Set(["contacts/", "contacts-2/", "contacts-3/"].map((p) => HOME + p)); }],
+    ["is out of order", 73, 2, () => { dav.noBooks = 503; }],
+  ])("stays the default where the server %s, which is asked again later (%i: after %i minutes)", async (_what, id, minutes, prepare) => {
+    // An account of its own: the answer is remembered.
+    const own: ContactCtx = { ...ctx, account: { id, username: "u" } as AccountRow };
+    const list = async () => (await addressBookGet({ accountId: String(id), ids: null }, own)).list.map((b) => [b.name, b.isDefault]);
+    const asked = () => dav.calls.filter((c) => c.method === "MKCOL").length;
+    const trusted = dav.addBook("trusted-senders", "Trusted Senders");
+    prepare();
+    expect(await list()).toEqual([["Trusted Senders", true]]);
+    const once = asked();
+    expect(once).toBeGreaterThan(0);
+    const res = await contactCardSet({ accountId: String(id), create: { a: { name: { full: "A" } }, b: { name: { full: "B" } } } }, own);
+    expect(res.notCreated).toBeNull();
+    expect(putIn()).toEqual([trusted, trusted]);
+    expect(await list()).toEqual([["Trusted Senders", true]]);
+    expect(asked()).toBe(once);
+
+    const later = Date.now() + minutes * 60 * 1000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    dav.noBooks = 0;
+    dav.taken = new Set();
+    try {
+      expect(await list()).toEqual([["Trusted Senders", false], ["Contacts", true]]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

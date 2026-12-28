@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveProvider, type ProviderService } from "../auth/providers.js";
 import { mustSignInAgain } from "../auth/storedLogin.js";
-import type { AppConfig, ProviderConfig } from "../util/config.js";
+import { INVITATION_SENDERS, type AppConfig, type ProviderConfig } from "../util/config.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 import { text, type Params } from "./messages.js";
@@ -135,6 +135,8 @@ export class AdminService {
       servers: { ...this.source(), count: Object.keys(this.cfg.providers).length },
       publicUrl:
         this.cfg.publicUrlSet === false ? { value: null, source: "request" } : { value: this.cfg.publicUrl, source: "environment" },
+      // A server on "auto" comes without the setting, so this is how a program knows that there is one.
+      invitationSenders: INVITATION_SENDERS,
     };
   }
 
@@ -198,9 +200,13 @@ export class AdminService {
   async replace(id: string, raw: unknown): Promise<MailServer & { signedOut: number }> {
     this.saved(id);
     const server = await this.checked(raw);
+    // A program that doesn't know the setting leaves it out, and mustn't reset it that way.
+    const saysWho = !server.caldav || "invitations" in (raw as { caldav: object }).caldav;
     const signedOut = this.save((servers) => {
       if (!Object.hasOwn(servers, id)) throw new ApiError(404, "not_found");
       this.assertFree(server, servers, id);
+      const before = fromProvider(id, servers[id]!, []).caldav;
+      if (!saysWho && before?.invitations && before.host === server.caldav!.host) server.caldav!.invitations = before.invitations;
       return { ...servers, [id]: toProvider(server) };
     }).get(id);
     log.info({ server: id, signedOut: signedOut ?? 0 }, "mail server changed");

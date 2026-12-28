@@ -98,6 +98,12 @@ function patched(cur: VacationProps, patch: Partial<VacationProps>): VacationPro
   return next;
 }
 
+/** Refuses a value of the wrong type, before anything is made of it. */
+function checkTypes(patch: Partial<VacationProps>): void {
+  const wrong = PATCHABLE.filter((key) => patch[key] != null && typeof patch[key] !== (key === "isEnabled" ? "boolean" : "string"));
+  if (wrong.length) throw new JmapError("invalidProperties", `not of the right type: ${wrong.join(", ")}`, { properties: wrong });
+}
+
 const BLANK: VacationProps = { isEnabled: false, fromDate: null, toDate: null, subject: null, textBody: null, htmlBody: null };
 
 export async function vacationSet(
@@ -126,6 +132,7 @@ export async function vacationSet(
       ? { accountId: args.accountId, oldState, newState: oldState, updated: null, notUpdated: { ...notFound, singleton: e.toMethodError() } }
       : null;
   try {
+    checkTypes(patch);
     generateScript(patched(BLANK, patch));
   } catch (e) {
     const answer = refused(e);

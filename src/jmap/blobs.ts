@@ -9,7 +9,9 @@ import type { ImapPool } from "../imap/pool.js";
 import { decodeBlobId, decodeEmailId } from "../mapping/ids.js";
 import { currentEmailId } from "./movedEmails.js";
 import type { AccountRow, Store } from "../state/store.js";
+import { inTurn } from "../util/slices.js";
 import { log } from "../util/log.js";
+import { JmapError } from "./errors.js";
 
 // Blob cache bounds, shared with the download route and set from the config
 // at start (BLOB_CACHE_*). The total cap keeps the database file bounded; the
@@ -38,6 +40,37 @@ export function blobCacheLimits(): BlobCacheLimits {
   return limits;
 }
 
+/** The mail a blobId is of, and the folder it is in. */
+function locate(blobId: string, ctx: { account: AccountRow; store: Store }) {
+  let part: { emailId: string; partId: string | null };
+  let email: { mailboxIdx: number; uidvalidity: number; uid: number };
+  try {
+    part = decodeBlobId(blobId);
+    email = decodeEmailId(currentEmailId(ctx.store, ctx.account.id, part.emailId));
+  } catch {
+    return null;
+  }
+  const mbox = ctx.store
+    .prep(`SELECT id,name FROM mailbox WHERE id = ? AND account_id = ?`)
+    .get(email.mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
+  return mbox ? { part, email, mbox } : null;
+}
+
+/** These header fields of the mail a part belongs to, as its lines were and in their order; null when the mail is no longer there. */
+export async function mailHeadersOf(blobId: string, names: string[], ctx: { account: AccountRow; store: Store; pool: ImapPool }): Promise<Buffer | null> {
+  const at = locate(blobId, ctx);
+  if (!at) return null;
+  return ctx.pool.withConnection(ctx.account, "interactive", (client) =>
+    withMailbox(client, at.mbox.name, async () => {
+      if (!isFolderOf(client, at.email.uidvalidity)) return null;
+      const msg = await client.fetchOne(`${at.email.uid}`, { uid: true, headers: names }, { uid: true });
+      if (!msg) return null;
+      if (!msg.headers) throw new JmapError("serverUnavailable", "the mail server didn't hand out the header of this mail; try again later");
+      return msg.headers;
+    }),
+  );
+}
+
 /**
  * With `limit`, a mail part longer than that is not fetched whole: the read
  * stops one byte past it, so the caller sees a body over the limit and must
@@ -53,18 +86,9 @@ export async function readBlob(
   const cached = ctx.store.getCachedBlob(blobId, ctx.account.id);
   if (cached) return { body: cached.body, ctype: cached.ctype ?? "application/octet-stream" };
 
-  let part: { emailId: string; partId: string | null };
-  let email: { mailboxIdx: number; uidvalidity: number; uid: number };
-  try {
-    part = decodeBlobId(blobId);
-    email = decodeEmailId(currentEmailId(ctx.store, ctx.account.id, part.emailId));
-  } catch {
-    return null;
-  }
-  const mbox = ctx.store
-    .prep(`SELECT id,name FROM mailbox WHERE id = ? AND account_id = ?`)
-    .get(email.mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
-  if (!mbox) return null;
+  const at = locate(blobId, ctx);
+  if (!at) return null;
+  const { part, email, mbox } = at;
 
   const fetch = (client: ImapFlow) =>
     withMailbox(client, mbox.name, async () => {
@@ -97,7 +121,10 @@ export async function readBlob(
       ? await fetch(ctx.client)
       : null;
   // A read cut off at the limit holds only the start of the part.
-  if (blob && (limit === undefined || blob.body.length <= limit)) keepBlob(blobId, blob, ctx);
+  if (blob && (limit === undefined || blob.body.length <= limit)) {
+    // Writing a large part holds everybody up: of several that come in at once each gets a turn.
+    await inTurn(() => keepBlob(blobId, blob, ctx));
+  }
   return blob;
 }
 

@@ -140,7 +140,7 @@ export function registerGmailBackend<L extends FastifyBaseLogger>(
   );
   const authenticated = new WeakMap<
     object,
-    { email: string; mail: GmailMail; uploadType?: string }
+    { email: string; mail: GmailMail; uploadType?: string; stillSignedIn?: () => boolean }
   >();
   app.addHook("onRequest", async (req, reply) => {
     // The route the router matched, not the raw request line: the router
@@ -189,7 +189,9 @@ export function registerGmailBackend<L extends FastifyBaseLogger>(
         .send({ error: "unauthorized" });
     }
     const mail = account(email);
-    authenticated.set(req, { email, mail });
+    // A bridge password is covered by the time it was issued (GmailPush).
+    const stillSignedIn = signedIn ? () => store.authenticateToken(password) === email : undefined;
+    authenticated.set(req, { email, mail, ...(stillSignedIn ? { stillSignedIn } : {}) });
     reply.header("Cache-Control", "no-store");
     if (path.startsWith("/jmap/upload/")) {
       if (!(await mail.canCompose()))
@@ -310,6 +312,7 @@ export function registerGmailBackend<L extends FastifyBaseLogger>(
           types,
           closeAfter: q.closeafter === "state",
           pingSec,
+          ...(selected.stillSignedIn ? { stillSignedIn: selected.stillSignedIn } : {}),
         },
       );
       return;

@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
   REFRESH_MS,
   RETRY_MS,
+  forgetSieveCapabilities,
+  keepSieveCapabilitiesIn,
   knownSieveCapabilities,
   resetSieveCapabilityCache,
   sieveCapabilities,
@@ -107,6 +109,38 @@ describe("sieveCapabilities", () => {
     expect(await sieveCapabilities(provider(silent.port), 50)).toBeNull();
     expect(performance.now() - started).toBeLessThan(1000);
     expect(silent.connections()).toBe(1);
+  });
+
+  it("has every session wait that comes while the first answer is on its way", async () => {
+    const slow = await server((sock) => void setTimeout(() => sock.end('"IMPLEMENTATION" "Slow"\r\n"SIEVE" "fileinto"\r\nOK\r\n'), 100));
+    const all = await Promise.all([1, 2, 3].map(() => sieveCapabilities(provider(slow.port))));
+    expect(all.map((c) => c?.implementation)).toEqual(["Slow", "Slow", "Slow"]);
+    expect(slow.connections()).toBe(1);
+  });
+
+  it("goes on with the answer from before a restart until the server gives a new one", async () => {
+    const meta = new Map<string, string>();
+    const store = { meta: (k: string) => meta.get(k), setMeta: (k: string, v: string) => void meta.set(k, v) };
+    const restart = () => (resetSieveCapabilityCache(), keepSieveCapabilitiesIn(store));
+    let up = true;
+    const port = (await server((sock) => sock.end(up ? '"IMPLEMENTATION" "Here"\r\n"SIEVE" "fileinto"\r\nOK\r\n' : 'BYE "down"\r\n'))).port;
+    try {
+      restart();
+      await sieveCapabilities(provider(port));
+      up = false;
+      restart();
+      expect(knownSieveCapabilities(provider(port))?.implementation).toBe("Here");
+      expect((await sieveCapabilities(provider(port)))?.implementation).toBe("Here");
+      restart();
+      advance(8 * 24 * 3_600_000);
+      expect(await sieveCapabilities(provider(port))).toBeNull();
+      vi.restoreAllMocks();
+      restart();
+      forgetSieveCapabilities(provider(port));
+      expect(knownSieveCapabilities(provider(port))).toBeNull();
+    } finally {
+      keepSieveCapabilitiesIn(null);
+    }
   });
 
   it("gives the capabilities to a later session once a retry succeeds", async () => {

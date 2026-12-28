@@ -8,7 +8,9 @@ import {
   splitProp,
   currentUserPrivileges,
   canWriteContent,
+  leafName,
 } from "../../src/carddav/client.js";
+import { unmanagedLines } from "../../src/carddav/vcard.js";
 
 const MULTISTATUS = `<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">
@@ -81,6 +83,11 @@ describe("CardDAV XML helpers", () => {
     expect(splitProp("http://calendarserver.org/ns/ getctag")).toEqual(["http://calendarserver.org/ns/", "getctag"]);
   });
 
+  it("names a collection by its folder, also when that is no valid encoding", () => {
+    expect(leafName("/dav/u/My%20cards/")).toBe("My cards");
+    expect(leafName("/dav/u/100%-synced/")).toBe("100%-synced");
+  });
+
   it("decodes XML entities and CDATA in element text", () => {
     const xml = `<x:r xmlns:x="DAV:"><x:href>/a/b%20c</x:href><x:n>A &amp; B</x:n><x:m><![CDATA[raw <bytes>]]></x:m></x:r>`;
     expect(textOf(xml, "n")).toBe("A & B");
@@ -142,5 +149,35 @@ describe("current-user-privilege-set", () => {
     expect(canWriteContent(["read", "write"])).toBe(true);
     expect(canWriteContent(["all"])).toBe(true);
     expect(canWriteContent(null)).toBe(true);
+  });
+});
+
+describe("answers full of tags that are never closed", () => {
+  it.each(["<response>", "<response ", "<href>", "<sync-token>", "<privilege", "<resourcetype>", "<![CDATA["])("reads %s repeated without a pause", (tag) => {
+    const xml = tag.repeat(200_000);
+    const start = performance.now();
+    expect(splitResponses(xml)).toEqual([]);
+    expect(extractHref(xml)).toBeNull();
+    expect(textOf(xml, "sync-token")).toBeNull();
+    expect(pickHref(xml, "current-user-principal")).toBeNull();
+    expect(hasResourceType(xml, "addressbook")).toBe(false);
+    expect(currentUserPrivileges(`<p:current-user-privilege-set>${xml}</p:current-user-privilege-set>`)).toBeNull();
+    expect(textOf(`<displayname>${xml}</displayname>`, "displayname")).toBe(tag === "<![CDATA[" ? xml : xml.trim());
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it("reads privileges, paths and contact lines that never end as they should without a pause", () => {
+    const start = performance.now();
+    for (const [tag, end] of [["<privilege ", ">"], ["<privilege>", ""], ["<privilege><", ">"]]) {
+      expect(currentUserPrivileges(`<current-user-privilege-set>${tag!.repeat(200_000)}${end}</current-user-privilege-set>`)).toBeNull();
+    }
+    expect(leafName("/".repeat(500_000) + "a")).toBe("a");
+    expect(unmanagedLines(`BEGIN:VCARD\r\nX-A:${" ".repeat(500_000)}b\r\nEND:VCARD`)).toHaveLength(1);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it("passes over an unclosed element to an empty one, and over an empty one to one with an address", () => {
+    expect(textOf("<a><b>x<b/>", "b")).toBe("");
+    expect(pickHref("<c-h/><c-h>\n </c-h><c-h><href>/x/</href></c-h>", "c-h")).toBe("/x/");
   });
 });

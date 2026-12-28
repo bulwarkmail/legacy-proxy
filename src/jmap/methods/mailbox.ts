@@ -45,7 +45,9 @@ export interface MailboxJson {
 // projected JSON keyed by account + mailbox-state counter:
 //   - mutations bump the `mailbox` state, so the next call misses naturally.
 //   - a hard TTL guards against any state drift from outside the proxy
-//     (NEW MAIL arriving server-side, another client moving a message).
+//     (NEW MAIL arriving server-side, another client moving a message). The
+//     LIST after it moves the states when it finds such a change, and while a
+//     client has an event stream open, push/idle.ts asks for it in time.
 // Memory cost is tiny (one MailboxJson array per account); reset on logout
 // is implicit because `cache` is process-local.
 interface ListCacheEntry {
@@ -78,6 +80,39 @@ const liveStatus = new Map<number, Map<string, LiveMailboxStatus>>();
 
 export function liveMailboxStatus(accountId: number, path: string): LiveMailboxStatus | undefined {
   return liveStatus.get(accountId)?.get(path);
+}
+
+// What the proxy itself changed in a folder since the last LIST, by account and
+// path: how many messages it put there, 0 when it only changed or removed some.
+// Clients know of that already, so a LIST that shows it is no news.
+const ownChanges = new Map<number, Map<string, number>>();
+
+export function noteOwnChange(accountId: number, path: string, added = 0): void {
+  let own = ownChanges.get(accountId);
+  if (!own) ownChanges.set(accountId, (own = new Map()));
+  own.set(path, (own.get(path) ?? 0) + added);
+}
+
+/** Folders the proxy took mail out of since their counts were read, as `account|path`. */
+const ownRemovals = new Set<string>();
+/** Accounts where another program took mail out of a folder and only the counts after an own change showed it: the next LIST tells. */
+const removedElsewhere = new Set<number>();
+
+export function noteOwnRemoval(accountId: number, path: string): void {
+  ownRemovals.add(`${accountId}|${path}`);
+}
+
+/** Accounts whose INBOX an IDLE connection watches. It tells of every change there itself. */
+const watchedInbox = new Set<number>();
+
+export function setInboxWatched(accountId: number, isWatched: boolean): void {
+  if (isWatched) watchedInbox.add(accountId);
+  else watchedInbox.delete(accountId);
+}
+
+/** When the list listMailboxes keeps for the account was read, 0 without one. */
+export function mailboxesListedAt(accountId: number): number {
+  return listCache.get(accountId)?.refreshedAt ?? 0;
 }
 
 function scheduleListRefresh(pool: ImapPool, account: AccountRow, store: Store): void {
@@ -136,6 +171,22 @@ function isNoselect(flags: Iterable<string> | undefined): boolean {
 }
 
 /**
+ * The folders that are there. A server may also list a deleted one as
+ * \\NonExistent as long as it is subscribed (RFC 5258, Cyrus does). One that
+ * has folders below it stays, as they are shown under it.
+ */
+function withoutDeleted<T extends { path: string; delimiter?: string; flags?: Iterable<string> }>(list: T[]): T[] {
+  const isMissing = (it: T) => [...(it.flags ?? [])].some((f) => f.toLowerCase() === "\\nonexistent");
+  if (!list.some(isMissing)) return list;
+  const parents = new Set<string>();
+  for (const it of list) {
+    if (isMissing(it) || !it.delimiter) continue;
+    for (let i = it.path.indexOf(it.delimiter); i > 0; i = it.path.indexOf(it.delimiter, i + 1)) parents.add(it.path.slice(0, i));
+  }
+  return list.filter((it) => !isMissing(it) || parents.has(it.path));
+}
+
+/**
  * `matchEmailState` also refreshes when the Email state moved since the last
  * LIST: a flag changed on another device moves only that, and a caller that
  * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
@@ -172,9 +223,18 @@ export async function listMailboxes(
   const emailState = store.getState(account.id, "email");
   const writes = writesOf(account.id);
   const endedBefore = writes.ended;
-  const list = await client.list({
-    statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
-  });
+  const own = ownChanges.get(account.id) ?? new Map<string, number>();
+  ownChanges.delete(account.id);
+  const list = withoutDeleted(
+    await client
+      .list({
+        statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
+      })
+      .catch((e: unknown) => {
+        for (const [path, added] of own) noteOwnChange(account.id, path, added);
+        throw e;
+      }),
+  );
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
     const st = it.status;
@@ -188,6 +248,7 @@ export async function listMailboxes(
   }
   // The statuses stand also beside a folder write: they hold UIDVALIDITY, and
   // the ones from before would pass a changed folder off as unchanged.
+  const statusBefore = liveStatus.get(account.id);
   liveStatus.set(account.id, statusByPath);
   if (writes.running > 0 || writes.ended !== endedBefore) return projectMailboxes(account, store);
   const idByPath = new Map<string, number>();
@@ -213,6 +274,18 @@ export async function listMailboxes(
     }[]).map((r) => [r.name, r]),
   );
   const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
+  // Another program's doing, which no client heard of yet.
+  const mailMoved = removedElsewhere.delete(account.id) || (!!statusBefore && list.some((it) => {
+    const [was, now, row] = [statusBefore.get(it.path), statusByPath.get(it.path), known.get(it.path)];
+    if (!was || !now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
+    if (now.uidValidity !== was.uidValidity || now.uidNext - was.uidNext > (own.get(it.path) ?? 0)) return true;
+    // On Gmail a change in one label shows in the others that have the message.
+    if (account.kind === "gmail" && own.size > 0) return false;
+    // After an own change the counts were read again (refreshMailboxCounts): others are somebody else's doing.
+    if (now.messages !== row?.total || (it.status?.unseen ?? row.unread) !== row.unread) return true;
+    return !own.has(it.path) && now.highestModseq !== was.highestModseq;
+  }));
+  const listBefore = listCache.get(account.id)?.list;
 
   const txn = store.db.transaction((items: typeof list) => {
     for (const it of items) {
@@ -264,14 +337,23 @@ export async function listMailboxes(
   else log.warn({ accountId: account.id, folders: list.length }, "the mail server listed no INBOX; keeping the folders known before");
 
   const projected = projectMailboxes(account, store);
-  listCache.set(account.id, {
-    list: projected,
-    state: mailboxState,
-    emailState,
-    refreshedAt: Date.now(),
-  });
+  const foldersMoved = !!listBefore && foldersOf(listBefore) !== foldersOf(projected);
+  const entry = { list: projected, state: mailboxState, emailState, refreshedAt: Date.now() };
+  // The state from before a bump is the list's when nothing else moved it meanwhile.
+  const bump = (kind: "mailbox" | "email", before: number) => {
+    const isOurs = store.getState(account.id, kind) === before;
+    const state = store.bumpState(account.id, kind);
+    return isOurs ? state : before;
+  };
+  if (mailMoved) entry.emailState = bump("email", emailState);
+  if (mailMoved || foldersMoved) entry.state = bump("mailbox", mailboxState);
+  listCache.set(account.id, entry);
   return projected;
 }
+
+/** The folders without their counts, to tell whether one came, went or changed. */
+const foldersOf = (list: MailboxJson[]): string =>
+  JSON.stringify(list.map((m) => [m.id, m.name, m.parentId, m.role, m.isSubscribed, m.myRights.mayReadItems]).sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1)));
 
 /** The account's folders as the database has them. */
 function projectMailboxes(account: AccountRow, store: Store): MailboxJson[] {
@@ -321,12 +403,18 @@ function projectMailboxes(account: AccountRow, store: Store): MailboxJson[] {
 export function forgetMailboxLists(accountId: number): void {
   listCache.delete(accountId);
   liveStatus.delete(accountId);
+  ownChanges.delete(accountId);
+  removedElsewhere.delete(accountId);
 }
 
 /** Forget every account's cached folder list and statuses (tests start each from scratch). */
 export function resetMailboxListCache(): void {
   listCache.clear();
   liveStatus.clear();
+  ownChanges.clear();
+  ownRemovals.clear();
+  removedElsewhere.clear();
+  watchedInbox.clear();
 }
 
 // Force the next listMailboxes() call to re-run LIST (used after Mailbox/set).
@@ -358,9 +446,11 @@ export async function refreshMailboxCounts(
     );
     for (const idx of mailboxIdxs) {
       const row = store
-        .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
-        .get(idx, account.id) as { id: number; name: string } | undefined;
+        .prep(`SELECT id, name, total FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(idx, account.id) as { id: number; name: string; total: number } | undefined;
       if (!row) continue;
+      noteOwnChange(account.id, row.name);
+      const isOurs = ownRemovals.delete(`${account.id}|${row.name}`);
       const st = await client.status(row.name, { messages: true, unseen: true });
       if (st === false) {
         invalidateListCache(account.id);
@@ -368,6 +458,7 @@ export async function refreshMailboxCounts(
       }
       const total = st.messages ?? 0;
       const unread = st.unseen ?? 0;
+      if (total < row.total && !isOurs && !(row.name.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) removedElsewhere.add(account.id);
       updateCounts.run(total, unread, idx, account.id);
       if (entry) {
         const encId = encodeMailboxId({ accountIdx: account.id, mailboxIdx: idx });
@@ -716,6 +807,56 @@ function checkedLeaf(value: unknown, delim: string): string {
   return name;
 }
 
+/** Subscribes or unsubscribes a folder; false when the server didn't. */
+async function subscribe(client: ImapFlow, path: string, want: boolean): Promise<boolean> {
+  try {
+    return (await (want ? client.mailboxSubscribe(path) : client.mailboxUnsubscribe(path))) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The folder at `path` and the ones below it that are subscribed. */
+function subscribedFrom(store: Store, accountId: number, path: string, delim: string): string[] {
+  const below = path + delim;
+  const rows = store
+    .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND (name = ? OR substr(name, 1, length(?)) = ?)`)
+    .all(accountId, path, below, below) as { name: string }[];
+  return rows.map((r) => r.name);
+}
+
+/**
+ * Brings the subscriptions of a renamed folder and the ones below it along:
+ * most servers keep them under the old names, and programs that show only
+ * subscribed folders then hide the new ones. `before` are the paths that were
+ * subscribed. The folders are listed after the rename, so a name is only
+ * subscribed when it is there, and unsubscribed when it is gone. That a server
+ * refuses is no error: the folder has its new name.
+ */
+async function moveSubscriptions(
+  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  before: string[],
+  from: string,
+  to: string,
+): Promise<void> {
+  const known = new Map(
+    (ctx.store.prep(`SELECT id, name, subscribed FROM mailbox WHERE account_id = ?`).all(ctx.account.id) as {
+      id: number;
+      name: string;
+      subscribed: number;
+    }[]).map((r) => [r.name, r]),
+  );
+  const mark = ctx.store.prep(`UPDATE mailbox SET subscribed = 1 WHERE id = ?`);
+  for (const old of before) {
+    if (!known.has(old)) await subscribe(ctx.client, old, false);
+    const now = known.get(to + old.slice(from.length));
+    if (!now) continue;
+    // To a server that ignores case the old name can be the new one.
+    if (now.subscribed === 1 && now.name.toLowerCase() !== old.toLowerCase()) continue;
+    if (await subscribe(ctx.client, now.name, true)) mark.run(now.id);
+  }
+}
+
 async function applyMailboxCreate(
   payload: Record<string, unknown>,
   ctx: { account: AccountRow; client: ImapFlow; store: Store },
@@ -764,13 +905,8 @@ async function applyMailboxCreate(
   // puts it in front and answers with the path the folder has there.
   fullPath = made?.path ?? fullPath;
   if (made?.created === false) refuseExisting();
-  if (payload.isSubscribed !== false) {
-    try {
-      await ctx.client.mailboxSubscribe(fullPath);
-    } catch {
-      // SUBSCRIBE failures are non-fatal: the box exists either way.
-    }
-  }
+  // That a server refuses is no error: the folder exists either way.
+  if (payload.isSubscribed !== false) await subscribe(ctx.client, fullPath, true);
   // Repopulate the cache so the new row gets an id we can return.
   invalidateListCache(ctx.account.id);
   const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
@@ -846,12 +982,12 @@ async function applyMailboxUpdate(
   // rolling this back — the alternative would be to track and revert).
   if ("isSubscribed" in patch) {
     const want = patch.isSubscribed === true;
-    try {
-      if (want) await ctx.client.mailboxSubscribe(row.name);
-      else await ctx.client.mailboxUnsubscribe(row.name);
-    } catch (e) {
-      throw new JmapError("serverFail", `subscribe/unsubscribe failed: ${(e as Error).message}`);
+    // Refused, but as it was already: nothing is missing, and a rename in the same call goes on.
+    if (!(await subscribe(ctx.client, row.name, want)) && (row.subscribed === 1) !== want) {
+      throw new JmapError("serverFail", `the mail server refused to ${want ? "subscribe" : "unsubscribe"} the folder`);
     }
+    // A rename in the same call takes it along as it is now.
+    ctx.store.prep(`UPDATE mailbox SET subscribed = ? WHERE id = ?`).run(want ? 1 : 0, row.id);
   }
 
   if (nextPath !== row.name) {
@@ -865,6 +1001,7 @@ async function applyMailboxUpdate(
     } else if (renameParent === undefined) {
       nextParentId = row.parent_id;
     }
+    const subscribed = subscribedFrom(ctx.store, ctx.account.id, row.name, delim);
     await folderWrite(ctx.account.id, async () => {
       try {
         const renamed = await ctx.client.mailboxRename(row.name, nextPath);
@@ -877,6 +1014,7 @@ async function applyMailboxUpdate(
     });
     invalidateListCache(ctx.account.id);
     await listMailboxes(ctx.client, ctx.account, ctx.store, { force: true });
+    await moveSubscriptions(ctx, subscribed, row.name, nextPath);
   }
 
   if ("sortOrder" in patch) {
@@ -939,6 +1077,7 @@ async function applyMailboxDestroy(
     } catch (e) {
       throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
     }
+    if (row.subscribed === 1) await subscribe(ctx.client, row.name, false);
     // Its parent can be deleted by the same call.
     ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
   });

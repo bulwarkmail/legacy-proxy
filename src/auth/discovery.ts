@@ -23,6 +23,7 @@ import type { TransportEntry } from "./providers.js";
 import { plainHostName, type DiscoveryConfig, type DiscoverySource, type ProviderConfig } from "../util/config.js";
 import { isPrivateAddress, pinnedLookup } from "../util/pushTarget.js";
 import { log } from "../util/log.js";
+import { elements, replaceSections } from "../util/xml.js";
 
 /** Why a discovered host or file was not used. The message names hosts, never a user. */
 export class DiscoveryRefusal extends Error {
@@ -131,16 +132,15 @@ function decodeXml(s: string): string {
 }
 
 function elementText(block: string, tag: string): string | undefined {
-  const m = new RegExp(`<${tag}(?:\\s[^>]*)?>([^<]*)</${tag}\\s*>`, "i").exec(block);
-  return m ? decodeXml(m[1]!).trim() : undefined;
+  for (const { content } of elements(block, tag)) if (content && !content.includes("<")) return decodeXml(content).trim();
+  return undefined;
 }
 
 function serverBlocks(xml: string, element: string, type: string): string[] {
   const out: string[] = [];
-  const re = new RegExp(`<${element}\\b([^>]*)>([\\s\\S]*?)</${element}\\s*>`, "gi");
-  for (const m of xml.matchAll(re)) {
-    const attr = /\btype\s*=\s*["']([^"']*)["']/i.exec(m[1]!);
-    if (attr && attr[1]!.trim().toLowerCase() === type) out.push(m[2]!);
+  for (const { attributes, content } of elements(xml, element)) {
+    const attr = /\btype\s*=\s*["']([^"']*)["']/i.exec(attributes);
+    if (attr && attr[1]!.trim().toLowerCase() === type) out.push(content);
   }
   return out;
 }
@@ -154,7 +154,7 @@ function serverBlocks(xml: string, element: string, type: string): string[] {
  * `%EMAILLOCALPART%` are refused.
  */
 export function parseAutoconfig(xml: string, domain: string): Offer {
-  const body = xml.replace(/<!--[\s\S]*?-->/g, "");
+  const body = replaceSections(xml, "<!--", "-->", () => "", (text) => text);
   const offer: Offer = { imap: [], smtp: [], refused: [] };
   const read = (service: "imap" | "smtp", block: string): void => {
     const rawHost = elementText(block, "hostname") ?? "";

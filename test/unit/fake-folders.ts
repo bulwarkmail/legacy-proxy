@@ -14,15 +14,23 @@ export interface FakeMessage {
   uid: number;
   flags: Set<string>;
   messageId: string;
+  size: number;
+  internalDate: Date;
 }
 
 export interface FakeFolder {
   uidValidity: number;
   next: number;
   messages: FakeMessage[];
+  /** Messages another client deleted, which a session with the folder open lists until it syncs. */
+  unsynced?: number[];
   /** Flags the folder keeps; every flag when left out. */
   permanentFlags?: Set<string>;
   readOnly?: boolean;
+  /** Unread messages, none when left out. */
+  unseen?: number;
+  /** HIGHESTMODSEQ, for a server that has it. */
+  modseq?: bigint;
 }
 
 const cleanups: (() => void)[] = [];
@@ -41,8 +49,9 @@ function uidsOf(range: string | number[]): number[] {
 export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS", "MOVE"]) {
   const dir = mkdtempSync(path.join(tmpdir(), "fake-folders-"));
   const store = new Store(dir);
+  const stores = [store];
   cleanups.push(() => {
-    store.close();
+    for (const s of stores) s.close();
     rmSync(dir, { recursive: true, force: true });
   });
   const account = store.upsertAccount({ slug: "a", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
@@ -57,8 +66,8 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
 
   /** The commands that change something, in order. */
   const calls: string[] = [];
-  /** Makes the server refuse to delete. */
-  const server = { refuseDelete: false };
+  /** Makes the server refuse to delete, or to sort. */
+  const server = { refuseDelete: false, refuseSort: false };
   const caps = new Map<string, boolean>(capabilities.map((c) => [c, true]));
   let mailbox: { path: string; exists: number; uidValidity: bigint; permanentFlags?: Set<string>; readOnly?: boolean } = {
     path: "",
@@ -97,11 +106,13 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
 
   const client = {
     capabilities: caps,
+    enabled: new Set<string>(),
     get mailbox() {
       return mailbox;
     },
     getMailboxLock: async (name: string) => {
       const f = folders[name]!;
+      if (mailbox.path !== name) f.unsynced = [];
       mailbox = {
         path: name,
         exists: f.messages.length,
@@ -111,13 +122,55 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       };
       return { release: () => {} };
     },
-    noop: async () => {},
-    status: async (name: string) => ({ messages: folders[name]!.messages.length, unseen: 0 }),
-    search: async (q: { uid?: string; header?: Record<string, string> }) =>
-      open()
+    noop: async () => {
+      open().unsynced = [];
+    },
+    status: async (name: string) => ({
+      messages: folders[name]!.messages.length,
+      unseen: folders[name]!.unseen ?? 0,
+      uidNext: folders[name]!.next,
+      uidValidity: BigInt(folders[name]!.uidValidity),
+    }),
+    search: async (q: { uid?: string; header?: Record<string, string>; seen?: boolean; unseen?: boolean }) => [
+      ...open()
         .messages.filter((m) => (q.uid ? uidsOf(q.uid).includes(m.uid) : true))
+        .filter((m) => !(q.seen && !m.flags.has("\\Seen")) && !(q.unseen && m.flags.has("\\Seen")))
         .filter((m) => (q.header ? m.messageId.toLowerCase().includes(q.header["message-id"]!.toLowerCase()) : true))
         .map((m) => m.uid),
+      ...(open().unsynced ?? []).filter((uid) => q.uid && uidsOf(q.uid).includes(uid)),
+    ],
+    // UID SORT (ARRIVAL), with RETURN (ALL) answered as a sequence set in that order.
+    exec: async (command: string, attributes: unknown[], options: { untagged: Record<string, (a: { attributes: unknown[] }) => Promise<void>> }) => {
+      const said = JSON.stringify(attributes);
+      calls.push(`${command}${said.includes("RETURN") ? " RETURN" : ""}`);
+      if (server.refuseSort) throw new Error("Command failed");
+      const found = open().messages.filter((m) => !(said.includes("UNSEEN") && m.flags.has("\\Seen")));
+      const uids = found.sort((a, b) => a.internalDate.getTime() - b.internalDate.getTime() || a.uid - b.uid).map((m) => m.uid);
+      const atom = (value: string) => ({ type: "ATOM", value });
+      if (said.includes("RETURN")) {
+        const sets: string[] = [];
+        for (let i = 0; i < uids.length; i++) {
+          const from = uids[i]!;
+          while (uids[i + 1] === uids[i]! + 1) i++;
+          sets.push(from === uids[i] ? `${from}` : `${from}:${uids[i]}`);
+        }
+        await options.untagged.ESEARCH!({ attributes: [[atom("TAG"), atom("a")], atom("UID"), ...(sets.length ? [atom("ALL"), atom(sets.join(","))] : [])] });
+      } else await options.untagged.SORT!({ attributes: uids.map((u) => atom(String(u))) });
+      return { next: () => {} };
+    },
+    list: async () =>
+      Object.entries(folders).map(([path, f]) => ({
+        path, name: path, delimiter: "/", flags: new Set<string>(), subscribed: true, listed: true,
+        ...(path === "Trash" ? { specialUse: "\\Trash" } : {}),
+        status: { path, messages: f.messages.length, unseen: f.unseen ?? 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity), ...(f.modseq ? { highestModseq: f.modseq } : {}) },
+      })),
+    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean } = {}) {
+      if (query.internalDate && !query.envelope) calls.push(`DATES ${range}`);
+      const last = Math.max(0, ...open().messages.map((m) => m.uid));
+      for (const m of pick(range.replace("*", String(last)))) {
+        yield { uid: m.uid, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
+      }
+    },
     fetchOne: async (range: string) => {
       const m = pick(range)[0];
       return m ? { uid: m.uid, envelope: { messageId: m.messageId } } : false;
@@ -142,7 +195,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     append: async (dest: string, raw: Buffer, flags: string[] = []) => {
       calls.push(`APPEND ${dest}`);
       const messageId = /^message-id:\s*(\S+)/im.exec(raw.toString("latin1"))?.[1] ?? "";
-      const uid = put(dest, { flags: new Set(flags), messageId });
+      const uid = put(dest, { flags: new Set(flags), messageId, size: raw.length, internalDate: new Date() });
       return { destination: dest, ...(caps.has("UIDPLUS") ? { uid, uidValidity: BigInt(folders[dest]!.uidValidity) } : {}) };
     },
   };
@@ -154,9 +207,21 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     folders,
     calls,
     server,
+    /** The context after a restart of the proxy: the same database, opened again. */
+    restarted: () => {
+      const again = new Store(dir);
+      stores.push(again);
+      return { account, store: again, client: client as unknown as ImapFlow };
+    },
+    /** Another client deletes a message. */
+    deleteElsewhere: (name: string, uid: number) => {
+      const f = folders[name]!;
+      f.messages = f.messages.filter((m) => m.uid !== uid);
+      (f.unsynced ??= []).push(uid);
+    },
     /** Puts a message into a folder and returns its email id. */
-    add: (name: string, messageId = `<m${folders[name]!.next}@test>`) => {
-      const uid = put(name, { flags: new Set(), messageId });
+    add: (name: string, messageId = `<m${folders[name]!.next}@test>`, internalDate = new Date("2026-12-14T10:00:00Z"), flags: string[] = []) => {
+      const uid = put(name, { flags: new Set(flags), messageId, size: 100, internalDate });
       return encodeEmailId({ accountIdx: account.id, mailboxIdx: idx[name]!, uidvalidity: folders[name]!.uidValidity, uid });
     },
     emailId: (name: string, uid: number, uidvalidity = folders[name]!.uidValidity) =>

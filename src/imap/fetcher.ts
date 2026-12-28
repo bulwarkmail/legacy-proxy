@@ -3,7 +3,7 @@ import { decode as decodeQuotedPrintable } from "libqp";
 import { selectBodies, structureToBodyParts, type EmailBodyPart } from "../mapping/structure.js";
 import { flagsToKeywords } from "../mapping/flags.js";
 import { encodeBlobId, encodeEmailId, encodeMailboxId } from "../mapping/ids.js";
-import { parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
+import { asAddresses, asDate, asRaw, asText, parseHeaderBlock, asMessageIds, computeThreadIdFromHeaders, type ParsedHeader } from "./headers.js";
 import { imapErrorDetails } from "./client.js";
 import { fetchByUid } from "./uids.js";
 import type { AccountRow, MailboxRow, Store, EmailCacheUpsert } from "../state/store.js";
@@ -108,12 +108,18 @@ function decodeTransferEncoding(buf: Buffer, encoding: string | null): Buffer {
   return buf;
 }
 
+/** Every tag replaced by a space. Looks no further than the last ">", so that unclosed tags take no time. */
+function withoutTags(html: string): string {
+  const end = html.lastIndexOf(">") + 1;
+  return html.slice(0, end).replace(/<[^>]+>/g, " ") + html.slice(end);
+}
+
 function htmlToPlain(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<\/(p|div|br|h[1-6]|li|tr)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+  const marked = html
+    .replace(/<style[\s\S]*?(?:<\/style>|$)/gi, " ")
+    .replace(/<script[\s\S]*?(?:<\/script>|$)/gi, " ")
+    .replace(/<\/(p|div|br|h[1-6]|li|tr)>/gi, "\n");
+  return withoutTags(marked)
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
@@ -137,7 +143,7 @@ function addr(list: { name?: string | null; address?: string | null }[] | null |
 // expansion, and HTML markup overhead before the htmlToPlain step.
 const PREVIEW_FETCH_BYTES = 4096;
 
-function buildPreview(text: string, isHtml: boolean): string {
+export function buildPreview(text: string, isHtml: boolean): string {
   const plain = isHtml ? htmlToPlain(text) : text;
   return plain.replace(/\s+/g, " ").trim().slice(0, 256);
 }
@@ -240,6 +246,67 @@ function rawFromFetch(msg: FetchMessageObject, headersFull: boolean): RawMeta {
   };
 }
 
+// What is read of a message whose envelope or structure could not be: these
+// fields whole, and the people named in the first bytes of its header.
+const PLAIN_FIELDS = [...THREAD_HEADER_FIELDS, "date", "subject", "content-type", "content-transfer-encoding"];
+const PLAIN_HEADER_BYTES = 64 * 1024;
+
+/**
+ * The messages the server has but imapflow could not read whole: an envelope
+ * with too many addresses, parts nested too deep, an answer that breaks the
+ * grammar. They are listed with what their header says, as a message of one
+ * part.
+ */
+async function fetchPlainly(client: ImapFlow, uids: number[], readWhole: (uids: number[]) => Promise<number[]>): Promise<RawMeta[]> {
+  let found: FetchMessageObject[] = [];
+  for await (const m of fetchByUid(client, uids, { uid: true, flags: true, size: true, internalDate: true, headers: PLAIN_FIELDS })) {
+    if (m.uid != null && m.headers) found.push(m);
+  }
+  // The rest were deleted, or this connection doesn't know them yet. One it
+  // learned of just now can be read like any other.
+  if (!found.length) return [];
+  const unread = new Set(await readWhole(found.map((m) => m.uid)));
+  found = found.filter((m) => unread.has(m.uid));
+  if (!found.length) return [];
+  const people = new Map<number, ParsedHeader[]>();
+  const start = { uid: true, bodyParts: [{ key: "HEADER", start: 0, maxLength: PLAIN_HEADER_BYTES }] };
+  for await (const m of fetchByUid(client, found.map((m) => m.uid), start)) {
+    // imapflow hands the start of the header on as the headers.
+    const read = headersToBuffer(m.headers);
+    const fields = parseHeaderBlock(read);
+    // A field that was cut off says something else than the whole.
+    if (read.length >= PLAIN_HEADER_BYTES) fields.pop();
+    if (m.uid != null) people.set(m.uid, fields);
+  }
+  return found.map((m) => {
+    const headers = parseHeaderBlock(headersToBuffer(m.headers));
+    const named = (field: string) => asAddresses(people.get(m.uid) ?? [], field)?.map((a) => ({ name: a.name, address: a.email })) ?? [];
+    const type = asRaw(headers, "Content-Type") ?? "";
+    const charset = /;\s*charset="?([\w.:+-]+)/i.exec(type)?.[1];
+    return {
+      ...rawFromFetch(m, false),
+      envelope: {
+        date: asDate(headers, "Date") ?? undefined,
+        subject: asText(headers, "Subject") ?? undefined,
+        messageId: asMessageIds(headers, "Message-ID")?.[0],
+        inReplyTo: asMessageIds(headers, "In-Reply-To")?.[0],
+        from: named("From"),
+        sender: named("Sender"),
+        replyTo: named("Reply-To"),
+        to: named("To"),
+        cc: named("Cc"),
+      },
+      bodystructure: {
+        part: "1",
+        type: /^\s*(text\/[\w.+-]+)/i.exec(type)?.[1] ?? "text/plain",
+        parameters: charset ? { charset } : {},
+        encoding: asText(headers, "Content-Transfer-Encoding"),
+        size: m.size ?? 0,
+      },
+    };
+  });
+}
+
 function processMeta(account: AccountRow, mailbox: MailboxRow, raw: RawMeta): ProcessedMeta {
   const emailId = encodeEmailId({
     accountIdx: account.id,
@@ -317,6 +384,29 @@ function wantedBodyParts(sel: ReturnType<typeof selectBodies>, opts: BodyFetchOp
   return wanted;
 }
 
+// The most parts of one message whose text is read; a digest has a few hundred.
+const MAX_TEXT_PARTS = 1000;
+// What the parts of one FETCH may take on the command line, beside the UIDs
+// (see uids.ts). Dovecot refuses a line over 64 kB, and hangs up after 20
+// refused commands, which would leave the other messages without their text.
+const MAX_PARTS_BYTES = 4000;
+
+/** Part ids in portions that fit into one command each. */
+function partPortions(partIds: string[]): string[][] {
+  const portions: string[][] = [];
+  let left = 0;
+  for (const id of partIds) {
+    const bytes = `BODY.PEEK[${id}] `.length;
+    if (bytes > left) {
+      portions.push([]);
+      left = MAX_PARTS_BYTES;
+    }
+    portions.at(-1)!.push(id);
+    left -= bytes;
+  }
+  return portions;
+}
+
 // Fetch bodyValues for many messages, batching one FETCH per distinct
 // part-id set instead of one FETCH per message. Sibling messages in a thread
 // almost always share the same MIME shape ("1" or "1.1"+"1.2"), so an open
@@ -334,7 +424,7 @@ async function fetchBodyValuesBatched(
       out.set(item.uid, {});
       continue;
     }
-    const partIds = [...item.wanted.keys()].sort();
+    const partIds = [...item.wanted.keys()].slice(0, MAX_TEXT_PARTS).sort();
     const key = partIds.join(",");
     let g = groups.get(key);
     if (!g) {
@@ -348,24 +438,33 @@ async function fetchBodyValuesBatched(
     const byUid = new Map(g.members.map((m) => [m.uid, m]));
     const rawByUid = new Map<number, Map<string, Buffer>>();
     try {
-      for await (const msg of fetchByUid(
-        client,
-        g.members.map((m) => m.uid),
-        { uid: true, bodyParts: g.partIds },
-      )) {
-        if (msg.uid != null && msg.bodyParts) rawByUid.set(msg.uid, msg.bodyParts);
+      for (const bodyParts of partPortions(g.partIds)) {
+        for await (const msg of fetchByUid(
+          client,
+          g.members.map((m) => m.uid),
+          { uid: true, bodyParts },
+        )) {
+          if (msg.uid == null || !msg.bodyParts) continue;
+          const read = rawByUid.get(msg.uid);
+          if (read) for (const [id, raw] of msg.bodyParts) read.set(id, raw);
+          else rawByUid.set(msg.uid, msg.bodyParts);
+        }
       }
     } catch (e) {
+      // Without a connection the mails would all be shown empty.
+      if (client.usable === false) throw e;
       // fall through: members without raw parts get isEncodingProblem below
       log.warn({ uids: g.members.map((m) => m.uid), partIds: g.partIds, ...imapErrorDetails(e) }, "body part FETCH failed");
     }
+    const asked = new Set(g.partIds);
     for (const m of g.members) {
       const bodyParts = rawByUid.get(m.uid);
       const values: JmapEmail["bodyValues"] = {};
       for (const [partId, part] of byUid.get(m.uid)!.wanted) {
         const raw = bodyParts?.get(partId);
         if (!raw) {
-          values[partId] = { value: "", isEncodingProblem: true, isTruncated: false };
+          const left = !asked.has(partId);
+          values[partId] = { value: "", isEncodingProblem: !left, isTruncated: left };
           continue;
         }
         const decoded = decodeTransferEncoding(raw, part.encoding);
@@ -504,8 +603,9 @@ export async function fetchEmailsBatch(
     missing.push(uid);
   }
 
-  if (missing.length > 0) {
-    for await (const m of fetchByUid(client, missing, metaQuery(needsFull))) {
+  /** Reads the messages into `raws`; the ones that are still missing. */
+  const readWhole = async (wanted: number[]): Promise<number[]> => {
+    for await (const m of fetchByUid(client, wanted, metaQuery(needsFull))) {
       // imapflow hands back every untagged FETCH that arrives during the
       // command, including the FLAGS-only ones a server pushes when another
       // session changes flags. Those carry no structure; keep the real answer.
@@ -515,6 +615,14 @@ export async function fetchEmailsBatch(
       } catch (e) {
         logUnmappable(mailbox, m.uid, e);
       }
+    }
+    return wanted.filter((uid) => !raws.has(uid));
+  };
+  const unread = missing.length > 0 ? await readWhole(missing) : [];
+  if (unread.length > 0) {
+    for (const raw of await fetchPlainly(client, unread, readWhole)) {
+      log.warn({ mailboxId: mailbox.id, uid: raw.uid, size: raw.size }, "message could not be read whole; listed with the start of its header");
+      raws.set(raw.uid, raw);
     }
   }
 

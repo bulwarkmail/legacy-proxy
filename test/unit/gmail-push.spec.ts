@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import Fastify from "fastify";
 import { afterEach, it, expect, vi } from "vitest";
-import { GmailStore } from "../../src/gmail/store.js";
+import { GmailStore, type IssuedTokens } from "../../src/gmail/store.js";
 import { GmailMail } from "../../src/gmail/mail.js";
 import { GmailPush } from "../../src/gmail/push.js";
 import { GMAIL_MODIFY } from "../../src/gmail/config.js";
@@ -158,6 +158,27 @@ it("coalesces bursts into one sync and publishes a StateChange to open streams o
   await vi.advanceTimersByTimeAsync(2_000);
   expect(store.cursor(email)).toBe("12");
   expect(push.counters.changesPublished).toBe(1);
+});
+it("announces mail that Email/changes saw before the push for it", async () => {
+  const { mail, push, advance } = await setup();
+  await push.sync(email);
+  const { Email: before } = await mail.states();
+  const notified = vi.spyOn(mail.subscriptions, "publish");
+  const added = (id: string, message: string) => ({
+    id,
+    messagesAdded: [{ message: { id: message, threadId: "t" + message, labelIds: ["INBOX"] } }],
+  });
+  advance([added("11", "a")]);
+  await push.sync(email);
+  expect(notified).toHaveBeenCalledTimes(1);
+
+  // The client reads from its older state: "a" was announced, "b" is new to the account.
+  advance([added("11", "a"), added("12", "b")]);
+  const changes = (await mail.methods()["Email/changes"]!({ accountId: mail.accountId, sinceState: before })) as { created: string[] };
+  expect(changes.created).toEqual(["m_a", "m_b"]);
+  expect(await mail.pushSync()).toMatchObject({ delivered: 1 });
+  mail.pushPublished();
+  expect(await mail.pushSync()).toMatchObject({ delivered: 0 });
 });
 it("announces a change again when it could not be published the first time, then not once more", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
@@ -372,4 +393,26 @@ it("advertises the event source and serves it only when push is configured", asy
     }
     await app.close();
   }
+});
+
+it("ends the streams of an access token that is revoked, copied, run out or whose account is removed", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { store, push } = await setup();
+  const open = (accessToken: string) => {
+    let ended = false;
+    const raw = { setHeader() {}, write: () => true, on() {}, end: () => void (ended = true) };
+    push.addStream(email, { raw } as never, null, { pingSec: 300, stillSignedIn: () => store.authenticateToken(accessToken) === email });
+    return () => ended;
+  };
+  const [kept, revoked, copied] = [1, 2, 3].map(() => store.issueTokens(email, "c")) as [IssuedTokens, IssuedTokens, IssuedTokens];
+  const streams = [kept, revoked, copied].map((t) => open(t.accessToken));
+  const ended = () => streams.map((s) => s());
+
+  store.revokeToken(revoked.refreshToken, "c");
+  expect(ended()).toEqual([false, true, false]);
+  store.refreshTokens(copied.refreshToken, "c");
+  store.refreshTokens(copied.refreshToken, "c", Date.now() + 10 * 60_000);
+  expect(ended()).toEqual([false, true, true]);
+  store.disconnect(email);
+  expect(ended()).toEqual([true, true, true]);
 });

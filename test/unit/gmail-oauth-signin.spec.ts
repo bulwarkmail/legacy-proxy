@@ -258,6 +258,22 @@ describe("Google sign-in", () => {
     expect((await store.load("test@gmail.com"))?.credentials.refreshToken).toBe("R");
   });
 
+  it("asks for consent when Google no longer accepts the stored grant, and only then", async () => {
+    const store = database();
+    await new GmailConnection(config, store, () => fakeGoogle(WITH_GRANT)).connect("c", "v");
+    const signIn = (error: unknown) => {
+      const client = fakeGoogle(WITHOUT_GRANT);
+      client.getAccessToken = vi.fn(async () => {
+        if (client.credentials.refresh_token === "R") throw error;
+      });
+      return new GmailConnection(config, store, () => client).signIn("code", "verifier");
+    };
+    const refused = Object.assign(new Error("invalid_grant"), { response: { status: 400, data: { error: "invalid_grant" } } });
+    expect(await signIn(refused)).toEqual({ email: "test@gmail.com", needsConsent: true });
+    expect(await signIn(new Error("socket hang up"))).toEqual({ email: "test@gmail.com", needsConsent: false });
+    expect((await store.load("test@gmail.com"))?.credentials.refreshToken).toBe("R");
+  });
+
   it("reports that an account without a stored grant needs consent", async () => {
     const store = database();
     const service = new GmailConnection(config, store, () => fakeGoogle(WITHOUT_GRANT));

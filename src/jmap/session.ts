@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import {
   CALENDARS_CAPABILITY,
+  INVITATION_UPDATES_CAPABILITY,
+  INSTALLATION_CAPABILITY,
   CONTACTS_CAPABILITY,
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
@@ -26,12 +28,13 @@ import type { SieveServerCapabilities } from "../sieve/client.js";
  * known of the ManageSieve server, and carries what it announced.
  */
 export function sessionState(
+  installation: string,
   account: AccountRow,
   provider?: ProviderConfig,
   sieve: SieveServerCapabilities | null = null,
 ): string {
   // Contacts and calendars come and go when the server's settings change.
-  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}`;
+  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}-${installation.slice(0, 8)}`;
   if (!provider?.sieve || !sieve) return `s${account.id}${services}`;
   const digest = crypto.createHash("sha256").update(JSON.stringify(sieve)).digest("base64url").slice(0, 8);
   return `s${account.id}${services}.${digest}`;
@@ -42,10 +45,12 @@ export function sessionState(
  * that is not known. It fills the RFC 9661 capability, which is advertised
  * only with it: sieveExtensions lists what the server's Sieve engine
  * supports (§1.2.1), and nothing stands in for an answer it has not given.
- * `publicUrl` is the address the caller reaches the proxy at.
+ * `publicUrl` is the address the caller reaches the proxy at, `installation`
+ * the id of the data folder (Store.installationId).
  */
 export function buildSession(
   cfg: AppConfig,
+  installation: string,
   account: AccountRow,
   provider?: ProviderConfig,
   sieve: SieveServerCapabilities | null = null,
@@ -64,6 +69,7 @@ export function buildSession(
   };
   if (hasContacts) accountCaps[CONTACTS_CAPABILITY] = contactsCapabilityProps();
   if (hasCalendars) accountCaps[CALENDARS_CAPABILITY] = calendarsCapabilityProps();
+  if (hasCalendars) accountCaps[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) accountCaps[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsAccountCapabilityProps(scripts);
 
   const primaryAccounts: Record<string, string> = {
@@ -86,9 +92,10 @@ export function buildSession(
     [SUBMISSION_CAPABILITY]: submissionCapabilityProps(),
     [VACATION_CAPABILITY]: {},
     [SIEVE_CAPABILITY]: {},
+    [INSTALLATION_CAPABILITY]: { id: installation },
   };
   if (hasContacts) capabilities[CONTACTS_CAPABILITY] = contactsCapabilityProps();
-  if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = {};
+  if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = capabilities[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) capabilities[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsCapabilityProps(scripts);
 
   return {
@@ -107,6 +114,6 @@ export function buildSession(
     downloadUrl: `${publicUrl}/jmap/download/{accountId}/{blobId}/{type}/{name}`,
     uploadUrl: `${publicUrl}/jmap/upload/{accountId}`,
     eventSourceUrl: `${publicUrl}/jmap/eventsource?types={types}&closeafter={closeafter}&ping={ping}`,
-    state: sessionState(account, provider, sieve),
+    state: sessionState(installation, account, provider, sieve),
   };
 }

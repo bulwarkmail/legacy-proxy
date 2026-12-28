@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   changesOrCannotCalculate,
   queryChangesOrCannotCalculate,
+  resolveQueryStart,
 } from "../../src/jmap/methods/_shared.js";
 import { JmapError } from "../../src/jmap/errors.js";
 import { emailQueryChanges, emailSet } from "../../src/jmap/methods/email.js";
@@ -24,6 +25,13 @@ describe("changesOrCannotCalculate", () => {
     } catch (e) {
       expect((e as JmapError).type).toBe("cannotCalculateChanges");
     }
+  });
+});
+
+describe("resolveQueryStart", () => {
+  it("goes by the position when the anchor is null", () => {
+    expect(resolveQueryStart(["a", "b", "c"], { anchor: null, position: 1 })).toBe(1);
+    expect(resolveQueryStart(["a", "b", "c"], { anchor: "b", anchorOffset: 1 })).toBe(2);
   });
 });
 

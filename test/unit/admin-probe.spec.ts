@@ -145,6 +145,23 @@ describe("a suggestion", () => {
     expect(s.sources).toEqual({ imap: "probe", smtp: "probe", sieve: "probe", carddav: null, caldav: null });
   });
 
+  it("says when there is no filter service, and when there is one without encryption", async () => {
+    const up = { "mail.example.com:993": null, "mail.example.com:465": null };
+    const notes = async (more: Record<string, Problem | null>, deps: Deps = {}) => {
+      const s = await suggest({ domain: null, host: "mail.example.com" }, world({ ...up, ...more }, deps));
+      expect(s.server.sieve === null).toBe(s.notes.length > 0);
+      return s.notes;
+    };
+    expect(await notes({ "mail.example.com:4190": null })).toEqual([]);
+    expect(await notes({})).toEqual([{ code: "sieve_not_found", params: { host: "mail.example.com" } }]);
+    const { probe } = world({ ...up, "mail.example.com:4190": null })!;
+    const plain: typeof probe = async (service, s, opts) => {
+      if (service === "sieve" && s.security !== "none") throw new Problem("starttls_missing");
+      return probe!(service, s, opts);
+    };
+    expect(await notes({}, { probe: plain })).toEqual([{ code: "sieve_no_encryption", params: { host: "mail.example.com" } }]);
+  });
+
   it("uses the name in the certificate when it is the same server, and says so when it isn't", async () => {
     const wrong = new Problem("tls_name", { host: "mail.example.com", names: ["*.hoster.example", "mx1.hoster.example"] });
     const up = { "mail.example.com:993": wrong };
@@ -152,7 +169,7 @@ describe("a suggestion", () => {
     const elsewhere = async (h: string) => [{ address: h === "mx1.hoster.example" ? "10.0.0.2" : "10.0.0.1", family: 4 }];
     const s = await suggest({ domain: "example.com", host: null }, world(up, { resolve: elsewhere }));
     expect(s.server.imap.host).toBe("mail.example.com");
-    expect(s.notes.map((n) => n.code)).toEqual(["certificate_name"]);
+    expect(s.notes.map((n) => n.code)).toEqual(["certificate_name", "sieve_not_found"]);
   });
 
   it("knows Google and Microsoft by where a domain's mail goes", async () => {

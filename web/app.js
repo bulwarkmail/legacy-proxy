@@ -59,9 +59,26 @@ function icon(kind) {
 }
 
 const notice = (kind, ...children) => h("div", { class: "notice", role: kind === "failed" ? "alert" : undefined }, icon(kind), h("div", {}, ...children));
-const button = (label, onclick, kind = "") => h("button", { type: "button", class: `button ${kind}`, onclick }, label);
+let clickProblem = null;
+/** The click handler `act`; a request it makes that fails is said on the screen the click was made on. */
+const clicked = (act) => async (e) => {
+  const screen = app.querySelector(".screen");
+  const inForm = e.currentTarget.closest("form");
+  clickProblem?.remove();
+  try {
+    await act(e);
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    if (!screen.isConnected) return;
+    if (inForm) return inForm.show(err.message);
+    clickProblem = notice("failed", err.message);
+    screen.prepend(clickProblem);
+    clickProblem.scrollIntoView({ block: "nearest" });
+  }
+};
+const button = (label, act, kind = "") => h("button", { type: "button", class: `button ${kind}`, onclick: clicked(act) }, label);
 const submit = (label) => h("button", { type: "submit", class: "button primary" }, label);
-const link = (label, onclick, about) => h("button", { type: "button", class: "link", onclick, "aria-label": about ? `${label}: ${about}` : undefined }, label);
+const link = (label, act, about) => h("button", { type: "button", class: "link", onclick: clicked(act), "aria-label": about ? `${label}: ${about}` : undefined }, label);
 const announce = (text) => {
   announcer.textContent = "";
   requestAnimationFrame(() => (announcer.textContent = text));
@@ -429,7 +446,12 @@ function serviceRow(service, server, open) {
     const path = DAV.has(service) ? field(t("ui.settings.path"), input({ value: settings.path ?? `/.well-known/${service}`, autocomplete: "off" })) : null;
     if (path) path.classList.add("wide");
     fields.path = path;
-    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, clear);
+    fields.invitations = service === "caldav" ? field(t("ui.settings.invitations"), h("select", {}, ["auto", "proxy", "server"].map((k) => h("option", { value: k }, t(`ui.settings.invitations_${k}`))))) : null;
+    if (fields.invitations) {
+      fields.invitations.classList.add("wide");
+      fields.invitations.control.value = settings.invitations ?? "auto";
+    }
+    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, fields.invitations, clear);
   };
   const read = () => {
     if (!settings || !open) return settings;
@@ -440,6 +462,7 @@ function serviceRow(service, server, open) {
       port: /^\d+$/.test(port) ? Number(port) : null,
       security: fields.security.control.value,
       ...(fields.path ? { path: fields.path.control.value.trim() } : {}),
+      ...(fields.invitations ? { invitations: fields.invitations.control.value } : {}),
     };
   };
   draw();
@@ -753,7 +776,11 @@ function overviewScreen(overview) {
 }
 
 async function signOut() {
-  await call("POST", "sign-out", {}).catch(() => {});
+  try {
+    await call("POST", "sign-out", {});
+  } catch (e) {
+    if (e.code !== "signed_out") throw e;
+  }
   csrf = null;
   await start();
 }

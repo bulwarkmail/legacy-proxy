@@ -51,11 +51,11 @@ const clients: [string, (p: ProviderConfig) => Promise<unknown>][] = [
 ];
 
 describe("addresses", () => {
-  it.each(["169.254.169.254", "fe80::1", "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "0.0.0.0", "::", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe"])(
+  it.each(["169.254.169.254", "fe80::1", "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "0.0.0.0", "::", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "64:ff9b:1::a9fe:a9fe", "64:ff9b:1:a9fe:a9:fe00::", "::ffff:0:a9fe:a9fe", "::a9fe:a9fe", "::ffff:0:0:0", "::ffff:0:0:1", "::ffff:0:0:ffff", "::2", "::0.0.1.1", "64:ff9b:1::1"])(
     "%s is never connected to",
     (address) => expect(isBlockedAddress(address)).toBe(true),
   );
-  it.each(["10.0.0.5", "192.168.1.10", "127.0.0.1", "::1", "fd00::5", "100.64.0.1", "203.0.113.5"])("%s may be a mail server", (address) =>
+  it.each(["10.0.0.5", "192.168.1.10", "127.0.0.1", "::1", "fd00::5", "100.64.0.1", "203.0.113.5", "64:ff9b:1::a00:5", "64:ff9b:1::808:808"])("%s may be a mail server", (address) =>
     expect(isBlockedAddress(address)).toBe(false),
   );
 });

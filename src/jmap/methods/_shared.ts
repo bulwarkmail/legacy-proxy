@@ -17,10 +17,10 @@ export interface ChangesResponse {
 // against an ordered id list. Throws `anchorNotFound` per RFC 8620 §5.5
 // when an anchor is provided but doesn't appear in the result list.
 export function resolveQueryStart(
-  orderedIds: string[],
-  args: { position?: number; anchor?: string; anchorOffset?: number },
+  orderedIds: { readonly length: number; indexOf(id: string): number },
+  args: { position?: number; anchor?: string | null; anchorOffset?: number },
 ): number {
-  if (args.anchor !== undefined) {
+  if (args.anchor != null) {
     const idx = orderedIds.indexOf(args.anchor);
     if (idx < 0) throw new JmapError("anchorNotFound", `anchor ${args.anchor} not in result list`);
     const off = typeof args.anchorOffset === "number" ? args.anchorOffset : 0;

@@ -83,6 +83,14 @@ describe("the mailbox at a new address", () => {
     expect(await isSameMailbox(server({ INBOX: { uidValidity: 1, mails: [mails[2]!, { uid: 9, date: 1, size: 1 }] } }), store, account.id)).toBe(true);
   });
 
+  it("is the same when its mails have no date after 1970", async () => {
+    const { inbox } = await used();
+    const old: Mail[] = [-86_400_000, 0].map((date, i) => ({ uid: 11 + i, date, size: 5 }));
+    // As fetchDates keeps them.
+    store.upsertEmailCacheRows(old.map((m) => ({ accountId: account.id, mailboxId: inbox, uidvalidity: 1, uid: m.uid, internaldate: 1, size: m.size })));
+    expect(await isSameMailbox(server({ INBOX: { uidValidity: 1, mails: [...mails, ...old] } }), store, account.id)).toBe(true);
+  });
+
   it("is another one when the numbering is, or when the same numbers are other mails, or nothing can be compared", async () => {
     await used();
     expect(await isSameMailbox(server({ INBOX: { uidValidity: 7, mails } }), store, account.id)).toBe(false);

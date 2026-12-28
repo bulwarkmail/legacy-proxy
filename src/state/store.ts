@@ -97,6 +97,23 @@ export function nextStoredAttemptAt(
   return row.cred_first_refusal + row.cred_refusals * spacing;
 }
 
+export interface FolderOrder {
+  upTo: number;
+  lastDate: number;
+  mixed: boolean;
+}
+
+export interface InvitationMail {
+  uid: string;
+  messageId: string;
+  method: string;
+  sequence: number;
+  /** See the table: `sending` while it isn't known whether the server took it. */
+  state: "sending" | "sent" | "saved" | "past";
+  /** Epoch ms of the last step. */
+  at: number;
+}
+
 export interface MailboxRow {
   id: number;
   account_id: number;
@@ -194,6 +211,20 @@ CREATE TABLE IF NOT EXISTS mailbox_scan (
   PRIMARY KEY (account_id, mailbox_id)
 );
 
+-- What is known of the order by date of a folder's messages (jmap/dateOrder.ts).
+CREATE TABLE IF NOT EXISTS mailbox_order (
+  mailbox_id  INTEGER PRIMARY KEY REFERENCES mailbox(id) ON DELETE CASCADE,
+  uidvalidity INTEGER NOT NULL,
+  -- 1 once the server has sorted the folder, and so has read its dates.
+  sorted      INTEGER NOT NULL DEFAULT 0,
+  -- For a server that doesn't sort: the highest UID whose date was looked at,
+  -- and the last of the dates up to there.
+  up_to       INTEGER NOT NULL DEFAULT 0,
+  last_date   INTEGER NOT NULL DEFAULT 0,
+  -- 1 when the UIDs aren't in order of date.
+  mixed       INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS state_log (
   account_id INTEGER NOT NULL,
   kind       TEXT    NOT NULL,
@@ -210,6 +241,21 @@ CREATE TABLE IF NOT EXISTS blob_cache (
   body       BLOB NOT NULL,
   expires    INTEGER NOT NULL
 );
+-- Both columns are asked for with each new part, and expires is behind the
+-- body: without the index all the parts are read for it.
+CREATE INDEX IF NOT EXISTS blob_cache_expires ON blob_cache(expires, size);
+
+-- The email id a message got by a move, by the id it had before, for clients
+-- that still use that one (jmap/movedEmails.ts). NULL: moved, new id unknown.
+CREATE TABLE IF NOT EXISTS moved_email (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  old_id     TEXT    NOT NULL,
+  new_id     TEXT,
+  moved_at   INTEGER NOT NULL,
+  PRIMARY KEY (account_id, old_id)
+);
+CREATE INDEX IF NOT EXISTS moved_email_account_idx ON moved_email(account_id);
+CREATE INDEX IF NOT EXISTS moved_email_age_idx ON moved_email(moved_at);
 
 CREATE TABLE IF NOT EXISTS upload (
   id         TEXT PRIMARY KEY,
@@ -219,6 +265,8 @@ CREATE TABLE IF NOT EXISTS upload (
   body       BLOB NOT NULL,
   created_at INTEGER NOT NULL
 );
+-- As for blob_cache.
+CREATE INDEX IF NOT EXISTS upload_created ON upload(created_at);
 
 -- One row per account: the editable Identity properties (signatures, display
 -- name, replyTo, bcc). The base identity is always derived from the IMAP
@@ -322,6 +370,52 @@ CREATE TABLE IF NOT EXISTS orphaned_kind (
   since INTEGER NOT NULL
 );
 
+-- Mail that is being sent, until its draft is in Sent. A proxy that is killed
+-- in between finishes that at its next start (finishSending).
+CREATE TABLE IF NOT EXISTS sending (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  email_id   TEXT    NOT NULL,
+  -- 1 once the mail server took it, 0 while that isn't known.
+  taken      INTEGER NOT NULL,
+  -- JSON: what to do with the draft then.
+  after      TEXT    NOT NULL,
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (account_id, email_id)
+);
+
+-- Invitations and answers the proxy sent itself. The mail goes out before the
+-- event is saved, so a try that ends in between, or another proxy on the same
+-- data folder, must not send it again.
+CREATE TABLE IF NOT EXISTS invitation_mail (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  -- Hash of what the message says and whom it goes to.
+  key         TEXT    NOT NULL,
+  uid         TEXT    NOT NULL,
+  message_id  TEXT    NOT NULL,
+  method      TEXT    NOT NULL,
+  -- The event's SEQUENCE in it.
+  sequence    INTEGER NOT NULL,
+  -- sending: not known whether the server took it. sent: it did, and the event
+  -- isn't saved. saved: both. past: something newer was sent since.
+  state       TEXT    NOT NULL,
+  at          INTEGER NOT NULL,
+  -- Hashes of the addresses the server didn't take it for.
+  missed      TEXT,
+  PRIMARY KEY (account_id, key)
+);
+
+-- The guests the proxy invited, by hashes of the event's UID and their
+-- address: only they are told when it is cancelled. The rows go with the
+-- event, or a while after its last day.
+CREATE TABLE IF NOT EXISTS invited_guest (
+  account_id  INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  event       TEXT    NOT NULL,
+  guest       TEXT    NOT NULL,
+  -- End of the event's last day (epoch ms), NULL when it has none.
+  ends        INTEGER,
+  PRIMARY KEY (account_id, event, guest)
+) WITHOUT ROWID;
+
 -- What the proxy has to remember about itself, such as a step that is done
 -- once for a database.
 CREATE TABLE IF NOT EXISTS meta (
@@ -349,6 +443,7 @@ const ADDED_COLUMNS: { table: string; column: string; definition: string }[] = [
   { table: "identity_settings", column: "bcc", definition: "TEXT" },
   { table: "mailbox", column: "noselect", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "identity_extra", column: "bcc", definition: "TEXT" },
+  { table: "invitation_mail", column: "missed", definition: "TEXT" },
 ];
 
 /** Logged once by a start that rewrote values an earlier version stored, with their counts. */
@@ -407,6 +502,13 @@ export class Store {
   private stmts = new Map<string, Statement>();
 
   /**
+   * A random id of this data folder, made once. It goes with the accounts in a
+   * backup, and a new folder, which numbers its accounts from 1 again, gets
+   * another one.
+   */
+  readonly installationId: string;
+
+  /**
    * Opens `proxy.db` in `dataDir`. With `vaultKey` (the server passes it) the
    * sealed credentials are checked against the key first: a key that doesn't
    * open them throws {@link VaultKeyMismatch} before any row is changed, and
@@ -432,6 +534,15 @@ export class Store {
         }
       }
       if (vaultKey) this.prepareSealedValues(vaultKey, file);
+      // Up to 1.3.0 a folder's list was in order of UID. A client that keeps
+      // one from then has to ask again.
+      if (this.meta("list_order") !== "date") {
+        this.db.prepare(`UPDATE state_log SET state = state + 1 WHERE kind = 'email'`).run();
+        this.setMeta("list_order", "date");
+      }
+      // Of two proxies that start on a new folder at once, the second takes the first one's.
+      this.db.prepare(`INSERT OR IGNORE INTO meta(key, value) VALUES('installation_id', ?)`).run(crypto.randomUUID());
+      this.installationId = this.meta("installation_id")!;
     } catch (e) {
       this.db.close();
       throw e;
@@ -760,7 +871,7 @@ export class Store {
       const order = this.prep(
         `SELECT m.name, s.sort_order FROM mailbox_sort_order s JOIN mailbox m ON m.id = s.mailbox_id WHERE s.account_id = ? ORDER BY m.id`,
       ).all(accountId) as { name: string; sort_order: number }[];
-      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
+      for (const table of ["email_cache", "mailbox_scan", "blob_cache", "moved_email", "upload", "push_subscription", "mailbox_sort_order", "mailbox"]) {
         this.prep(`DELETE FROM ${table} WHERE account_id = ?`).run(accountId);
       }
       for (const { name, sort_order } of order) {
@@ -1294,8 +1405,9 @@ export class Store {
       .run(accountId, mailboxId);
   }
 
-  getEmailCacheUids(accountId: number, mailboxId: number): number[] {
-    const rows = this.prep(`SELECT uid FROM email_cache WHERE account_id = ? AND mailbox_id = ?`)
+  /** The messages of a folder in the thread index; with `all`, also those only something else is kept of (a date). */
+  getEmailCacheUids(accountId: number, mailboxId: number, all = false): number[] {
+    const rows = this.prep(`SELECT uid FROM email_cache WHERE account_id = ? AND mailbox_id = ?${all ? "" : " AND thread_id IS NOT NULL"}`)
       .all(accountId, mailboxId) as { uid: number }[];
     return rows.map((r) => r.uid);
   }
@@ -1315,6 +1427,158 @@ export class Store {
     txn(uids);
   }
 
+  /** Keeps the ids messages have after a move, by the ids before it, for a week and up to `max` per account. */
+  putMovedEmails(accountId: number, moves: [oldId: string, newId: string | null][], now = Date.now(), max = 10_000): void {
+    if (moves.length === 0) return;
+    this.db.transaction(() => {
+      const put = this.prep(`INSERT OR REPLACE INTO moved_email(account_id, old_id, new_id, moved_at) VALUES(?,?,?,?)`);
+      // Gmail keeps every message in All Mail, so one moved there again gets
+      // the id it had there before. The message is at that id now.
+      const back = this.prep(`DELETE FROM moved_email WHERE account_id = ? AND old_id = ?`);
+      for (const [oldId, newId] of moves) {
+        put.run(accountId, oldId, newId, now);
+        if (newId !== null) back.run(accountId, newId);
+      }
+      this.prep(`DELETE FROM moved_email WHERE moved_at < ?`).run(now - 7 * 24 * 60 * 60_000);
+      this.prep(
+        `DELETE FROM moved_email WHERE account_id = ? AND rowid <=
+         (SELECT rowid FROM moved_email WHERE account_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET ?)`,
+      ).run(accountId, accountId, max);
+    })();
+  }
+
+  /** Notes that a mail is being sent, or that the server took it. */
+  putSending(accountId: number, emailId: string, isTaken: boolean, after: unknown, now = Date.now()): void {
+    this.prep(`INSERT OR REPLACE INTO sending(account_id, email_id, taken, after, at) VALUES(?,?,?,?,?)`)
+      .run(accountId, emailId, isTaken ? 1 : 0, JSON.stringify(after), now);
+  }
+
+  dropSending(accountId: number, emailId: string): void {
+    this.prep(`DELETE FROM sending WHERE account_id = ? AND email_id = ?`).run(accountId, emailId);
+  }
+
+  /** What was being sent when the proxy ended. */
+  listSending(): { accountId: number; emailId: string; isTaken: boolean; after: unknown; at: number }[] {
+    const rows = this.prep(`SELECT account_id, email_id, taken, after, at FROM sending ORDER BY at`).all() as { account_id: number; email_id: string; taken: number; after: string; at: number }[];
+    return rows.map((r) => ({ accountId: r.account_id, emailId: r.email_id, isTaken: r.taken === 1, after: JSON.parse(r.after) as unknown, at: r.at }));
+  }
+
+  /** An invitation or answer that went out, or may have. */
+  invitationMail(accountId: number, key: string): InvitationMail | undefined {
+    return this.prep(`SELECT uid, message_id AS messageId, method, sequence, state, at FROM invitation_mail WHERE account_id = ? AND key = ?`)
+      .get(accountId, key) as InvitationMail | undefined;
+  }
+
+  /**
+   * Takes a message for sending: null when it is the caller's to send, else
+   * the row of whoever had it before. A try that has been `sending` since
+   * before `stale`, and a finished row still as it was at `seen`, can be
+   * taken over. One statement decides, so of two proxies only one gets it.
+   */
+  claimInvitationMail(accountId: number, key: string, m: Omit<InvitationMail, "state">, stale: number, seen?: number): InvitationMail | null {
+    const values = [m.uid, m.messageId, m.method, m.sequence, m.at] as const;
+    const taken = this.prep(
+      `INSERT INTO invitation_mail(uid, message_id, method, sequence, at, state, account_id, key) VALUES(?,?,?,?,?,'sending',?,?)
+       ON CONFLICT(account_id, key) DO NOTHING`,
+    ).run(...values, accountId, key).changes === 1;
+    if (taken) return null;
+    const again = this.prep(
+      `UPDATE invitation_mail SET uid = ?, message_id = ?, method = ?, sequence = ?, at = ?, state = 'sending'
+       WHERE account_id = ? AND key = ? AND ((state = 'sending' AND at < ?) OR (state IN ('sent', 'saved') AND at = ?))`,
+    ).run(...values, accountId, key, stale, seen ?? -1).changes === 1;
+    return again ? null : this.invitationMail(accountId, key) ?? null;
+  }
+
+  /** The server took the message, but not for `missed`. */
+  invitationSent(accountId: number, key: string, missed: string[] = [], now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'sent', missed = ?, at = ? WHERE account_id = ? AND key = ?`)
+      .run(missed.length ? missed.map((e) => Store.shortHash(e.toLowerCase())).join(" ") : null, now, accountId, key);
+  }
+
+  /** Whom of `emails` the server didn't take the message for. */
+  missedInvitation(accountId: number, key: string, emails: string[]): string[] {
+    const row = this.prep(`SELECT missed FROM invitation_mail WHERE account_id = ? AND key = ?`).get(accountId, key) as { missed: string | null } | undefined;
+    const missed = new Set(row?.missed?.split(" "));
+    return emails.filter((e) => missed.has(Store.shortHash(e.toLowerCase())));
+  }
+
+  /** The change the event's messages were about is saved, or was saved without them. */
+  invitationSaved(accountId: number, uid: string, now = Date.now()): void {
+    this.prep(`UPDATE invitation_mail SET state = 'saved', at = ? WHERE account_id = ? AND uid = ? AND state IN ('sent', 'sending')`).run(now, accountId, uid);
+  }
+
+  /** The message didn't go out. */
+  dropInvitationMail(accountId: number, key: string): void {
+    // With the one that went to those it hadn't reached.
+    this.prep(`DELETE FROM invitation_mail WHERE account_id = ? AND key IN (?, 'rest ' || ?)`).run(accountId, key, key);
+  }
+
+  /** The event's messages but those in `keep` are out of date. What a cancellation went out with stays known. */
+  invitationsPast(accountId: number, uid: string, keep: string[]): void {
+    const kept = new Set(keep);
+    const rows = this.prep(`SELECT key, method FROM invitation_mail WHERE account_id = ? AND uid = ? AND state <> 'past'`).all(accountId, uid) as { key: string; method: string }[];
+    for (const { key, method } of rows) {
+      // What went to those an earlier try missed belongs to the same message.
+      if (kept.has(key.replace(/^(?:rest )+/, ""))) continue;
+      if (method !== "CANCEL") this.dropInvitationMail(accountId, key);
+      else this.prep(`UPDATE OR REPLACE invitation_mail SET state = 'past', key = ? WHERE account_id = ? AND key = ?`).run(`past ${key}`, accountId, key);
+    }
+  }
+
+  /** The highest SEQUENCE a cancellation of the event went out with, null when none did. */
+  cancelledSequence(accountId: number, uid: string): number | null {
+    const row = this.prep(`SELECT MAX(sequence) AS n FROM invitation_mail WHERE account_id = ? AND uid = ? AND method = 'CANCEL'`).get(accountId, uid) as { n: number | null };
+    return row.n;
+  }
+
+  /** Whether a message of a new event may be waiting for its event. */
+  hasUnsavedInvitations(accountId: number): boolean {
+    return this.prep(`SELECT 1 FROM invitation_mail WHERE account_id = ? AND state IN ('sending', 'sent') LIMIT 1`).get(accountId) !== undefined;
+  }
+
+  pruneInvitationMail(before: number): void {
+    this.prep(`DELETE FROM invitation_mail WHERE at < ?`).run(before);
+  }
+
+  /** An event by its UID, or by its file without `.ics`, which the proxy names after the UID. */
+  private static eventKey(uid: string): string {
+    return Store.shortHash(uid.replace(/[^\w.@-]/g, "_"));
+  }
+  private static shortHash(s: string): string {
+    return crypto.createHash("sha256").update(s).digest("base64url").slice(0, 22);
+  }
+
+  /** Remembers whom the proxy invited to an event that is over at `ends`, and forgets meetings long over. */
+  putInvitedGuests(accountId: number, uid: string, emails: string[], ends: number | null, now = Date.now()): void {
+    const event = Store.eventKey(uid);
+    this.db.transaction(() => {
+      const put = this.prep(`INSERT OR IGNORE INTO invited_guest(account_id, event, guest) VALUES(?,?,?)`);
+      for (const e of emails) put.run(accountId, event, Store.shortHash(e.toLowerCase()));
+      this.prep(`UPDATE invited_guest SET ends = ? WHERE account_id = ? AND event = ?`).run(ends, accountId, event);
+      this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND ends < ?`).run(accountId, now - 30 * 24 * 60 * 60_000);
+    })();
+  }
+
+  isInvitedGuest(accountId: number, uid: string, email: string): boolean {
+    return this.prep(`SELECT 1 FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`)
+      .get(accountId, Store.eventKey(uid), Store.shortHash(email.toLowerCase())) !== undefined;
+  }
+
+  /** Forgets the guests of an event that is gone, or those in `emails` who were taken off it. */
+  dropInvitedGuests(accountId: number, uid: string, emails?: string[]): void {
+    const event = Store.eventKey(uid);
+    if (!emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ?`).run(accountId, event);
+    else for (const e of emails) this.prep(`DELETE FROM invited_guest WHERE account_id = ? AND event = ? AND guest = ?`).run(accountId, event, Store.shortHash(e.toLowerCase()));
+  }
+
+  /** The id the message got when it was moved: null when it isn't known, undefined when it wasn't moved. */
+  movedEmail(accountId: number, oldId: string): string | null | undefined {
+    const row = this.prep(`SELECT new_id FROM moved_email WHERE account_id = ? AND old_id = ?`).get(accountId, oldId) as
+      | { new_id: string | null }
+      | undefined;
+    return row?.new_id;
+  }
+
   // Everything the thread index needs, account-wide, ordered by receivedAt
   // ascending (the RFC 8621 §3 thread member order).
   getThreadIndexRows(accountId: number): ThreadIndexRow[] {
@@ -1324,6 +1588,42 @@ export class Store {
          ORDER BY internaldate ASC, uid ASC`,
       )
       .all(accountId) as ThreadIndexRow[];
+  }
+
+  /** What is known of the order by date of a folder; of a folder made anew under its name, nothing. */
+  folderOrder(mailboxId: number, uidvalidity: number): FolderOrder & { sorted: boolean } {
+    const r = this.prep(`SELECT sorted, up_to, last_date, mixed FROM mailbox_order WHERE mailbox_id = ? AND uidvalidity = ?`)
+      .get(mailboxId, uidvalidity) as { sorted: number; up_to: number; last_date: number; mixed: number } | undefined;
+    return { sorted: r?.sorted === 1, upTo: r?.up_to ?? 0, lastDate: r?.last_date ?? 0, mixed: r?.mixed === 1 };
+  }
+
+  putFolderSorted(mailboxId: number, uidvalidity: number, mixed: boolean): void {
+    this.prep(`INSERT OR REPLACE INTO mailbox_order(mailbox_id, uidvalidity, sorted, mixed) VALUES(?,?,1,?)`)
+      .run(mailboxId, uidvalidity, mixed ? 1 : 0);
+  }
+
+  putFolderDates(mailboxId: number, uidvalidity: number, o: FolderOrder): void {
+    this.prep(`INSERT OR REPLACE INTO mailbox_order(mailbox_id, uidvalidity, up_to, last_date, mixed) VALUES(?,?,?,?,?)`)
+      .run(mailboxId, uidvalidity, o.upTo, o.lastDate, o.mixed ? 1 : 0);
+  }
+
+  /** The dates kept (epoch ms) of these messages of a folder, as [uid, date]. For a few: one lookup each. */
+  emailDates(accountId: number, mailboxId: number, uidvalidity: number, uids: number[]): [number, number][] {
+    return this.prep(
+      `SELECT uid, internaldate FROM email_cache
+       WHERE account_id = ? AND mailbox_id = ? AND uid IN (SELECT value FROM json_each(?)) AND uidvalidity = ? AND internaldate > 0`,
+    ).raw().all(accountId, mailboxId, JSON.stringify(uids), uidvalidity) as [number, number][];
+  }
+
+  /**
+   * The next `limit` messages of a folder after the UID `after` that anything
+   * is kept of, by UID: [uid, date or 0, 1 when nothing but the date is kept].
+   */
+  emailDatesAfter(accountId: number, mailboxId: number, uidvalidity: number, after: number, limit: number): [number, number, number][] {
+    return this.prep(
+      `SELECT uid, internaldate, thread_id IS NULL AND envelope IS NULL AND bodystructure IS NULL FROM email_cache
+       WHERE account_id = ? AND mailbox_id = ? AND uid > ? AND uidvalidity = ? ORDER BY uid LIMIT ?`,
+    ).raw().all(accountId, mailboxId, after, uidvalidity, limit) as [number, number, number][];
   }
 
   getMailboxScan(accountId: number, mailboxId: number): MailboxScanRow | undefined {

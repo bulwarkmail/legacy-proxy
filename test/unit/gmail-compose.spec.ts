@@ -699,6 +699,13 @@ it("imports foreign mail into a writable mailbox through messages.import, mappin
   expect(get.mock.calls.some((c) => c[0] === "messages/imsg1" && c[2]?.format === "minimal")).toBe(true);
   expect(mutate.mock.calls.some((c) => c[0] === "drafts")).toBe(false);
 });
+it("imports a message saved with LF line ends with CRLF", async () => {
+  const { mail, mutate } = await setup();
+  const blob = await mail.upload(Buffer.from("From: a@example.test\nSubject: Old\n\nBody\n"), "message/rfc822");
+  await mail.methods()["Email/import"]!({ accountId: mail.accountId, emails: { m: { blobId: blob, mailboxIds: { l_INBOX: true } } } });
+  const call = mutate.mock.calls.find((c) => c[0] === "messages/import")!;
+  expect(call[3]).toMatchObject({ raw: Buffer.from("From: a@example.test\r\nSubject: Old\r\n\r\nBody\r\n").toString("base64url") });
+});
 it("answers a finished import as created when the stored message can't be read back", async () => {
   const { mail, get } = await setup();
   const raw = Buffer.from("From: a@example.test\r\nTo: writer@example.test\r\nSubject: Old\r\n\r\nBody\r\n");

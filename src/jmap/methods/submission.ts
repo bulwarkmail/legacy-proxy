@@ -7,12 +7,15 @@ import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
+import type { ImapPool } from "../../imap/pool.js";
 import { submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
 import { applyEmailUpdate } from "./email.js";
+import { refreshMailboxCounts } from "./mailbox.js";
 import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
+import { changeEmailState, reportedEmailState, type EmailStateView } from "../emailState.js";
 import { encodeEmailState } from "../../state/states.js";
 import { log } from "../../util/log.js";
 
@@ -256,22 +259,23 @@ async function resolveEnvelope(
 }
 
 /** The same mailbox, matching local part and domain case-insensitively and across IDN forms. */
-function sameMailbox(a: string, b: string): boolean {
-  const split = (s: string): [string, string] => {
-    const at = s.lastIndexOf("@");
-    return [s.slice(0, at), s.slice(at + 1)];
-  };
-  const domain = (d: string) => domainToASCII(d.toLowerCase()) || d.toLowerCase();
-  const [la, da] = split(a);
-  const [lb, db] = split(b);
-  return la.toLowerCase() === lb.toLowerCase() && domain(da) === domain(db);
+export function sameMailbox(a: string, b: string): boolean {
+  return mailboxKey(a) === mailboxKey(b);
+}
+
+/** The same text for all ways to write one mailbox. */
+export function mailboxKey(email: string): string {
+  const lower = email.toLowerCase();
+  const at = lower.lastIndexOf("@");
+  const domain = lower.slice(at + 1);
+  return `${lower.slice(0, at)}@${/^[a-z0-9.-]*$/.test(domain) ? domain : domainToASCII(domain) || domain}`;
 }
 
 /**
  * Bind identityId, MAIL FROM, and the message's From/Sender headers to the
  * authenticated account's identities. Returns the resolved identityId.
  */
-function verifySubmissionIdentity(
+export function verifySubmissionIdentity(
   raw: Buffer,
   mailFrom: string,
   requestedIdentityId: unknown,
@@ -364,9 +368,104 @@ function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string
   );
 }
 
+/** What the client wants done with a sent draft: the patch for Email/set, `{ mailboxIds: {} }` to delete it. Null for nothing. */
+function afterSending(args: EmailSubmissionSetArgs, tempId: string, gmail: boolean): Record<string, unknown> | null {
+  const isIt = (ref: string) => (ref.startsWith("#") ? ref.slice(1) : ref) === tempId;
+  if ((args.onSuccessDestroyEmail ?? []).some(isIt)) return { mailboxIds: {} };
+  const patch = Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1];
+  // Gmail files the sent copy itself, see below.
+  return patch ? (gmail ? { mailboxIds: {} } : (patch as Record<string, unknown>)) : null;
+}
+
+/** For a mail that went out: a fault of the database may not tell the client that it didn't. */
+function quietly(write: () => void): void {
+  try {
+    write();
+  } catch (e) {
+    log.error({ err: (e as Error).message }, "submission: it couldn't be noted what is left to do for a mail");
+  }
+}
+
+/** How long a sent draft is still looked for. */
+const FINISH_MS = 7 * 24 * 60 * 60_000;
+const FINISH_AGAIN_MS = 5_000;
+const FINISH_AGAIN_MAX_MS = 60 * 60_000;
+
+type Sending = ReturnType<Store["listSending"]>[number];
+
+/**
+ * Finishes what a proxy that was killed left half done: mail the server had
+ * taken goes from Drafts to where the client wanted it. Whether the server took
+ * one it hadn't confirmed can't be found out, so that stays where it is.
+ * `notes` are from before this start. Answers with those to try again.
+ */
+async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sending[]): Promise<Sending[]> {
+  const { store, pool } = ctx;
+  const left: Sending[] = [];
+  for (const note of notes) {
+    const { accountId, emailId, isTaken, after, at } = note;
+    // Sent once more meanwhile: that send sees to it.
+    if (!store.listSending().some((s) => s.accountId === accountId && s.emailId === emailId && s.at === at)) continue;
+    const account = store.getAccountById(accountId);
+    if (!account || !isTaken || Date.now() - at > FINISH_MS) {
+      if (account && !isTaken) log.warn({ accountId, emailId }, "submission: the proxy ended while this mail was sent; it may have gone out, and its draft is where it was");
+      store.dropSending(accountId, emailId);
+      continue;
+    }
+    let mayCopy = false;
+    try {
+      await pool.withConnection(account, "interactive", async (client) => {
+        // Without MOVE a move is a copy and then a delete: each try after a refused delete would add a copy.
+        mayCopy = !client.capabilities.has("MOVE");
+        const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store });
+        await refreshMailboxCounts(client, account, store, touched);
+      });
+      log.info({ accountId, emailId }, "submission: finished a mail that was sent before the proxy ended");
+    } catch (e) {
+      // For later, unless there is nothing left to do.
+      if (!(e instanceof JmapError && e.type === "notFound")) {
+        log.warn({ accountId, emailId, err: (e as Error).message }, "submission: a sent mail couldn't be moved from the drafts yet");
+        if (mayCopy) store.dropSending(accountId, emailId);
+        else left.push(note);
+        continue;
+      }
+      log.info({ accountId, emailId, err: e.message }, "submission: a mail sent before the proxy ended is no longer in the drafts");
+    }
+    store.dropSending(accountId, emailId);
+    store.bumpState(accountId, "email");
+    store.bumpState(accountId, "mailbox");
+  }
+  return left;
+}
+
+/**
+ * Does so now and again until all is done: after a restart of the whole
+ * machine the mail server can be up later than the proxy. Answers with what
+ * ends it.
+ */
+export function finishSendingInTime(ctx: { store: Store; pool: ImapPool }, notes: Sending[]): () => void {
+  let timer: NodeJS.Timeout | undefined;
+  let hasEnded = false;
+  const run = async (pause: number): Promise<void> => {
+    try {
+      notes = await finishSending(ctx, notes);
+    } catch (e) {
+      log.error({ err: (e as Error).message }, "mail sent before the last stop couldn't be finished");
+    }
+    if (notes.length === 0 || hasEnded) return;
+    timer = setTimeout(() => void run(Math.min(pause * 2, FINISH_AGAIN_MAX_MS)), pause);
+    timer.unref?.();
+  };
+  void run(FINISH_AGAIN_MS);
+  return () => {
+    hasEnded = true;
+    clearTimeout(timer);
+  };
+}
+
 export async function emailSubmissionSet(
   args: EmailSubmissionSetArgs,
-  ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store },
+  ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store; emailState?: EmailStateView },
 ): Promise<EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
 
@@ -378,6 +477,7 @@ export async function emailSubmissionSet(
   const { creds } = login;
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  const oldEmailState = reportedEmailState(ctx);
   const gmail = ctx.account.kind === "gmail";
   const identities = allIdentities(ctx.account, ctx.store);
 
@@ -412,6 +512,8 @@ export async function emailSubmissionSet(
       const env = await resolveEnvelope(raw, payload.envelope ?? null);
       const identityId = verifySubmissionIdentity(raw, env.from, payload.identityId, identities);
       const outgoing = gmail ? withFreshMessageId(stripBccHeader(raw)) : stripBccHeader(raw);
+      const after = afterSending(args, tempId, gmail);
+      if (after) ctx.store.putSending(ctx.account.id, payload.emailId, false, after);
       const result = await submit({
         provider,
         creds,
@@ -419,6 +521,7 @@ export async function emailSubmissionSet(
         rcptTo: env.to,
         raw: outgoing,
       });
+      if (after) quietly(() => ctx.store.putSending(ctx.account.id, String(payload.emailId), true, after));
       // The only record a send leaves on our side. Without it there is no way
       // to tell "never left the proxy" from "delivered, nobody answered".
       // Addresses are personal data, so they are only logged on request.
@@ -467,6 +570,7 @@ export async function emailSubmissionSet(
         },
         "submission failed",
       );
+      quietly(() => ctx.store.dropSending(ctx.account.id, String(payload.emailId)));
       notCreated[tempId] = toSetError(e);
     }
   }
@@ -491,12 +595,16 @@ export async function emailSubmissionSet(
   const implicitNotUpdated: Record<string, SetError> = {};
   const implicitNotDestroyed: Record<string, SetError> = {};
   const skipDestroy = new Set<string>();
+  const touched = new Set<number>();
+  const apply = async (emailId: string, patch: Record<string, unknown>) => {
+    for (const idx of await applyEmailUpdate(emailId, patch, ctx)) touched.add(idx);
+  };
   for (const tempId of args.onSuccessDestroyEmail ?? []) {
     const key = tempId.startsWith("#") ? tempId.slice(1) : tempId;
     const ok = successByTempId.get(key);
     if (!ok) continue;
     try {
-      await applyEmailUpdate(ok.emailId, { mailboxIds: {} }, ctx);
+      await apply(ok.emailId, { mailboxIds: {} });
       skipDestroy.add(ok.emailId);
       implicitDestroyed.push(ok.emailId);
     } catch (e) {
@@ -512,7 +620,7 @@ export async function emailSubmissionSet(
     // withFreshMessageId), so the draft goes instead of being filed again.
     if (gmail) {
       try {
-        await applyEmailUpdate(ok.emailId, { mailboxIds: {} }, ctx);
+        await apply(ok.emailId, { mailboxIds: {} });
         implicitDestroyed.push(ok.emailId);
       } catch (e) {
         implicitNotDestroyed[ok.emailId] = toSetErrorLike(e);
@@ -520,20 +628,24 @@ export async function emailSubmissionSet(
       continue;
     }
     try {
-      await applyEmailUpdate(ok.emailId, patch as Record<string, unknown>, ctx);
+      await apply(ok.emailId, patch as Record<string, unknown>);
       implicitUpdated[ok.emailId] = null;
     } catch (e) {
       implicitNotUpdated[ok.emailId] = toSetErrorLike(e);
     }
   }
 
+  // Also when it failed: the client is told.
+  for (const { emailId } of successByTempId.values()) quietly(() => ctx.store.dropSending(ctx.account.id, emailId));
+
   if (Object.keys(created).length > 0) {
     ctx.store.bumpState(ctx.account.id, "submission");
-    ctx.store.bumpState(ctx.account.id, "email");
+    changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
     // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
     // into Sent or destroy it, both of which shift folder counts. Bump
     // Mailbox too so caches drop the now-wrong unread/total numbers.
     ctx.store.bumpState(ctx.account.id, "mailbox");
+    if (touched.size > 0) await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
   }
 
   const primary: EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
@@ -554,11 +666,10 @@ export async function emailSubmissionSet(
     implicitDestroyed.length > 0 ||
     Object.keys(implicitNotDestroyed).length > 0;
   if (hasImplicit) {
-    const emailModseq = ctx.store.getState(ctx.account.id, "email");
     const implicitEmailSet: Record<string, unknown> = {
       accountId: args.accountId,
-      oldState: encodeEmailState({ uidvalidity: 0, modseq: Math.max(0, emailModseq - 1) }),
-      newState: encodeEmailState({ uidvalidity: 0, modseq: emailModseq }),
+      oldState: encodeEmailState({ uidvalidity: 0, modseq: oldEmailState }),
+      newState: encodeEmailState({ uidvalidity: 0, modseq: reportedEmailState(ctx) }),
       created: null,
       notCreated: null,
       updated: Object.keys(implicitUpdated).length ? implicitUpdated : null,

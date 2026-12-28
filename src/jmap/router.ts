@@ -1,6 +1,6 @@
 import { log } from "../util/log.js";
 import { JmapError, invalidArguments, unknownMethod } from "./errors.js";
-import { harvestCreatedIds, resolveArgs, type CreatedIds } from "./refs.js";
+import { harvestCreatedIds, MAX_DEPTH, resolveArgs, type CreatedIds } from "./refs.js";
 import { describeArgs, describeTrace, newTrace, runTraced } from "./trace.js";
 
 export type MethodCall = [string, Record<string, unknown>, string];
@@ -54,8 +54,8 @@ export interface ResponseEnvelope {
   sessionState: string;
 }
 
-/** Handlers are bound by the server; dispatch does not know their transport. */
-export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>) => Promise<unknown>>>;
+/** Handlers are bound by the server; dispatch does not know their transport. `using` is what the client says it understands. */
+export type MethodTable = Readonly<Record<string, (args: Record<string, unknown>, using?: ReadonlySet<string>) => Promise<unknown>>>;
 
 export interface DispatchContext {
   methods: MethodTable;
@@ -117,6 +117,7 @@ const METHOD_CAPABILITY: Record<string, string> = {
   "SearchSnippet/get": "urn:ietf:params:jmap:mail",
   "Thread/get": "urn:ietf:params:jmap:mail",
   "Keyword/get": "https://bulwarkmail.com/ns/jmap/keywords",
+  "CalendarEvent/takeOver": "https://bulwarkmail.com/ns/jmap/invitation-updates",
   "Thread/changes": "urn:ietf:params:jmap:mail",
   "Identity/get": "urn:ietf:params:jmap:submission",
   "Identity/set": "urn:ietf:params:jmap:submission",
@@ -203,15 +204,18 @@ const MAX_PARALLEL_CALLS = 4;
  *
  * Deliberately conservative -- a literal string that merely starts with "#"
  * is treated as a reference. Being wrong that way costs a little parallelism;
- * being wrong the other way would reorder a dependency.
+ * being wrong the other way would reorder a dependency. Arguments nested
+ * deeper than resolveArgs goes count as one too: it refuses them in a call of
+ * their own.
  */
-export function hasCrossCallReference(args: unknown): boolean {
+export function hasCrossCallReference(args: unknown, depth = 0): boolean {
+  if (depth > MAX_DEPTH) return true;
   if (typeof args === "string") return args.length > 1 && args.startsWith("#");
   if (args == null || typeof args !== "object") return false;
-  if (Array.isArray(args)) return args.some(hasCrossCallReference);
+  if (Array.isArray(args)) return args.some((v) => hasCrossCallReference(v, depth + 1));
   for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
     if (k.startsWith("#")) return true;
-    if (hasCrossCallReference(v)) return true;
+    if (hasCrossCallReference(v, depth + 1)) return true;
   }
   return false;
 }
@@ -256,7 +260,7 @@ async function runCall(
       throw unknownMethod(name);
     }
     checkObjectLimits(name, args, ctx);
-    const result = await runTraced(trace, () => handler(args));
+    const result = await runTraced(trace, () => handler(args, using));
     const ms = Date.now() - t0;
     // What was asked and where the time went, so a slow call names its cause.
     if (ms >= 250)

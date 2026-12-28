@@ -10,7 +10,10 @@ services:
       # This machine only, for a reverse proxy with HTTPS on it.
       - "127.0.0.1:${PORT:-8080}:8080"
     env_file:
-      # Optional. Every setting is listed at https://bulwarkmail.org/docs/imap-proxy
+      # Behind a reverse proxy, set TRUST_PROXY to its address in here, or all
+      # its clients count as one when passwords are wrong. The README says how.
+      # Every other setting is optional and listed at
+      # https://bulwarkmail.org/docs/imap-proxy
       - path: .env
         required: false
     volumes:

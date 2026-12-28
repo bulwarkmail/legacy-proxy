@@ -15,6 +15,9 @@ import { simpleParser } from "mailparser";
 import { Store, type AccountRow } from "../../src/state/store.js";
 import { sealCredentials, sealPlace } from "../../src/auth/credentials.js";
 import { emailSubmissionGet, emailSubmissionSet, isPlainAddress } from "../../src/jmap/methods/submission.js";
+import { EmailStateView } from "../../src/jmap/emailState.js";
+import { SIDE_RESPONSES } from "../../src/jmap/router.js";
+import { encodeEmailState } from "../../src/state/states.js";
 import { encodeEmailId } from "../../src/mapping/ids.js";
 import { buildRfc822 } from "../../src/mapping/buildMime.js";
 import type { AppConfig } from "../../src/util/config.js";
@@ -127,6 +130,23 @@ const send = (envelope?: Record<string, unknown>) =>
     { cfg, account, client, store },
   );
 const mail = (headers: string) => Buffer.from(`${headers}\r\nSubject: x\r\n\r\nhi\r\n`);
+
+it("the answer for the mail that was sent has the Email state from before it, also when something else moved it meanwhile", async () => {
+  draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+  const state = (n: number) => encodeEmailState({ uidvalidity: 0, modseq: n });
+  for (const elsewhere of [0, 1]) {
+    const before = store.getState(account.id, "email");
+    const fetchOne = async () => {
+      for (let i = 0; i < elsewhere; i++) store.bumpState(account.id, "email");
+      return { source: draft };
+    };
+    const res = await emailSubmissionSet(
+      { accountId: String(account.id), create: { s: { emailId } }, onSuccessDestroyEmail: ["#s"] },
+      { cfg, account, client: { ...client, fetchOne } as unknown as ImapFlow, store, emailState: new EmailStateView(store, account.id) },
+    );
+    expect(res[SIDE_RESPONSES]![0]![1]).toMatchObject({ oldState: state(before), newState: state(elsewhere ? before : before + 1) });
+  }
+});
 
 describe("a recipient is delivered to the address the user was shown", () => {
   it("derived envelope: a To header at corp.example is not sent to evil.example", async () => {

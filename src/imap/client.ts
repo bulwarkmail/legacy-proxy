@@ -5,11 +5,30 @@ import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
+import "./encodedWords.js";
+import { trimAnswer, type Answer } from "./trimAnswer.js";
 
 export interface ImapConnOpts {
   provider: ProviderConfig;
   creds: Credentials;
 }
+
+const MB = 1024 * 1024;
+
+/**
+ * How much one answer of the server may hold until it has accepted the login:
+ * a greeting, its capabilities and namespaces, a few kB with any server.
+ */
+const SIGN_IN_LIMITS = { maxLineLength: MB / 4, maxLiteralSize: MB / 4, maxResponseSize: MB / 2 };
+
+/**
+ * The same for the mailbox. A line is the longest for the search result of a
+ * whole folder (8 MB for a million messages) or for a mail with thousands of
+ * recipients; a literal is a whole mail or one of its parts, and mail servers
+ * take up to 150 MB. One answer past these ends the connection, so they are
+ * well above what a mail can reach.
+ */
+const MAIL_LIMITS = { maxLineLength: 64 * MB, maxLiteralSize: 256 * MB, maxResponseSize: 384 * MB };
 
 export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   const { provider, creds } = opts;
@@ -38,6 +57,7 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     ...(provider.imap.checked ? { tls: checkedConnection(provider.imap.host) as object } : {}),
     auth,
     logger: imapflowLogger,
+    ...SIGN_IN_LIMITS,
   });
   // imapflow reports a socket timeout or reset as an 'error' event, and an
   // EventEmitter with no listener throws it from a timer: an uncaught
@@ -48,6 +68,12 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     log.debug({ host: provider.imap.host, ...imapErrorDetails(err) }, "imap connection error");
   });
   await client.connect();
+  // imapflow has the limits in one place for the whole connection, its reader.
+  const { streamer } = client as unknown as { streamer?: { push(answer: Answer | null, ...rest: unknown[]): boolean } };
+  if (streamer) {
+    const push = streamer.push.bind(streamer);
+    Object.assign(streamer, MAIL_LIMITS, { push: (answer: Answer | null, ...rest: unknown[]) => push(answer && trimAnswer(answer), ...rest) });
+  }
   log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
   return client;
 }

@@ -12,6 +12,12 @@ describe("JMAP back-references", () => {
     const args = { "#ids": { resultOf: "c1", name: "Mailbox/get", path: "/x" } };
     expect(() => resolveArgs(args, prior)).toThrow(expect.objectContaining({ type: "invalidResultReference" }));
   });
+  it("refuses arguments nested thousands of levels deep, not a filter of twenty", () => {
+    const nested = (n: number) => JSON.parse('{"conditions":['.repeat(n) + "]}".repeat(n)) as object;
+    expect(resolveArgs({ filter: nested(20) }, {})).toEqual({ filter: nested(20) });
+    expect(() => resolveArgs({ filter: nested(3000) }, {})).toThrow(/nested/);
+  });
+
   it("jsonPointer walks objects and arrays", () => {
     expect(jsonPointer({ a: { b: [10, 20, 30] } }, "/a/b/2")).toBe(30);
   });

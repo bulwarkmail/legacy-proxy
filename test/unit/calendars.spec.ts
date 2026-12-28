@@ -39,6 +39,10 @@ let noEtags = false;
 let bareStatus = false;
 // Answers a Depth-1 PROPFIND on a calendar with its own href written as an absolute URL without the slash.
 let oddSelfHref = false;
+// Reports privileges: "birthdays" can only be read, every other calendar written to.
+let readOnly = false;
+// Refuses a calendar-description in PROPPATCH.
+let noDescription = false;
 const propOf = (body: string, name: string) => new RegExp(`<[A-Z]:${name}>([^<]*)</[A-Z]:${name}>`).exec(body)?.[1];
 const logChange = (href: string, gone: boolean) => changeLog.push({ seq: ++syncSeq, href, gone });
 // Like real servers, answer with percent-encoded hrefs (`@` -> `%40`).
@@ -60,6 +64,8 @@ beforeEach(() => {
   noEtags = false;
   bareStatus = false;
   oddSelfHref = false;
+  readOnly = false;
+  noDescription = false;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const auth = (init.headers as Record<string, string>).Authorization;
     if (auth !== "Basic " + Buffer.from("dav-user:dav-pw").toString("base64")) return new Response("", { status: 401 });
@@ -85,6 +91,7 @@ beforeEach(() => {
           `<D:response><D:href>${href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>${c.name}</D:displayname>` +
           (c.color ? `<x:calendar-color xmlns:x="http://apple.com/ns/ical/">${c.color}</x:calendar-color>` : "") +
           (c.order ? `<x:calendar-order xmlns:x="http://apple.com/ns/ical/">${c.order}</x:calendar-order>` : "") +
+          (readOnly ? `<D:current-user-privilege-set><D:privilege><D:read/></D:privilege>${href.includes("birthdays") ? "" : "<D:privilege><D:write-content/></D:privilege>"}</D:current-user-privilege-set>` : "") +
           (c.desc ? `<C:calendar-description>${c.desc}</C:calendar-description>` : "") +
           (plainServer ? "" : `<D:sync-token>http://t/${syncSeq}</D:sync-token>`) + `</D:prop></D:propstat></D:response>`).join("") +
         (birthdaysCtag === null ? "" : `<D:response><D:href>/cal/u/bday/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Birthdays</D:displayname><CS:getctag xmlns:CS="http://calendarserver.org/ns/">${birthdaysCtag}</CS:getctag></D:prop></D:propstat></D:response>`),
@@ -124,6 +131,7 @@ beforeEach(() => {
     if (init.method === "PROPPATCH") {
       const c = collections.get(path);
       if (!c) return new Response("", { status: 404 });
+      if (noDescription && body.includes("calendar-description")) return new Response("", { status: 403 });
       const set = body.split("<D:remove>")[0]!;
       const tags = [["name", "displayname"], ["color", "calendar-color"], ["order", "calendar-order"], ["desc", "calendar-description"]] as const;
       for (const [k, tag] of tags.filter(([k]) => !oxQuirks || (k !== "order" && k !== "desc"))) {
@@ -194,6 +202,25 @@ it("leaves out an event that can't be converted and keeps the others", async () 
   expect(list.map((e) => e.uid)).toEqual(["u1"]);
   expect(notFound).toHaveLength(1);
   expect((await calendarEventQuery({ accountId: "1", filter: { text: "lunch" } }, ctx)).ids).toHaveLength(1);
+});
+
+it("offers a read-only calendar as one and takes the first writable one as the default", async () => {
+  readOnly = true;
+  collections = new Map([["/cal/u/birthdays/", { name: "Birthdays" }], ["/cal/u/work/", { name: "Work" }]]);
+  const { list } = await calendarGet({ accountId: "1" }, plainCtx());
+  expect(list.map((c) => [c.name, c.isDefault, c.myRights.mayWriteAll, c.myRights.mayDelete])).toEqual([
+    ["Birthdays", false, false, false],
+    ["Work", true, true, true],
+  ]);
+  const res = await calendarEventSet({ accountId: "1", create: { n: { uid: "new", title: "T", start: "2026-10-05T10:00:00", timeZone: "Etc/UTC", duration: "PT1H" } } }, plainCtx());
+  expect(res.notCreated).toBeNull();
+  expect(store.has("/cal/u/work/new.ics")).toBe(true);
+});
+
+it("pages events by anchor", async () => {
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2"), etag: `"9"` });
+  const { ids } = await calendarEventQuery({ accountId: "1" }, plainCtx());
+  expect(await calendarEventQuery({ accountId: "1", anchor: ids[0]!, anchorOffset: 1, limit: 5 }, plainCtx())).toMatchObject({ position: 1, total: 2, ids: [ids[1]] });
 });
 
 it("filters by uid and refuses filters it can't evaluate", async () => {
@@ -269,6 +296,7 @@ it("parses uploaded .ics files and invitation parts, reporting unknown or event-
   const fakeStore = {
     getUpload: (id: string, accountId: number) => (accountId === 1 && uploads.has(id) ? { ctype: "text/calendar", body: uploads.get(id)! } : null),
     getCachedBlob: () => null,
+    movedEmail: () => undefined,
     prep: () => ({ get: (mailboxIdx: number) => (mailboxIdx === 7 ? { id: 7, name: "INBOX" } : undefined) }),
   } as unknown as Store;
   const downloads: unknown[][] = [];
@@ -290,6 +318,29 @@ it("parses uploaded .ics files and invitation parts, reporting unknown or event-
   expect(res.notParsable).toEqual(["Utodo"]);
   expect(res.notFound).toEqual(["Umissing", gone, "garbage"]);
   await expect(calendarEventParse({ accountId: "2", blobIds: [] }, ctx)).rejects.toThrow();
+});
+
+it("reads an invitation of any size, but a whole calendar only from an upload", async () => {
+  const events = (n: number, extra = "") => Buffer.from(`BEGIN:VCALENDAR\r\n${Array.from({ length: n }, (_, i) => `BEGIN:VEVENT\r\nUID:u${i}\r\nDTSTART:20261007T120000Z\r\n${extra}END:VEVENT\r\n`).join("")}END:VCALENDAR`);
+  const part = (partId: string) => encodeBlobId(encodeEmailId({ accountIdx: 1, mailboxIdx: 7, uidvalidity: 1, uid: 42 }), partId);
+  const file = "QUJD".repeat(1_000_000).replace(/(.{72})/g, "$1\r\n ");
+  const dates = `EXDATE:${"20261008T120000Z, ".repeat(30_000)}\r\n`;
+  const parts = new Map([[part("1"), events(1, `ATTACH;ENCODING=BASE64;VALUE=BINARY:${file}\r\n`)], [part("2"), events(6000)], [part("3"), events(1, dates)]]);
+  const store = {
+    getUpload: () => ({ ctype: "text/calendar", body: events(6000) }),
+    getCachedBlob: (id: string) => ({ ctype: "text/calendar", body: parts.get(id)! }),
+  } as unknown as Store;
+  const res = await calendarEventParse({ accountId: "1", blobIds: ["Ucalendar", ...parts.keys()] }, { account: { id: 1 } as AccountRow, store, pool: {} as ImapPool });
+  expect(res.parsed["Ucalendar"]).toHaveLength(6000);
+  expect(res.parsed[part("1")]).toHaveLength(1);
+  expect(res.notParsable).toEqual([part("2"), part("3")]);
+});
+
+it("takes a scheduling address that isn't percent-encoded properly as written", async () => {
+  vi.stubGlobal("fetch", async () => ms(`<D:response><D:href>/p/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/p/</D:href></D:current-user-principal><C:calendar-user-address-set><D:href>mailto:50%zz@example.org</D:href><D:href preferred="1">mailto:a%2Bb@example.org</D:href></C:calendar-user-address-set></D:prop></D:propstat></D:response>`));
+  const provider = { caldav: { host: "dav.example", port: 443, secure: true } } as ProviderConfig;
+  const ctx: CalendarCtx = { account: { id: 1 } as AccountRow, provider, creds: { mech: "PLAIN", username: "mail", password: "x" } };
+  expect(await calendarUserAddresses(ctx)).toEqual(["a+b@example.org", "50%zz@example.org"]);
 });
 
 it("evaluates a range and calendars sent as nested AND / OR", async () => {
@@ -483,6 +534,14 @@ it("reports what a server kept when it drops description and order", async () =>
   const upd = await calendarSet({ accountId: "1", update: { [id]: { name: "Neu", sortOrder: 3 } } }, ctx);
   expect(upd.updated![id]).toEqual({ sortOrder: 1 });
   expect((await calendarGet({ accountId: "1" }, ctx)).list[1]).toMatchObject({ name: "Neu" });
+});
+
+it("reports a calendar as created when only its description is refused", async () => {
+  noDescription = true;
+  const res = await calendarSet({ accountId: "1", create: { n: { name: "Team", description: "Everyone" } } }, plainCtx());
+  expect(res.notCreated).toBeNull();
+  expect(res.created!.n).toMatchObject({ description: null });
+  expect([...collections.values()].map((c) => c.name)).toEqual(["Work", "Team"]);
 });
 
 it("keeps the calendar server's answer out of a refused PROPPATCH's error", async () => {

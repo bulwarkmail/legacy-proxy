@@ -133,7 +133,7 @@ describe("what the login limits hold and what they leave alone", () => {
   });
 
   it("answers a failed login without the mail server's text", async () => {
-    const res = await loginFrom("10.1.0.7", { username: "carol@test.local", password: "wrong" });
+    const res = await loginFrom("10.1.7.7", { username: "carol@test.local", password: "wrong" });
     expect(res.statusCode).toBe(401);
     expect(res.json()).toEqual({ error: "auth failed" });
   });

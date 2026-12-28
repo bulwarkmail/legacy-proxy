@@ -9,6 +9,10 @@ describe("push target check", () => {
       expect(isPrivateAddress(a), a).toBe(false);
   });
 
+  it.each(["64:ff9b:1::808:808", "64:ff9b:1:7f00:0:100::", "::ffff:0:7f00:1", "::7f00:1", "::1", "::ffff:0:0:0", "::ffff:0:0:1", "::ffff:0:0:ffff", "::2", "::0.0.1.1", "64:ff9b:1::1"])("flags %s, which ends up at an address that is not public", (address) => {
+    expect(isPrivateAddress(address)).toBe(true);
+  });
+
   it("rejects URLs that resolve to private hosts", async () => {
     await expect(assertPublicPushTarget("https://127.0.0.1/x")).rejects.toThrow();
     await expect(assertPublicPushTarget("https://[::1]:8443/x")).rejects.toThrow();

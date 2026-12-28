@@ -32,16 +32,22 @@ interface PriorResults {
 // id returned by the corresponding `*/set { create }` call.
 export type CreatedIds = Map<string, string>;
 
+// Filters, body structures and patches are nested a few levels deep. Every
+// handler goes through them level by level, so this is the place to stop.
+export const MAX_DEPTH = 100;
+
 export function resolveArgs(args: Json, prior: PriorResults, createdIds?: CreatedIds): Json {
-  return resolveArgsInner(args, prior, createdIds, true);
+  return resolveArgsInner(args, prior, createdIds, 0);
 }
 
 function resolveArgsInner(
   args: Json,
   prior: PriorResults,
   createdIds: CreatedIds | undefined,
-  topLevel: boolean,
+  depth: number,
 ): Json {
+  if (depth > MAX_DEPTH) throw new JmapError("invalidArguments", `arguments are nested more than ${MAX_DEPTH} levels deep`);
+  const topLevel = depth === 0;
   if (typeof args === "string") {
     // String creation reference: `#name` → resolved id, otherwise leave as-is.
     if (createdIds && args.length > 1 && args.startsWith("#")) {
@@ -53,7 +59,7 @@ function resolveArgsInner(
   }
   if (args == null || typeof args !== "object") return args;
   if (Array.isArray(args)) {
-    return args.map((v) => resolveArgsInner(v, prior, createdIds, false));
+    return args.map((v) => resolveArgsInner(v, prior, createdIds, depth + 1));
   }
   const o = args as Record<string, Json>;
   const out: Record<string, Json> = {};
@@ -94,7 +100,7 @@ function resolveArgsInner(
       }
       out[k.slice(1)] = resolved;
     } else {
-      out[outKey] = resolveArgsInner(v, prior, createdIds, false);
+      out[outKey] = resolveArgsInner(v, prior, createdIds, depth + 1);
     }
   }
   return out;

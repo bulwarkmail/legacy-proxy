@@ -55,6 +55,7 @@ function imapClient(inbox: Inbox) {
     on: vi.fn((event: string, fn: (ev?: unknown) => void) => handlers.set(event, fn)),
     mailboxOpen: vi.fn(async () => ({ path: "INBOX", ...inbox })),
     noop: vi.fn(async () => {}),
+    idle: vi.fn(async () => {}),
     logout: vi.fn(async () => {}),
   };
 }

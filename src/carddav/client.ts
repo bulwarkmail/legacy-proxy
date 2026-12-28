@@ -10,13 +10,17 @@
 // at element local-names. CardDAV servers (Stalwart, Radicale, SOGo, Baikal,
 // Apple Contacts Server, …) all emit predictable XML for these requests.
 
+import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
+import { getHeapStatistics } from "node:v8";
 import type { Credentials } from "../auth/credentials.js";
 import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
 import type { DavConfig } from "../util/config.js";
 import { checkedFetch } from "../util/checkedFetch.js";
+import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
+import { elements, firstElement, replaceSections } from "../util/xml.js";
 
 export interface CardDavOpts {
   host: string;
@@ -54,16 +58,19 @@ export interface AddressBookInfo {
   href: string;
   displayName: string;
   description: string | null;
-  /** ctag or sync-token, when offered. Used to derive a JMAP state string. */
+  /** ctag or sync-token, when offered, else a digest of the cards' etags. Used to derive a JMAP state string. */
   ctag: string | null;
   /** The current user's privileges on the book, null when not reported. */
   privileges: string[] | null;
+  /** Whether the server names it as the default book. */
+  isDefault?: boolean;
 }
 
 export interface VCardResource {
   /** Server path of the .vcf resource. */
   href: string;
   etag: string | null;
+  /** The card; "" for one that is there but too large to be read. */
   data: string;
 }
 
@@ -87,38 +94,85 @@ const DISCOVERY_TTL_MS = 60 * 60_000;
 // The address-book list is a single Depth:1 PROPFIND, but the same JMAP
 // envelope typically asks for it three or four times over. Cache it briefly.
 // Correctness comes from invalidation, not the TTL: every write this client
-// issues drops the entry (a PUT changes the book's ctag, which feeds the JMAP
-// state string), so the re-read the mutating paths do after a change still
-// sees the server's new truth.
+// issues drops the entry and the listings below (a PUT changes the book's
+// ctag, which feeds the JMAP state string), so the re-read the mutating paths
+// do after a change still sees the server's new truth.
 interface BookListEntry {
   books: AddressBookInfo[];
+  /** The ctag the server names for each; null when it has none. */
+  versions: Map<string, string | null>;
   at: number;
 }
 const bookListCache = new Map<string, BookListEntry>();
 const BOOK_LIST_TTL_MS = 15_000;
 
-// Per-collection resource listing (href + etag), same lifetime rules as the
-// book list above. Two callers want it: ContactCard/query, which turns it
-// straight into ids, and multiGet, which uses the etags to decide which cards
-// it already holds.
+// Per-collection resource listing (href + etag). Two callers want it:
+// ContactCard/query, which turns it straight into ids, and multiGet, which uses
+// the etags to decide which cards it already holds.
+//
+// Listing a large book costs its server seconds, and loading one takes a client
+// longer than the book list above is kept. So a listing holds as long as the
+// server names the same version (ctag) of the book, which is asked for again
+// with each book list. Without a version it is good for one book list only.
+// The upper limit is for a server whose ctag doesn't move when it should.
 interface ResourceListEntry {
   resources: Array<{ href: string; etag: string | null }>;
+  etags: Map<string, string | null>;
+  /** The book's version when the listing was asked for; null when the server names none. */
+  version: string | null;
   at: number;
 }
 const resourceListCache = new Map<string, ResourceListEntry>();
-const RESOURCE_LIST_TTL_MS = 15_000;
+const RESOURCE_LIST_TTL_MS = 2 * 60_000;
+
+// Counts the writes sent and answered. A listing that was under way meanwhile
+// may lack one of them and is not cached.
+let writes = 0;
+
+/**
+ * What is being asked for right now, by what and for whom: a client that opens
+ * its contacts twice at the same moment has the server read them once. A write
+ * in between makes it another question (`writes` is part of the key).
+ */
+const underWay = new Map<string, Promise<unknown>>();
+
+function askOnce<T>(key: string, ask: () => Promise<T>): Promise<T> {
+  const running = underWay.get(key);
+  if (running) return running as Promise<T>;
+  const asked = ask().finally(() => {
+    if (underWay.get(key) === asked) underWay.delete(key);
+  });
+  underWay.set(key, asked);
+  return asked;
+}
+
+/** Store an entry and let go of the ones past their time, which nobody reads again. */
+export function rememberEntry<T extends { at: number }>(cache: Map<string, T>, key: string, entry: T, ttl: number): void {
+  for (const [k, e] of cache) if (entry.at - e.at >= ttl) cache.delete(k);
+  cache.set(key, entry);
+}
 
 // vCard bodies keyed by (identity, href, etag). An etag names an exact byte
 // sequence, so an entry can never be wrong for its key -- the only staleness
-// is in the etag we matched it against, which comes from resourceListCache and
-// is therefore bounded by that cache's TTL, not this one's. A contacts app
-// re-reads the whole book on every load, so this drops nearly all the REPORT
-// traffic in steady state.
+// is in the etag we matched it against, which comes from resourceListCache. A
+// contacts app re-reads the whole book on every load, so this drops nearly all
+// the REPORT traffic in steady state. "" stands for one that is too large.
 //
-// Insertion-ordered Map as a crude LRU: the bound exists to stop an enormous
-// address book from pinning memory, not to manage a working set.
+// Insertion-ordered Map as a crude LRU: the bound exists to stop enormous
+// address books from pinning memory, not to manage a working set. It counts
+// characters, as a card with a photo is a hundred times one without: a number
+// of cards would either pin gigabytes or lose a large book each time it is read.
 const vcardCache = new Map<string, string>();
-const VCARD_CACHE_MAX = 5_000;
+/**
+ * 256 million, or an eighth of the bytes the process has when that is less:
+ * a card with one letter outside Latin-1 takes two bytes a character. Tests
+ * lower it.
+ */
+export const vcardCacheLimits = { maxChars: Math.min(256 * 1024 * 1024, getHeapStatistics().heap_size_limit / 8) };
+/** What an entry takes beside its text. */
+const ENTRY_CHARS = 200;
+let vcardChars = 0;
+const charsOf = (key: string, data: string) => key.length + data.length + ENTRY_CHARS;
 
 // Also holds CalDAV iCalendar bodies (their keys carry the "|cal" identity).
 export function cachedBody(key: string): string | undefined {
@@ -127,15 +181,20 @@ export function cachedBody(key: string): string | undefined {
 
 export function rememberVCard(key: string, data: string): void {
   // Re-insert so a re-read moves the entry to the young end.
-  vcardCache.delete(key);
+  forgetVCard(key);
   vcardCache.set(key, data);
-  if (vcardCache.size <= VCARD_CACHE_MAX) return;
-  const drop = vcardCache.size - VCARD_CACHE_MAX;
-  let i = 0;
+  vcardChars += charsOf(key, data);
   for (const k of vcardCache.keys()) {
-    if (i++ >= drop) break;
-    vcardCache.delete(k);
+    if (vcardChars <= vcardCacheLimits.maxChars) break;
+    forgetVCard(k);
   }
+}
+
+function forgetVCard(key: string): void {
+  const data = vcardCache.get(key);
+  if (data === undefined) return;
+  vcardCache.delete(key);
+  vcardChars -= charsOf(key, data);
 }
 
 // HTTP methods that only read. Anything else invalidates the cached book list.
@@ -157,7 +216,8 @@ export const cardDavLimits = { timeoutMs: 30_000, maxResponseBytes: 20 * 1024 * 
 const isAbort = (e: unknown) =>
   (e as { name?: unknown } | null)?.name === "TimeoutError" || (e as { name?: unknown } | null)?.name === "AbortError";
 const tooSlow = () => new JmapError("serverUnavailable", "the contacts server did not answer in time");
-const tooLarge = () => new JmapError("serverUnavailable", "the contacts server's answer is too large");
+class TooLarge extends JmapError {}
+const tooLarge = () => new TooLarge("serverUnavailable", "the contacts server's answer is too large");
 
 async function fetchInTime(url: string, init: RequestInit, checked = false): Promise<Response> {
   try {
@@ -207,6 +267,8 @@ export function resetCardDavCaches(): void {
   bookListCache.clear();
   resourceListCache.clear();
   vcardCache.clear();
+  vcardChars = 0;
+  underWay.clear();
 }
 
 export function freshEntry<T extends { at: number }>(entry: T | undefined, ttl: number): T | null {
@@ -221,6 +283,8 @@ export class CardDavClient {
   private readonly authHeader: string;
   /** Cache identity: same server, same user => same discovery + book list. */
   protected readonly cacheKey: string;
+  /** The version (ctag) the server names for each book, as of the last list of them. */
+  private readonly versions = new Map<string, string | null>();
 
   constructor(opts: CardDavOpts) {
     this.opts = opts;
@@ -290,10 +354,12 @@ export class CardDavClient {
 
   private rememberDiscovery(patch: { principal?: string; home?: string }): void {
     const existing = freshEntry(discoveryCache.get(this.cacheKey), DISCOVERY_TTL_MS);
+    const now = Date.now();
+    for (const [k, e] of discoveryCache) if (now - e.at >= DISCOVERY_TTL_MS) discoveryCache.delete(k);
     discoveryCache.set(this.cacheKey, {
       principal: patch.principal ?? existing?.principal,
       home: patch.home ?? existing?.home,
-      at: existing?.at ?? Date.now(),
+      at: existing?.at ?? now,
     });
   }
 
@@ -303,20 +369,34 @@ export class CardDavClient {
    */
   async listAddressBooks(): Promise<AddressBookInfo[]> {
     const cached = freshEntry(bookListCache.get(this.cacheKey), BOOK_LIST_TTL_MS);
-    if (cached) return cached.books;
+    const { books, versions } = cached ?? (await askOnce(this.question("books"), () => this.readAddressBooks()));
+    this.versions.clear();
+    for (const [href, version] of versions) this.versions.set(href, version);
+    return books;
+  }
 
+  /** The key for askOnce. With the credentials: an answer to other ones is nobody else's. */
+  private question(what: string): string {
+    return [writes, this.cacheKey, this.authHeader, what].join("|");
+  }
+
+  private async readAddressBooks(): Promise<BookListEntry> {
     const home = await this.addressBookHome();
 
+    const before = writes;
     const xml = await this.propfind(home, 1, [
       "DAV:resourcetype",
       "DAV:displayname",
       "urn:ietf:params:xml:ns:carddav addressbook-description",
+      // On the home itself, by servers that have a default book.
+      "urn:ietf:params:xml:ns:carddav default-addressbook-URL",
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "DAV:current-user-privilege-set",
     ]);
 
     const responses = splitResponses(xml);
+    const named = responses.map((r) => pickHref(r, "default-addressbook-URL")).find(Boolean)?.replace(/\/*$/, "/");
     const books: AddressBookInfo[] = [];
     for (const r of responses) {
       if (!hasResourceType(r, "addressbook")) continue;
@@ -324,22 +404,59 @@ export class CardDavClient {
       if (!href) continue;
       books.push({
         href,
-        displayName: textOf(r, "displayname") ?? leafName(href),
-        description: textOf(r, "addressbook-description"),
-        ctag: textOf(r, "getctag") ?? textOf(r, "sync-token"),
+        // A property the server doesn't have comes back empty in a 404 propstat.
+        displayName: textOf(r, "displayname") || leafName(href),
+        description: textOf(r, "addressbook-description") || null,
+        ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         privileges: currentUserPrivileges(r),
+        ...(named && href.replace(/\/*$/, "/") === named ? { isDefault: true } : {}),
       });
     }
-    bookListCache.set(this.cacheKey, { books, at: Date.now() });
-    return books;
+    // The state comes from these books, so no listing older than them may be
+    // answered under it.
+    this.versions.clear();
+    for (const b of books) this.versions.set(b.href, b.ctag);
+    const versions = new Map(this.versions);
+    for (const [k, listing] of resourceListCache) {
+      if (k.startsWith(`${this.cacheKey}|`) && !this.isCurrent(k.slice(this.cacheKey.length + 1), listing)) resourceListCache.delete(k);
+    }
+    // Neither getctag nor sync-token is required by RFC 6352. For a book with
+    // neither, the etags of its cards tell whether something changed. Left
+    // null if that fails too.
+    await mapWithConcurrency(books.filter((b) => !b.ctag), 4, async (b) => {
+      b.ctag = await this.listResources(b.href).then(etagDigest, () => null);
+    });
+    const entry = { books, versions, at: Date.now() };
+    if (writes === before) rememberEntry(bookListCache, this.cacheKey, entry, BOOK_LIST_TTL_MS);
+    return entry;
+  }
+
+  /**
+   * Whether a listing is still what the server has. Without a version it is as
+   * good as the list of books it was read under: readAddressBooks drops it.
+   */
+  private isCurrent(bookHref: string, listing: ResourceListEntry): boolean {
+    return listing.version !== null && listing.version === this.versions.get(bookHref);
+  }
+
+  /** The kept listing of a book's cards, null when there is none that holds. */
+  private keptListing(bookHref: string): ResourceListEntry | null {
+    const kept = freshEntry(resourceListCache.get(`${this.cacheKey}|${bookHref}`), RESOURCE_LIST_TTL_MS);
+    return kept && (kept.version === null || this.isCurrent(bookHref, kept)) ? kept : null;
   }
 
   /** List the .vcf resources in a single address-book collection. */
   async listResources(bookHref: string): Promise<Array<{ href: string; etag: string | null }>> {
-    const listKey = `${this.cacheKey}|${bookHref}`;
-    const cached = freshEntry(resourceListCache.get(listKey), RESOURCE_LIST_TTL_MS);
-    if (cached) return cached.resources;
+    const kept = this.keptListing(bookHref);
+    if (kept) return kept.resources;
+    // The version from before the listing: one that is newer than the listing
+    // would have it pass for what the book holds.
+    const version = this.versions.get(bookHref) ?? null;
+    return askOnce(this.question(`cards ${version} ${bookHref}`), () => this.readResources(bookHref, version));
+  }
 
+  private async readResources(bookHref: string, version: string | null): Promise<Array<{ href: string; etag: string | null }>> {
+    const before = writes;
     const xml = await this.propfind(bookHref, 1, ["DAV:getetag", "DAV:resourcetype"]);
     const responses = splitResponses(xml);
     const out: Array<{ href: string; etag: string | null }> = [];
@@ -349,8 +466,15 @@ export class CardDavClient {
       if (!href) continue;
       out.push({ href, etag: textOf(r, "getetag") });
     }
-    resourceListCache.set(listKey, { resources: out, at: Date.now() });
+    const listing = { resources: out, etags: new Map(out.map((r) => [r.href, r.etag])), version, at: Date.now() };
+    if (writes === before) rememberEntry(resourceListCache, `${this.cacheKey}|${bookHref}`, listing, RESOURCE_LIST_TTL_MS);
     return out;
+  }
+
+  /** Drop the account's cached list of books and the listings of their cards. */
+  private forgetLists(): void {
+    bookListCache.delete(this.cacheKey);
+    for (const k of resourceListCache.keys()) if (k.startsWith(`${this.cacheKey}|`)) resourceListCache.delete(k);
   }
 
   /**
@@ -400,37 +524,47 @@ export class CardDavClient {
     return path.startsWith("/") && !path.startsWith("//") ? path : null;
   }
 
-  /** Current etag for a resource, from the cached listing of its collection. */
-  private knownEtag(bookHref: string, href: string): string | null {
-    const key = `${this.cacheKey}|${bookHref}`;
-    const cached = freshEntry(resourceListCache.get(key), RESOURCE_LIST_TTL_MS);
-    if (!cached) return null;
-    return cached.resources.find((r) => r.href === href)?.etag ?? null;
-  }
-
   private vcardKey(href: string, etag: string): string {
     return `${this.cacheKey}|${href}|${etag}`;
   }
 
   /**
    * Fetch a batch of vCards by href via `addressbook-multiget` (RFC 6352
-   * §8.7). One round trip per chunk.
+   * §8.7). One round trip per chunk, for the cards nobody holds or is asking
+   * for already.
    */
   async multiGet(bookHref: string, hrefs: string[]): Promise<VCardResource[]> {
-    if (hrefs.length === 0) return [];
-
-    // Serve anything whose current etag we know and whose body we already
-    // hold; only the remainder costs a REPORT.
+    const etags = this.keptListing(bookHref)?.etags;
     const out: VCardResource[] = [];
+    const awaited = new Map<Promise<VCardResource[]>, Set<string>>();
     const hrefsToFetch: string[] = [];
+    const version = this.versions.get(bookHref) ?? null;
+    const cardKey = (href: string) => this.question(`card ${version} ${href}`);
     for (const href of hrefs) {
-      const etag = this.knownEtag(bookHref, href);
-      const hit = etag ? vcardCache.get(this.vcardKey(href, etag)) : undefined;
+      const etag = etags?.get(href);
+      const hit = etag ? cachedBody(this.vcardKey(href, etag)) : undefined;
+      const running = underWay.get(cardKey(href)) as Promise<VCardResource[]> | undefined;
       if (etag && hit !== undefined) out.push({ href, etag, data: hit });
+      else if (running) awaited.set(running, (awaited.get(running) ?? new Set()).add(href));
       else hrefsToFetch.push(href);
     }
-    if (hrefsToFetch.length === 0) return out;
+    if (hrefsToFetch.length > 0) {
+      const asked = this.readCards(bookHref, hrefsToFetch, etags);
+      const keys = hrefsToFetch.map(cardKey);
+      for (const key of keys) underWay.set(key, asked);
+      try {
+        out.push(...(await asked));
+      } finally {
+        for (const key of keys) if (underWay.get(key) === asked) underWay.delete(key);
+      }
+    }
+    for (const [running, wanted] of awaited) out.push(...(await running).filter((r) => wanted.has(r.href)));
+    return out;
+  }
 
+  /** Asks for the cards, for fewer at a time while the answer is too large. One that is too large by itself is left out. */
+  private async readCards(bookHref: string, hrefsToFetch: string[], etags?: Map<string, string | null>): Promise<VCardResource[]> {
+    const out: VCardResource[] = [];
     const body =
       `<?xml version="1.0" encoding="utf-8" ?>\n` +
       `<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">\n` +
@@ -438,7 +572,22 @@ export class CardDavClient {
       hrefsToFetch.map((h) => `  <D:href>${escapeXml(h)}</D:href>`).join("\n") +
       `\n</C:addressbook-multiget>`;
 
-    const xml = await this.request("REPORT", bookHref, body, { Depth: "1" });
+    let xml: string;
+    try {
+      xml = await this.request("REPORT", bookHref, body, { Depth: "1" });
+    } catch (e) {
+      if (!(e instanceof TooLarge)) throw e;
+      if (hrefsToFetch.length < 2) {
+        const [href] = hrefsToFetch as [string];
+        log.warn({ href, maxBytes: cardDavLimits.maxResponseBytes }, "a contact is too large to be read; left out");
+        // Not asked for again until it changes: finding it takes several large answers.
+        const etag = etags?.get(href);
+        if (etag) rememberVCard(this.vcardKey(href, etag), "");
+        return [{ href, etag: etag ?? null, data: "" }];
+      }
+      const half = hrefsToFetch.length >> 1;
+      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];
+    }
     const responses = splitResponses(xml);
     for (const r of responses) {
       const href = extractHref(r);
@@ -462,9 +611,9 @@ export class CardDavClient {
   async putResource(
     href: string,
     vcard: string,
-    opts: { ifMatch?: string | null; contentType?: string; overwrite?: boolean } = {},
+    opts: { ifMatch?: string | null; contentType?: string; overwrite?: boolean; headers?: Record<string, string> } = {},
   ): Promise<{ etag: string | null }> {
-    const headers: Record<string, string> = { "Content-Type": opts.contentType ?? "text/vcard; charset=utf-8" };
+    const headers: Record<string, string> = { "Content-Type": opts.contentType ?? "text/vcard; charset=utf-8", ...opts.headers };
     if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
     else if (!opts.overwrite) headers["If-None-Match"] = "*";
     const res = await this.raw("PUT", href, vcard, headers);
@@ -548,12 +697,32 @@ export class CardDavClient {
     body: string | null,
     headers: Record<string, string> = {},
   ): Promise<Response> {
+    if (READ_METHODS.has(method.toUpperCase())) return this.send(method, path, body, headers);
+    // Any write invalidates the cached lists: a PUT or DELETE moves the
+    // collection's ctag (and so its JMAP state) and the resource's etag, and
+    // MKCOL / PROPPATCH change the set itself. They are dropped before the
+    // request, and again once it is over (also when it failed midway) for what
+    // was read while it was under way.
+    this.wrote();
+    try {
+      return await this.send(method, path, body, headers);
+    } finally {
+      this.wrote();
+    }
+  }
+
+  private wrote(): void {
+    writes++;
+    this.forgetLists();
+  }
+
+  private async send(
+    method: string,
+    path: string,
+    body: string | null,
+    headers: Record<string, string>,
+  ): Promise<Response> {
     let url = absolutise(this.origin, path);
-    // Any write invalidates the cached book list before it is issued: a PUT or
-    // DELETE moves the collection's ctag (and so its JMAP state), and MKCOL /
-    // PROPPATCH change the set itself. Dropping it up front rather than after
-    // means a write that fails midway can't leave a stale list behind.
-    if (!READ_METHODS.has(method.toUpperCase())) bookListCache.delete(this.cacheKey);
     // Redirects are followed here rather than by fetch, so every hop goes
     // through absolutise: the request and its Authorization header stay on
     // the configured origin, which also rules out a switch from https to http.
@@ -749,10 +918,24 @@ function isDotSegment(p: string): boolean {
 // encoder writes and some servers decode to a dot or a slash.
 const OVERLONG_UTF8 = /%(?:c0|c1)|%e0%[89][0-9a-f]|%f0%8[0-9a-f]/i;
 
-function leafName(href: string): string {
-  const trimmed = href.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return decodeURIComponent(idx >= 0 ? trimmed.slice(idx + 1) : trimmed);
+/** A path without the slashes at its end. */
+export function withoutTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === "/") end--;
+  return path.slice(0, end);
+}
+
+/** The last segment of a collection's path, its name when it has no other. */
+export function leafName(href: string): string {
+  const trimmed = withoutTrailingSlashes(href);
+  return decodeSegment(trimmed.slice(trimmed.lastIndexOf("/") + 1));
+}
+
+/** Stands in for the ctag of a collection without one; null when a member has no etag. */
+export function etagDigest(members: Array<{ href: string; etag: string | null }>): string | null {
+  if (members.some((m) => !m.etag)) return null;
+  const lines = members.map((m) => `${m.href}\u0000${m.etag}`).sort();
+  return "etags:" + crypto.createHash("sha1").update(lines.join("\u0000")).digest("base64url");
 }
 
 export function escapeXml(s: string): string {
@@ -802,37 +985,19 @@ function collectNamespaces(props: string[]): { prefix(uri: string): string; decl
 
 /** Split a multistatus body into one chunk per <response>. */
 export function splitResponses(xml: string): string[] {
-  const re = /<(?:[A-Za-z][\w-]*:)?response\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?response>/g;
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml)) !== null) {
-    if (m[1] !== undefined) out.push(m[1]);
-  }
-  return out;
+  return [...elements(xml, "response", "")].map((e) => e.content);
 }
 
 /** Pull the first <href> child, decoded. */
 export function extractHref(chunk: string): string | null {
-  const m = /<(?:[A-Za-z][\w-]*:)?href\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z][\w-]*:)?href>/i.exec(chunk);
-  if (!m || m[1] === undefined) return null;
-  try {
-    return decodeXmlText(m[1]).trim();
-  } catch {
-    return m[1].trim();
-  }
+  const href = firstElement(chunk, "href");
+  return href && decodeXmlText(href.content).trim();
 }
 
 /** Read the text content of the first element with the given local name. */
 export function textOf(chunk: string, localName: string): string | null {
-  const re = new RegExp(
-    `<(?:[A-Za-z][\\w-]*:)?${localName}\\b[^>]*?(?:/>|>([\\s\\S]*?)</(?:[A-Za-z][\\w-]*:)?${localName}>)`,
-    "i",
-  );
-  const m = re.exec(chunk);
-  if (!m) return null;
-  if (m[0].endsWith("/>")) return "";
-  if (m[1] === undefined) return null;
-  return decodeXmlText(m[1]).trim();
+  const el = firstElement(chunk, localName);
+  return el && decodeXmlText(el.content).trim();
 }
 
 /** Detect a resourcetype that includes a given local name (e.g. "addressbook"). */
@@ -843,7 +1008,8 @@ export function hasResourceType(chunk: string, localName: string): boolean {
   }
   // Some servers return resourcetype as a self-closing wrapper; fall back to a
   // raw scan of the chunk.
-  return new RegExp(`<(?:[A-Za-z][\\w-]*:)?resourcetype\\b[^>]*>[\\s\\S]*?<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(chunk);
+  const open = /<(?:[A-Za-z][\w-]*:)?resourcetype\b[^>]*>/i.exec(chunk.slice(0, chunk.lastIndexOf(">") + 1));
+  return open !== null && new RegExp(`<(?:[A-Za-z][\\w-]*:)?${localName}(?![\\w-])`, "i").test(chunk.slice(open.index + open[0].length));
 }
 
 /**
@@ -854,9 +1020,10 @@ export function hasResourceType(chunk: string, localName: string): boolean {
 export function currentUserPrivileges(chunk: string): string[] | null {
   const block = textOf(chunk, "current-user-privilege-set");
   if (!block) return null;
-  const names = [...block.matchAll(/<(?:[A-Za-z][\w-]*:)?privilege\b[^>]*>\s*<(?:[A-Za-z][\w-]*:)?([\w-]+)/g)].map((m) =>
-    m[1]!.toLowerCase(),
-  );
+  const names = [...elements(block, "privilege")].flatMap(({ content }) => {
+    const name = /^\s*<(?:[A-Za-z][\w-]*:)?([\w-]+)/.exec(content)?.[1];
+    return name ? [name.toLowerCase()] : [];
+  });
   return names.length > 0 ? names : null;
 }
 
@@ -872,13 +1039,9 @@ export function canWriteContent(privileges: string[] | null): boolean {
 
 /** Pick the first href inside the named element, e.g. <addressbook-home-set><href>…</href></addressbook-home-set>. */
 export function pickHref(xml: string, parentLocalName: string): string | null {
-  const re = new RegExp(
-    `<(?:[A-Za-z][\\w-]*:)?${parentLocalName}\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z][\\w-]*:)?${parentLocalName}>`,
-    "i",
-  );
-  const m = re.exec(xml);
-  if (!m || m[1] === undefined) return null;
-  return extractHref(m[1]);
+  // A server that lacks the property in one place answers with an empty element there.
+  for (const { content } of elements(xml, parentLocalName)) if (content.trim()) return extractHref(content);
+  return null;
 }
 
 const NAMED_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
@@ -890,15 +1053,18 @@ const NAMED_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', ap
  * surrogate, U+0000) stays as written.
  */
 function decodeXmlText(s: string): string {
-  return s.replace(
-    /<!\[CDATA\[([\s\S]*?)\]\]>|&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g,
-    (m, cdata: string | undefined, ref: string) => {
-      if (cdata !== undefined) return cdata;
-      const named = NAMED_ENTITIES[ref];
-      if (named !== undefined) return named;
-      const cp = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
-      const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
-      return valid ? String.fromCodePoint(cp) : m;
-    },
-  );
+  return replaceSections(s, "<![CDATA[", "]]>", (inner) => inner, decodeReferences);
+}
+
+function decodeReferences(s: string): string {
+  // Some servers write the CR at the end of each line like this, and a photo has thousands.
+  s = s.replaceAll("&#13;", "\r");
+  if (!s.includes("&")) return s;
+  return s.replace(/&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#[0-9]+);/g, (m, ref: string) => {
+    const named = NAMED_ENTITIES[ref];
+    if (named !== undefined) return named;
+    const cp = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+    return valid ? String.fromCodePoint(cp) : m;
+  });
 }

@@ -6,7 +6,12 @@ name: Build and publish Docker image
 # enough that multi-arch builds under qemu-user are not dependable.
 #
 # Images are published from main and v* tags only. For an image of another
-# branch, run this workflow by hand on that branch.
+# branch, run this workflow by hand on that branch. The tags are set only after
+# the unit tests (tests.yml) passed.
+#
+# A push to main moves `main` and nothing else. `latest`, `1` and `1.2` move only
+# with the newest stable version they stand for: a 1.2.x published after 1.3.0
+# moves `1.2` and leaves `1` and `latest` alone.
 #
 # Every published manifest list gets a signed build provenance attestation,
 # pushed to GHCR next to it:
@@ -25,6 +30,13 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # On pull requests tests.yml runs on its own.
+  tests:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+
   build:
     strategy:
       fail-fast: false
@@ -41,7 +53,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Prepare platform slug
         run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
@@ -49,7 +61,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
@@ -95,7 +107,7 @@ jobs:
 
   merge:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [tests, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -112,7 +124,7 @@ jobs:
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -121,18 +133,41 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Find what this version is the newest of
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' \
+            | sed 's#^refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V)
+          newest_of() {
+            local newest
+            newest=$(awk -v start="$1" 'index($0, start) == 1' <<< "$stable" | tail -n 1)
+            if [ "$GITHUB_REF" = "refs/tags/$newest" ]; then echo true; else echo false; fi
+          }
+          major="${GITHUB_REF_NAME%%.*}."
+          minor="${GITHUB_REF_NAME%.*}."
+          {
+            echo "all=$(newest_of v)"
+            echo "major=$(newest_of "$major")"
+            echo "minor=$(newest_of "$minor")"
+          } | tee -a "$GITHUB_OUTPUT"
+
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # The semver rules would add "latest" for every stable tag.
+          flavor: latest=false
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.newest.outputs.minor }}
+            type=semver,pattern={{major}},enable=${{ steps.newest.outputs.major }}
             type=sha,format=long
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=latest,enable=${{ steps.newest.outputs.all }}
 
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests

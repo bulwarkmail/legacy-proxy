@@ -17,6 +17,7 @@
 import { ImapFlow } from "imapflow";
 import { LoginForOtherServer, storedLogin } from "../auth/storedLogin.js";
 import { isCredentialRefusal, openImap } from "../imap/client.js";
+import { listMailboxes, mailboxesListedAt, setInboxWatched } from "../jmap/methods/mailbox.js";
 import { nextStoredAttemptAt, type Store, type AccountRow } from "../state/store.js";
 import type { AppConfig } from "../util/config.js";
 import { log } from "../util/log.js";
@@ -31,6 +32,14 @@ const RECONNECT_MAX_MS = 60_000;
 // Most servers force-terminate IDLE after ~29 minutes (RFC 2177). We restart
 // IDLE before that to keep the channel alive.
 const IDLE_REFRESH_MS = 25 * 60_000;
+
+/**
+ * How often the folders are listed while a client has an event stream open:
+ * IDLE watches INBOX only, and mail filed elsewhere or a new folder shows in
+ * the LIST alone. A server that takes long over it is asked less often.
+ */
+export const FOLDERS_MS = 30_000;
+const FOLDERS_PAUSE_FACTOR = 20;
 
 /** How long the worker of an account stays after its last event stream closed. */
 export const STREAM_GRACE_MS = 2 * 60_000;
@@ -47,6 +56,7 @@ interface Worker {
   closing: boolean;
   reconnectTimer: NodeJS.Timeout | null;
   refreshTimer: NodeJS.Timeout | null;
+  foldersTimer: NodeJS.Timeout | null;
   backoffMs: number;
 }
 
@@ -143,6 +153,7 @@ export class PushIdleManager {
       closing: false,
       reconnectTimer: null,
       refreshTimer: null,
+      foldersTimer: null,
       backoffMs: RECONNECT_MIN_MS,
     };
     this.workers.set(accountId, worker);
@@ -169,9 +180,13 @@ export class PushIdleManager {
     worker.closing = true;
     if (worker.reconnectTimer) clearTimeout(worker.reconnectTimer);
     if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
+    if (worker.foldersTimer) clearTimeout(worker.foldersTimer);
     // Gone before the logout, which can take long on a dead connection: a sync
     // meanwhile starts a new worker. If one has replaced it already, that stays.
-    if (this.workers.get(accountId) === worker) this.workers.delete(accountId);
+    if (this.workers.get(accountId) === worker) {
+      this.workers.delete(accountId);
+      setInboxWatched(accountId, false);
+    }
     if (worker.client) {
       try {
         await worker.client.logout();
@@ -246,7 +261,9 @@ export class PushIdleManager {
       // the failed connect, and may close after the next one is up.
       if (worker.client !== client) return;
       if (worker.refreshTimer) clearTimeout(worker.refreshTimer);
+      if (worker.foldersTimer) clearTimeout(worker.foldersTimer);
       worker.client = null;
+      setInboxWatched(account.id, false);
       this.scheduleReconnect(account, worker);
     });
 
@@ -274,10 +291,39 @@ export class PushIdleManager {
     worker.backoffMs = RECONNECT_MIN_MS;
     log.info({ accountId: account.id, host: login.provider.imap.host }, "idle: connected");
 
-    // Start the IDLE rotation. imapflow runs IDLE automatically when the
-    // connection is otherwise quiet, but we explicitly cycle it before the
-    // RFC 2177 30-minute server-side timeout would kill us.
+    setInboxWatched(account.id, true);
+    watch(client);
+    // We cycle IDLE before the RFC 2177 30-minute server-side timeout would
+    // kill us.
     this.scheduleIdleRefresh(account, worker);
+    this.scheduleFolders(account, worker, FOLDERS_MS / 2);
+  }
+
+  private scheduleFolders(account: AccountRow, worker: Worker, ms: number): void {
+    if (worker.foldersTimer) clearTimeout(worker.foldersTimer);
+    worker.foldersTimer = setTimeout(async () => {
+      const { client } = worker;
+      if (!client || worker.closing) return;
+      let next = FOLDERS_MS;
+      if (this.streams?.accountsWithStreams().includes(account.id)) {
+        const from = Date.now();
+        // Another LIST told what there was to tell of the folders. Of the inbox
+        // some servers tell at a command only, or during IDLE once a minute
+        // (Cyrus without idled), so they get one either way.
+        const age = from - mailboxesListedAt(account.id);
+        const isRecent = age < FOLDERS_MS;
+        try {
+          if (isRecent) await client.noop();
+          else await listMailboxes(client, account, this.store, { force: true });
+        } catch (err) {
+          log.warn({ accountId: account.id, err: (err as Error).message }, "idle: the folders couldn't be listed");
+        }
+        next = isRecent ? FOLDERS_MS - age : Math.max(FOLDERS_MS, (Date.now() - from) * FOLDERS_PAUSE_FACTOR);
+        watch(client);
+      }
+      if (worker.client === client && !worker.closing) this.scheduleFolders(account, worker, next);
+    }, ms);
+    worker.foldersTimer.unref?.();
   }
 
   // Nobody watched INBOX before this connection (first since start-up) or it
@@ -309,7 +355,7 @@ export class PushIdleManager {
       // A NOOP both bumps the inactivity counter on the server side and
       // forces imapflow to drop+resume IDLE. Any failure here cascades to
       // the close handler, which will reconnect.
-      c.noop().catch((err: Error) => {
+      c.noop().then(() => watch(c), (err: Error) => {
         log.warn({ accountId: account.id, err: err.message }, "idle: refresh noop failed");
       });
       this.scheduleIdleRefresh(account, worker);
@@ -333,6 +379,12 @@ export class PushIdleManager {
       });
     }, delay);
   }
+}
+
+/** Starts IDLE now. By itself imapflow does when the connection was quiet for 15 seconds, and tells of new mail only then. */
+function watch(client: ImapFlow): void {
+  // A connection that ended says so with its close event.
+  client.idle().catch(() => {});
 }
 
 /** The account's stored credentials are marked refused: no further login with them. */
