@@ -125,6 +125,16 @@ export function parseVCards(text: string): JsContact[] {
   return out;
 }
 
+/** The object in the value of a JSPROP, null when there is none. */
+function jsonOf(value: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(unescapeValue(value));
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function unfold(text: string): string {
   // RFC 6350 §3.2: a line wrapped at 75 octets is folded by inserting CRLF
   // followed by a single whitespace. To unfold, drop those join points.
@@ -334,6 +344,12 @@ function resources(id: string, kinds: Record<string, string | null>, strict = fa
 const EXPERTISE_LEVELS: Record<string, string> = { high: "expert", medium: "average", low: "beginner" };
 const PERSONAL_KINDS = ["hobby", "interest", "expertise"];
 
+/** What RFC 9553 §2.8.4 has for personal information, of an object that may hold anything. */
+function otherInfo(from: Record<string, unknown>): Record<string, unknown> {
+  const text = ["value", "level", "label"].filter((k) => typeof from[k] === "string").map((k) => [k, from[k]]);
+  return { kind: "other", ...Object.fromEntries(text), ...(Number.isInteger(from["listAs"]) ? { listAs: from["listAs"] } : {}) };
+}
+
 const EXTRAS: Record<string, Extra> = {
   keywords: {
     names: ["CATEGORIES"],
@@ -378,15 +394,21 @@ const EXTRAS: Record<string, Extra> = {
     ),
   },
   personalInfo: {
-    names: PERSONAL_KINDS.map((k) => k.toUpperCase()),
+    // vCard has no property for the kind "other": it goes into a JSPROP (RFC 9555 §3.2.1).
+    names: [...PERSONAL_KINDS.map((k) => k.toUpperCase()), "JSPROP"],
     id: "i",
     read(p) {
+      if (p.name === "JSPROP") {
+        const said = /^personalInfo\//.test(param(p, "JSPTR") ?? "") ? jsonOf(p.value) : null;
+        return said?.["kind"] === "other" && typeof said["value"] === "string" ? [[null, otherInfo(said)]] : [];
+      }
       const said = param(p, "LEVEL")?.toLowerCase();
       const level = Object.keys(EXPERTISE_LEVELS).find((l) => l === said || EXPERTISE_LEVELS[l] === said);
       const value = unescapeValue(p.value).trim();
       return value ? [[null, { kind: p.name.toLowerCase(), value, ...(level ? { level } : {}) }]] : [];
     },
-    write: eachEntry<{ kind?: string; value?: string; level?: string }>((e) => {
+    write: eachEntry<{ kind?: string; value?: string; level?: string }>((e, key) => {
+      if (e.kind === "other") return typeof e.value !== "string" || !e.value ? null : { name: "JSPROP", params: { JSPTR: [`personalInfo/${key}`] }, value: escapeValue(JSON.stringify(otherInfo(e))) };
       if (!e.kind || !PERSONAL_KINDS.includes(e.kind) || !e.value) return null;
       const level = e.level && Object.hasOwn(EXPERTISE_LEVELS, e.level) ? (e.kind === "expertise" ? EXPERTISE_LEVELS[e.level]! : e.level) : undefined;
       return { name: e.kind.toUpperCase(), params: { LEVEL: level ? [level] : undefined }, value: escapeValue(e.value) };

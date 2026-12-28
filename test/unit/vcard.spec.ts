@@ -394,6 +394,35 @@ describe("serializeVCard", () => {
     }
   });
 
+  it("keeps personal information of the kind other", () => {
+    const personalInfo = { a: { kind: "other", value: "Chess, on Sundays" }, b: { kind: "hobby", value: "Sailing" } };
+    expect(unstoredProps({ personalInfo })).toEqual([]);
+    expect(unstoredProps({ personalInfo: { a: { kind: "other", value: 5 } } })).toEqual(["personalInfo"]);
+    const text = serializeVCard({ uid: "u", name: { full: "A" }, personalInfo });
+    expect(linesOf(text)).toContain('JSPROP;JSPTR=personalInfo/a:{"kind":"other"\\,"value":"Chess\\, on Sundays"}');
+    const c = parseVCards(text)[0]!;
+    expect(Object.values(c.personalInfo!)).toEqual(Object.values(personalInfo));
+    expect(rest(serializeVCard({ ...c, notes: { n1: { note: "new" } } }, { preserveFrom: text }))).toEqual([...rest(text), "NOTE:new"].sort());
+  });
+
+  it("leaves a JSPROP that is not personal information of that kind as it is", () => {
+    const prop = (at: string, value: unknown) => `JSPROP;JSPTR=${at}:${escapeValue(JSON.stringify(value))}`;
+    const lines = [
+      prop("anniversaries/a", { kind: "other", date: { year: 2015 } }), prop("directories/d0", { kind: "directory" }), "JSPROP;JSPTR=personalInfo/x:{broken",
+      prop("personalInfo/a", { kind: "other", value: 5 }), prop("personalInfo/a", ["other"]), prop("personalInfo/a", { kind: "other" }),
+    ];
+    const stored = card("4.0", ...lines);
+    expect(parseVCards(stored)[0]!.personalInfo).toBeUndefined();
+    expect(edited(stored, (x) => { x.notes = { n1: { note: "new" } }; })).toEqual([...lines, "NOTE:new"].sort());
+  });
+
+  it("takes only what personal information has from a JSPROP", () => {
+    const line = `JSPROP;JSPTR=personalInfo/a:${escapeValue('{"kind":"other","value":"Chess","level":"high","x":{"y":[1]}}')}`;
+    const stored = card("4.0", line);
+    expect(parseVCards(stored)[0]!.personalInfo).toEqual({ i1: { kind: "other", value: "Chess", level: "high" } });
+    expect(edited(stored, (c) => { c.notes = { n1: { note: "new" } }; })).toEqual([line, "NOTE:new"].sort());
+  });
+
   it("tells two entries that say the same apart by their labels", () => {
     const lines = ["item1.TEL:+49 30 1", "item1.X-ABLabel:Front", "item2.TEL:+49 30 1", "item2.X-ABLabel:Back"];
     expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));
