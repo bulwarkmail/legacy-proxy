@@ -849,3 +849,18 @@ describe("what a change looks like in the mail", () => {
     expect((await update({ alerts: null })).updated).toHaveProperty(idOf("m1"));
   });
 });
+
+it.each([true, false])("keeps the first reply's version when the address lookup succeeds: %s", async (available) => {
+  const { CalDavClient } = await import("../../src/caldav/client.js");
+  const lookup = vi.spyOn(CalDavClient.prototype, "calendarUserAddresses");
+  if (!available) lookup.mockRejectedValue(new Error("unavailable"));
+  try {
+    keep("m1", invited("RRULE:FREQ=WEEKLY;COUNT=3", "ACCEPTED"));
+    const result = await update({ "recurrenceOverrides/2027-01-11T09:00:00": { [`participants/${participantId(ME)}/participationStatus`]: "declined" } }, false);
+    expect(result.notUpdated).toBeNull();
+    expect(stored("m1")!.match(/^SEQUENCE:.*/gm)).toEqual(["SEQUENCE:3", "SEQUENCE:3"]);
+    expect(stored("m1")).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*PARTSTAT=DECLINED/);
+  } finally {
+    lookup.mockRestore();
+  }
+});
