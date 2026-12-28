@@ -30,8 +30,8 @@ export interface JsContact {
     }>;
   };
   nicknames?: Record<string, { name: string }>;
-  emails?: Record<string, { address: string; contexts?: Record<string, boolean>; pref?: number }>;
-  phones?: Record<string, { number: string; contexts?: Record<string, boolean>; features?: Record<string, boolean>; pref?: number }>;
+  emails?: Record<string, EntryDetails & { address: string }>;
+  phones?: Record<string, EntryDetails & { number: string; features?: Record<string, boolean> }>;
   organizations?: Record<string, { name?: string; units?: Array<{ name: string }> }>;
   titles?: Record<string, { name: string; kind?: "title" | "role" }>;
   addresses?: Record<
@@ -92,6 +92,8 @@ export interface ParsedLine {
   name: string;
   params: Record<string, string[]>;
   value: string;
+  /** What the X-ABLabel line of its group says, see withLabels. */
+  label?: string;
 }
 
 /**
@@ -103,7 +105,7 @@ export function parseVCards(text: string): JsContact[] {
   // A photo is one line of up to some MB, so nothing here looks through a line without need.
   const lines = unfold(text).split("\n");
   const out: JsContact[] = [];
-  let current: ParsedLine[] | null = null;
+  let current: string[] | null = null;
 
   for (const raw of lines) {
     const line = raw.trim();
@@ -114,15 +116,36 @@ export function parseVCards(text: string): JsContact[] {
       continue;
     }
     if (upper === "END:VCARD") {
-      if (current) out.push(toJsContact(current));
+      if (current) out.push(toJsContact(withLabels(current)));
       current = null;
       continue;
     }
-    if (!current) continue;
-    const parsed = parseLine(line, true);
-    if (parsed) current.push(parsed);
+    current?.push(line);
   }
   return out;
+}
+
+/** The label each group of a card has, in the form Apple gives it: "item1.TEL:…" and "item1.X-ABLabel:Office". */
+function groupLabels(lines: string[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  for (const line of lines) {
+    if (!LABEL_LINE.test(line)) continue;
+    const said = unescapeValue(line.slice(line.indexOf(":") + 1)).trim();
+    // A label Apple has built in: _$!<Home>!$_
+    const label = /^_\$!<(.*)>!\$_$/.exec(said)?.[1] ?? said;
+    if (label) labels.set(groupOf(line).toLowerCase(), label);
+  }
+  return labels;
+}
+
+/** The parsed lines of a card, phone numbers and email addresses with the label of their group. */
+function withLabels(lines: string[], labels = groupLabels(lines)): ParsedLine[] {
+  return lines.flatMap((line) => {
+    const p = parseLine(line, true);
+    if (!p) return [];
+    const label = p.name === "TEL" || p.name === "EMAIL" ? labels.get(groupOf(line).toLowerCase()) : undefined;
+    return [label ? { ...p, label } : p];
+  });
 }
 
 export function unfold(text: string): string {
@@ -492,7 +515,7 @@ const STORED_PROPS = new Set([
   "updated", "prodId", "created", "version",
 ]);
 // Managed map properties whose entries serializeVCard doesn't write a custom label for.
-const UNLABELLED_MAPS = new Set(["nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries"]);
+const UNLABELLED_MAPS = new Set(["nicknames", "organizations", "titles", "addresses", "notes", "links", "anniversaries"]);
 
 /** The properties of a card that serializeVCard has no way to write. */
 export function unstoredProps(card: Record<string, unknown>): string[] {
@@ -579,6 +602,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
           address: unescapeValue(p.value),
           ...(Object.keys(ctx).length ? { contexts: ctx } : {}),
           ...prefOf(p),
+          ...(p.label ? { label: p.label } : {}),
         };
         break;
       }
@@ -596,6 +620,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
           ...(Object.keys(ctx).length ? { contexts: ctx } : {}),
           ...(Object.keys(features).length ? { features } : {}),
           ...prefOf(p),
+          ...(p.label ? { label: p.label } : {}),
         };
         break;
       }
@@ -787,6 +812,8 @@ interface Line {
   /** What the line is about: "phones/p1" for an entry, else the name of the property. */
   key: string;
   text: string;
+  /** Goes on a line of its own, in the same group. */
+  label?: string;
 }
 
 function lineText(l: OutLine, v3: boolean): string {
@@ -802,8 +829,8 @@ function lineText(l: OutLine, v3: boolean): string {
 /** The lines of MANAGED_PROPS for a card, without those about the vCard itself. */
 function managedLines(c: JsContact, v3: boolean): Line[] {
   const lines: Line[] = [];
-  const push = (name: string, params: Record<string, string[] | undefined>, value: string, key = name) => {
-    lines.push({ key, text: lineText({ name, params, value }, v3) });
+  const push = (name: string, params: Record<string, string[] | undefined>, value: string, key = name, label?: unknown) => {
+    lines.push({ key, text: lineText({ name, params, value }, v3), label: typeof label === "string" && label.trim() ? label.trim() : undefined });
   };
 
   push("UID", {}, escapeValue(c.uid));
@@ -838,7 +865,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
 
   for (const [id, e] of Object.entries(c.emails ?? {})) {
     if (!e?.address) continue;
-    push("EMAIL", { TYPE: contextTypes(e.contexts), PREF: prefParam(e.pref) }, escapeValue(e.address), `emails/${id}`);
+    push("EMAIL", { TYPE: contextTypes(e.contexts), PREF: prefParam(e.pref) }, escapeValue(e.address), `emails/${id}`, e.label);
   }
 
   for (const [id, p] of Object.entries(c.phones ?? {})) {
@@ -850,7 +877,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
     if (f["voice"]) types.push("voice");
     if (f["text"]) types.push("text");
     for (const same of ["pager", "video", "textphone", "main-number"]) if (f[same]) types.push(same);
-    push("TEL", { TYPE: types, PREF: prefParam(p.pref) }, escapeValue(p.number), `phones/${id}`);
+    push("TEL", { TYPE: types, PREF: prefParam(p.pref) }, escapeValue(p.number), `phones/${id}`, p.label);
   }
 
   for (const [id, o] of Object.entries(c.organizations ?? {})) {
@@ -924,8 +951,10 @@ const NAMED: Record<string, string> = { BDAY: "anniversaries/b1", DEATHDATE: "an
 
 /** The lines of a stored card for MANAGED_PROPS, each with the key of its entry and what managedLines writes for it. */
 function storedLines(text: string, v3: boolean): StoredLine[] {
-  const old = unmanagedLines(text, true).map((raw) => ({ raw, p: parseLine(raw, true)! }));
-  const texts = new Map(managedLines(toJsContact(old.map((o) => o.p)), v3).map((l) => [l.key, l.text]));
+  const raws = unmanagedLines(text, true);
+  const parsed = withLabels(raws, groupLabels(unmanagedLines(text)));
+  const old = raws.map((raw, i) => ({ raw, p: parsed[i]! }));
+  const texts = new Map(managedLines(toJsContact(parsed), v3).map((l) => [l.key, l.text]));
   const count = new Map<string, number>();
   return old.map(({ raw, p }) => {
     let key = NAMED[p.name] ?? p.name;
@@ -935,7 +964,7 @@ function storedLines(text: string, v3: boolean): StoredLine[] {
       count.set(numbered, n);
       key = `${numbered}${n}`;
     } else if (p.name.endsWith("MEMBER")) key = `members/${unescapeValue(p.value)}`;
-    return { raw, key, text: texts.get(key) ?? "" };
+    return { raw, key, text: texts.get(key) ?? "", label: p.label };
   });
 }
 
@@ -946,12 +975,14 @@ function groupOf(line: string): string {
 
 // What Apple says about the other line of a group.
 const GROUP_LABEL = /^[^.;:]+\.X-AB(?:LABEL|ADR)[;:]/i;
+const LABEL_LINE = /^[^.;:]+\.X-ABLABEL[;:]/i;
 
 /**
  * Serialise one JSContact as a vCard body (CRLF line endings). A card loaded
  * from a vCard 3.0 stays one, any other is written as 4.0. The line of an
  * entry that still says the same is written as stored; that of a changed entry
- * stays in its group, and the label of a removed one goes with it. An entry is
+ * stays in its group, and the label of a removed one goes with it. A label the
+ * client changed is written anew, in a group of its own if need be. An entry is
  * known by its id. One with an id the card didn't have takes the line of a
  * removed entry that says the same: a client may use ids of its own.
  */
@@ -969,19 +1000,35 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   if (shown) byKey.set("N", shown);
   const managed = managedLines(c, v3);
   const present = new Set(managed.map((l) => l.key));
-  const removed = lastFirst([...byKey.values()].filter((s) => !present.has(s.key)).map((s) => [s.text, s]));
+  const said = (l: Line) => `${l.text}\n${l.label ?? ""}`;
+  const removed = lastFirst([...byKey.values()].filter((s) => !present.has(s.key)).map((s) => [said(s), s]));
+  const taken = new Set([...labelled, ...unmanagedLines(opts.preserveFrom ?? "").map((l) => groupOf(l).toLowerCase())]);
+  let groupNumber = 0;
+  const newGroup = () => {
+    do groupNumber++;
+    while (taken.has(`item${groupNumber}.`));
+    return `item${groupNumber}.`;
+  };
+  // The groups whose stored label no longer holds.
+  const relabelled = new Set<string>();
   if (sameVersion && !present.has("N")) {
     for (const alt of stored) if (alt.key === "N" && alt !== shown) lines.push(alt.raw);
   }
-  for (const { key, text } of managed) {
-    const own = byKey.get(key) ?? removed.get(text)?.pop();
+  for (const line of managed) {
+    const { key, text, label } = line;
+    const own = byKey.get(key) ?? removed.get(said(line))?.pop();
     if (own && sameVersion && (key === "FN" || key === "N")) {
       const old = parseLine(own.raw, true)!;
       const rewritten = own.text === text ? own.raw : own.raw.slice(0, own.raw.length - old.value.length) + text.slice(text.indexOf(":") + 1);
       for (const s of stored) if (s.key === key) lines.push(s === own ? rewritten : s.raw);
       continue;
     }
-    lines.push(own && sameVersion && own.text === text ? own.raw : (own ? groupOf(own.raw) : "") + text);
+    const ownGroup = own ? groupOf(own.raw) : "";
+    const changed = own?.label !== label;
+    if (changed && ownGroup) relabelled.add(ownGroup.toLowerCase());
+    const group = ownGroup || (changed && label ? newGroup() : "");
+    lines.push(own && sameVersion && own.text === text ? (ownGroup ? "" : group) + own.raw : group + text);
+    if (changed && label) lines.push(`${group}X-ABLabel:${escapeValue(label)}`);
   }
 
   lines.push(`REV:${opts.rev ?? new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`);
@@ -1029,6 +1076,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
         }
         for (const e of kept) entries.delete(e!);
       }
+      if (LABEL_LINE.test(raw) && relabelled.has(groupOf(raw).toLowerCase())) continue;
       // A 2.1 card becomes a 4.0 one, which has no ENCODING.
       lines.push(sameVersion ? raw : toDataUri(raw));
     }

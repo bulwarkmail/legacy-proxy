@@ -394,6 +394,34 @@ describe("serializeVCard", () => {
     }
   });
 
+  it("reads the labels of phone numbers and email addresses", () => {
+    const c = parseVCards(card("3.0", ...iphone, "item7.TEL:1", "item7.X-ABLabel:_$!<Home>!$_"))[0]!;
+    expect(Object.values(c.phones!).map((p) => p.label)).toEqual(["Büro", undefined, "Home"]);
+    expect(c.emails!["e1"]).toEqual({ address: "x@example.test", label: "Verein" });
+  });
+
+  it("writes a label the client gives, changes or takes away", () => {
+    const written = parseVCards(serializeVCard({ uid: "u", name: { full: "A" }, phones: { a: { number: "1", label: "Atelier, nord" }, b: { number: "2" } }, emails: { e: { address: "a@b.test", label: "Bureau" } } }))[0]!;
+    expect(Object.values(written.phones!)).toEqual([{ number: "1", label: "Atelier, nord" }, { number: "2" }]);
+    expect(written.emails!["e1"]!.label).toBe("Bureau");
+
+    const lines = ["item1.TEL;X-OWN=1:1", "item1.X-ABLabel:Front", "TEL;X-OWN=2:2", "item2.X-ABDATE:2010-01-01", "item2.X-ABLabel:_$!<Anniversary>!$_"];
+    const stored = card("4.0", ...lines);
+    expect(edited(stored, (c) => { c.phones!["p1"]!.label = "Side"; })).toEqual(["item1.X-ABLabel:Side", ...lines.filter((l) => l !== "item1.X-ABLabel:Front")].sort());
+    expect(edited(stored, (c) => { delete c.phones!["p1"]!.label; })).toEqual(lines.filter((l) => l !== "item1.X-ABLabel:Front").sort());
+    expect(edited(stored, (c) => { c.phones!["p2"]!.label = "Back"; }))
+      .toEqual([...lines.filter((l) => l !== "TEL;X-OWN=2:2"), "item3.TEL;X-OWN=2:2", "item3.X-ABLabel:Back"].sort());
+  });
+
+  it("gives thousands of labelled numbers a group each without a pause", () => {
+    const stored = card("4.0", ...Array.from({ length: 20_000 }, (_, i) => `item${i + 1}.NICKNAME:n${i}`));
+    const phones = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`a${i}`, { number: `${i}`, label: `L${i}` }]));
+    const started = Date.now();
+    const text = serializeVCard({ ...parseVCards(stored)[0]!, phones }, { preserveFrom: stored });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(Object.values(parseVCards(text)[0]!.phones!)).toEqual(Object.values(phones));
+  });
+
   it("tells two entries that say the same apart by their labels", () => {
     const lines = ["item1.TEL:+49 30 1", "item1.X-ABLabel:Front", "item2.TEL:+49 30 1", "item2.X-ABLabel:Back"];
     expect(edited(card("3.0", ...lines), (c) => { delete c.phones!["p1"]; })).toEqual(lines.slice(2));
@@ -407,7 +435,7 @@ describe("serializeVCard", () => {
     expect(numbers("222", "333")).toEqual(["item1.TEL:222", front, "item2.TEL:333", back].sort());
     expect(numbers("222", "111")).toEqual(["item1.TEL:222", front, "item2.TEL:111", back].sort());
     // An id the card didn't have finds the line of a removed number.
-    expect(edited(stored, (c) => { c.phones = { new: { number: "222" }, p1: { number: "222" } }; }))
+    expect(edited(stored, (c) => { c.phones = { new: { number: "222", label: "Back" }, p1: { number: "222", label: "Front" } }; }))
       .toEqual(["item1.TEL:222", front, "item2.TEL;X-OWN=2:222", back].sort());
   });
 
