@@ -34,6 +34,8 @@ function tempDir() {
 }
 function sealTheOldWay(key: Buffer, plain: Buffer): Buffer {
   const nonce = crypto.randomBytes(12);
+  // One in 256 begins like the current format. Such a cache entry goes when it is read, not at the start.
+  if (nonce[0] === 0x02) nonce[0] = 0x03;
   const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
   const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
   return Buffer.concat([nonce, cipher.getAuthTag(), ct]);
