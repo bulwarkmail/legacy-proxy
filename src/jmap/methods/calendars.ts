@@ -688,6 +688,10 @@ function isReply(before: JsEvent, after: JsEvent): boolean {
   if (compare(a) !== compare(b)) return false;
   for (const key of new Set([...Object.keys(was), ...Object.keys(now)])) {
     const left = was[key], right = now[key];
+    // The series is the same but for the answers, so a date that was changed
+    // in the same way still is. Building each one would take seconds for an
+    // event with many guests and dates, with everybody else waiting.
+    if (left && right && JSON.stringify(left) === JSON.stringify(right)) continue;
     // An empty patch adds a date (RDATE). Answering it keeps the date,
     // but adding or removing the date itself changes the series.
     if ((!left || !right) && !Object.keys(left ?? right ?? {}).length) return false;

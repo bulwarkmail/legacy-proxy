@@ -753,6 +753,29 @@ it.each([
   expect(seqs()).toEqual(["5", "5", "5"]);
 });
 
+it("answers for a large meeting without building every date of it", async () => {
+  const ctx = plainCtx();
+  const guests = Array.from({ length: 60 }, (_, i) => `ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest${i}@example.org`);
+  const dates = Array.from({ length: 50 }, (_, i) => `RDATE:2027${String(1 + Math.floor(i / 25)).padStart(2, "0")}${String(1 + (i % 25)).padStart(2, "0")}T100000Z`);
+  store.set("/cal/u/work/1.ics", { etag: '"1"', data: [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//x//EN",
+    "BEGIN:VEVENT", "UID:s1", "DTSTART:20261005T100000Z", "DTEND:20261005T110000Z", "RRULE:FREQ=WEEKLY;COUNT=5", "SUMMARY:S", "SEQUENCE:4", ...dates,
+    "ORGANIZER:mailto:boss@example.org", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:mail@example.org", ...guests, "END:VEVENT",
+    "END:VCALENDAR", ""].join("\r\n") });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const [ev] = (await calendarEventGet({ accountId: "1", ids: [id!] }, ctx)).list;
+  const mine = Object.entries(ev!.participants as Record<string, { email: string }>).find(([, p]) => p.email === "mail@example.org")![0];
+  const clones = vi.spyOn(globalThis, "structuredClone");
+  try {
+    await calendarEventSet({ accountId: "1", update: { [id!]: { [`participants/${mine}/participationStatus`]: "accepted" } } }, ctx);
+    expect(clones.mock.calls.length).toBeLessThan(dates.length);
+  } finally {
+    clones.mockRestore();
+  }
+  expect(store.get("/cal/u/work/1.ics")!.data).toMatch(/PARTSTAT=ACCEPTED/);
+  expect(store.get("/cal/u/work/1.ics")!.data).toMatch(/^SEQUENCE:4$/m);
+});
+
 it("keeps an imported event's SEQUENCE and CREATED", async () => {
   const ctx = plainCtx();
   const [cal] = (await calendarGet({ accountId: "1" }, ctx)).list;
