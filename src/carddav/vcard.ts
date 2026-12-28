@@ -794,7 +794,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
   };
 
   push("UID", {}, escapeValue(c.uid));
-  if (c.kind && c.kind !== "individual") push("KIND", {}, c.kind);
+  if (c.kind && c.kind !== "individual") push("KIND", {}, escapeValue(c.kind));
 
   const fn = fullName(c);
   push("FN", {}, escapeValue(fn));
@@ -877,7 +877,7 @@ function managedLines(c: JsContact, v3: boolean): Line[] {
     if (!date) continue;
     const prop = an.kind === "birth" ? "BDAY" : an.kind === "death" ? "DEATHDATE" : "ANNIVERSARY";
     // Without VALUE=text a server can drop what is no date (Cyrus does).
-    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined, VALUE: read ? undefined : ["text"] }, read ? date : escapeValue(date), `anniversaries/${id}`);
+    push(prop, { "X-KIND": an.kind === "other" ? ["other"] : undefined, VALUE: read ? undefined : ["text"] }, escapeValue(date), `anniversaries/${id}`);
   }
 
   for (const [uri, on] of Object.entries(c.members ?? {})) {
@@ -1288,7 +1288,7 @@ function formatDate(d: string | AnniversaryDate | undefined): string | null {
 export function escapeValue(v: string): string {
   return v
     .replace(/\\/g, "\\\\")
-    .replace(/\r?\n/g, "\\n")
+    .replace(/\r\n?|\n/g, "\\n")
     .replace(/,/g, "\\,")
     .replace(/;/g, "\\;");
 }
