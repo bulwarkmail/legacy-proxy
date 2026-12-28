@@ -9,6 +9,7 @@ import { CalDavClient, normalizeHref, type CalendarInfo } from "../../caldav/cli
 import { inSlices, inTurn, TookTooLong, type Steps } from "../../util/slices.js";
 import { canWriteContent, CardDavConflict, davOptions, withoutTrailingSlashes } from "../../carddav/client.js";
 import { componentsInSlices, eventToIcalInSlices, hasMoreEntriesThan, highestSequenceInSlices, icalToEventInSlices, icalToEventsInSlices, localToUtc, type Component, type JsEvent } from "../../caldav/ical.js";
+import { sayingRequired, takeEitherForm, withBothForms } from "../../caldav/roles.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError } from "./dav.js";
 import type { CalendarProps } from "../../caldav/client.js";
@@ -607,7 +608,7 @@ export async function calendarEventGet(args: { accountId: string; ids?: string[]
       if (!id) continue;
       const ev = await readEvent(r.data, id, encodeId(calHref));
       if (ev) {
-        list.push(ev);
+        list.push(withBothForms(ev));
         found.add(r.href);
       }
     }
@@ -1048,6 +1049,7 @@ export async function calendarEventSet(
         sequence: Number(ev.sequence) || 0,
         created: typeof ev.created === "string" && !Number.isNaN(Date.parse(ev.created)) ? ev.created : new Date().toISOString(),
       };
+      takeEitherForm(event, null);
       let savesAnyway = isOldClient;
       if (isOldClient && isEditorCreate(cid)) {
         savesAnyway = (endedSeries.get(ctx.account.id) ?? 0) > Date.now();
@@ -1123,7 +1125,8 @@ export async function calendarEventSet(
         // Compared after patching, so a path like "calendarIds/<id>" is caught too.
         const calendarIdsBefore = JSON.stringify(current.calendarIds);
         const before = structuredClone(current);
-        applyPatch(current, p);
+        applyPatch(current, sayingRequired(p));
+        takeEitherForm(current, before);
         if (JSON.stringify(current.calendarIds) !== calendarIdsBefore) {
           throw new JmapError("invalidProperties", "moving events between calendars is not supported", { properties: ["calendarIds"] });
         }
@@ -1305,7 +1308,7 @@ export async function calendarEventParse(
       log.warn({ err: (e as Error).message, blobId }, "calendar file can't be converted");
     }
     if (!blobId.startsWith("U")) for (const ev of events.slice(0, 50)) await rememberInvitation(ev, ctx);
-    if (events.length) parsed[blobId] = events;
+    if (events.length) parsed[blobId] = events.map(withBothForms);
     else notParsable.push(blobId);
   }
   return { accountId: args.accountId, parsed, notParsable, notFound };
