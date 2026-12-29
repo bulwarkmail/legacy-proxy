@@ -35,11 +35,12 @@
     "libmime": "^5.6.5",
     "libqp": "^3.0.2",
     "mailparser": "^3.15.5",
-    "nodemailer": "^10.6.7",
+    "nodemailer": "^10.6.11",
     "pino": "^10.4.0"
   },
   "overrides": {
-    "domutils": "^4.1.0"
+    "domutils": "^4.1.0",
+    "nodemailer": "$nodemailer"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
