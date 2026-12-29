@@ -557,7 +557,73 @@ describe("the client envelope and the sender", () => {
   });
 });
 
+describe("an address mail can't go to", () => {
+  const alice = { email: "alice@corp.example" };
+
+  it("keeps the mail from everybody and is named as given", async () => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+    const res = await send({ mailFrom: alice, rcptTo: [{ email: "bob@corp.example" }, { email: " .a@corp.example" }] });
+    expect(res.created).toBeNull();
+    expect(res.notCreated?.s).toMatchObject({ type: "invalidRecipients", invalidRecipients: [" .a@corp.example"] });
+    expect(smtpLines).toEqual([]);
+  });
+
+  it("does so from a header too", async () => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example\r\nCc: .a@corp.example");
+    expect((await send()).notCreated?.s).toMatchObject({ type: "invalidRecipients", invalidRecipients: [".a@corp.example"] });
+    expect(smtpLines).toEqual([]);
+  });
+
+  it("is refused as the sender", async () => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+    const res = await send({ mailFrom: { email: ".a@corp.example" }, rcptTo: [{ email: "bob@corp.example" }] });
+    expect(res.notCreated?.s).toMatchObject({ type: "forbiddenMailFrom", mailFrom: ".a@corp.example" });
+    expect(smtpLines).toEqual([]);
+  });
+
+  it.each(["user@good.com\uff20evil.com", "j\u00f6rg@good.com\uff20evil.com"])("refuses a domain that isn't one: %s", async (email) => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+    const res = await send({ mailFrom: alice, rcptTo: [{ email: "bob@corp.example" }, { email }] });
+    expect(res.notCreated?.s).toMatchObject({ type: "invalidRecipients", invalidRecipients: [email] });
+    expect(smtpLines).toEqual([]);
+  });
+
+  // Which of these nodemailer can read depends on its version.
+  it.each(["a[1]@corp.example", "a@corp..example", "a@corp]example", "a..b@corp.example"])("is never left out without a word: %s", async (email) => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+    const res = await send({ mailFrom: alice, rcptTo: [{ email: "bob@corp.example" }, { email }] });
+    if (res.created) expect(rcpts()).toHaveLength(2);
+    else {
+      expect(res.notCreated?.s).toMatchObject({ type: "invalidRecipients", invalidRecipients: [email] });
+      expect(smtpLines).toEqual([]);
+    }
+  });
+});
+
+it.each<[string, string, RegExp]>([
+  ["a local part that needs quotes", "a..b@corp.example", /^"a\.\.b"@corp\.example$/],
+  ["a plus address", "bob+list@corp.example", /^bob\+list@corp\.example$/],
+  ["an IDN domain", "bob@b\u00fccher.example", /^bob@xn--bcher-kva\.example$/],
+  ["a trailing dot", "bob@corp.example.", /^bob@corp\.example\.?$/],
+  ["upper case", "Bob.B@CORP.Example", /^Bob\.B@corp\.example$/],
+  ["a very long local part", `${"x".repeat(200)}@corp.example`, /^x{200}@corp\.example$/],
+])("sends to an address with %s", async (_what, email, onTheWire) => {
+  draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+  const res = await send({ mailFrom: { email: "alice@corp.example" }, rcptTo: [{ email }] });
+  expect(res.notCreated).toBeNull();
+  expect(rcpts().map((l) => /<(.*)>/.exec(l)?.[1])).toEqual([expect.stringMatching(onTheWire)]);
+  expect(smtpData).toHaveLength(1);
+});
+
 describe("deliveryStatus", () => {
+  it("names a refused recipient as given when it goes out in quotes", async () => {
+    draft = mail("From: alice@corp.example\r\nTo: bob@corp.example");
+    refused.add('"a..b"@corp.example');
+    const id = (await send({ mailFrom: { email: "alice@corp.example" }, rcptTo: [{ email: "bob@corp.example" }, { email: "a..b@corp.example" }] })).created?.s?.id ?? "";
+    const got = await emailSubmissionGet({ accountId: String(account.id), ids: [id] }, { account, store });
+    expect(got.list[0]?.deliveryStatus["a..b@corp.example"]).toEqual({ smtpReply: "550 5.1.1 no such user", delivered: "no", displayed: "unknown" });
+  });
+
   it("names the recipient the server refused, with its reply", async () => {
     draft = mail(`From: alice@corp.example\r\nTo: bob@corp.example, nobody@corp.example`);
     refused.add("nobody@corp.example");

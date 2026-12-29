@@ -1,5 +1,7 @@
 import net from "node:net";
+import { domainToASCII } from "node:url";
 import nodemailer from "nodemailer";
+import MimeNode from "nodemailer/lib/mime-node/index.js";
 import SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import type { Credentials } from "../auth/credentials.js";
 import { connectHost } from "../auth/discovery.js";
@@ -7,15 +9,68 @@ import { checkedConnection } from "../util/allowedAddress.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
 import type { ProviderConfig } from "../util/config.js";
 import { has8bit } from "../mapping/lineEnds.js";
+import { isPlainAddress, sameMailbox } from "../mapping/buildMime.js";
+import { JmapError } from "../jmap/errors.js";
 
 export interface SubmitResult {
   messageId: string;
   envelope: { from: string; to: string[] };
   accepted: string[];
+  /** Those of the recipients the server refused, as they were given. */
   rejected: string[];
   /** The server's reply to each address in `rejected`, in the same order. */
   rejectedReplies: string[];
   response: string;
+}
+
+/** The address without the quotes its local part can be written in. */
+const unquoted = (address: string) =>
+  address.replace(/^"(.*)"(?=@[^@]*$)/s, (_, local: string) => local.replace(/\\(.)/gs, "$1"));
+
+const reader = new MimeNode("text/plain");
+
+/**
+ * The address as nodemailer writes it into an envelope, or null when no mail
+ * can go to it: nodemailer leaves out an address it can't read, says nothing,
+ * and sends to the others. Which ones those are differs between its versions,
+ * so it is asked instead of a list of rules. Only a domain in Unicode that
+ * has no ASCII form is refused whatever it says.
+ */
+export function envelopeAddress(address: string): string | null {
+  if (!isPlainAddress(address)) return null;
+  const domain = address.slice(address.indexOf("@") + 1);
+  if (/[^\x00-\x7f]/.test(domain) && !domainToASCII(domain)) return null;
+  const [read, ...more] = reader.setEnvelope({ to: [address] }).getEnvelope().to;
+  return read && more.length === 0 && sameMailbox(unquoted(read), address) ? read : null;
+}
+
+// The refused entries as given, quoted so that spaces, commas and control
+// characters show; at most ten, so the description stays readable.
+function nameList(entries: string[]): string {
+  const shown = entries.slice(0, 10).map((e) => JSON.stringify(e)).join(", ");
+  return entries.length > 10 ? `${shown} and ${entries.length - 10} more` : shown;
+}
+
+/** invalidRecipients naming each refused entry as given, in the property and the description. */
+export function refuseRecipients(invalid: string[]): never {
+  const what = invalid.length === 1 ? "this recipient is" : "these recipients are";
+  throw new JmapError("invalidRecipients", `${what} not a plain email address: ${nameList(invalid)}`, {
+    invalidRecipients: invalid,
+  });
+}
+
+/** forbiddenMailFrom naming the refused sender as given. */
+export function refuseMailFrom(from: string): never {
+  throw new JmapError("forbiddenMailFrom", `the sender is not a plain email address: ${nameList([from])}`, {
+    mailFrom: from,
+  });
+}
+
+/** Refuses an envelope with an address no mail can go to or from. Space around one doesn't count. */
+export function checkEnvelope(from: string, to: string[]): void {
+  const invalid = to.filter((a) => envelopeAddress(a.trim()) === null);
+  if (invalid.length > 0) refuseRecipients(invalid);
+  if (envelopeAddress(from.trim()) === null) refuseMailFrom(from);
 }
 
 export async function submit(opts: {
@@ -26,6 +81,7 @@ export async function submit(opts: {
   raw: Buffer;
 }): Promise<SubmitResult> {
   const { provider, creds, envelopeFrom, rcptTo, raw } = opts;
+  checkEnvelope(envelopeFrom, rcptTo);
   const transport = await smtpTransport(provider, creds);
   const info = await transport.sendMail({
     raw,
@@ -35,13 +91,17 @@ export async function submit(opts: {
   });
   // Missing in the type package.
   const { rejectedErrors } = info as { rejectedErrors?: { response?: string }[] };
+  // nodemailer names them as it wrote them.
+  const refused = info.rejected as string[];
+  const refusal = (address: string) => refused.indexOf(envelopeAddress(address) ?? address);
+  const rejected = refused.length ? rcptTo.filter((a) => refusal(a) >= 0) : [];
 
   return {
     messageId: info.messageId,
     envelope: { from: envelopeFrom, to: rcptTo },
     accepted: info.accepted as string[],
-    rejected: info.rejected as string[],
-    rejectedReplies: (info.rejected as string[]).map((_, i) => rejectedErrors?.[i]?.response ?? ""),
+    rejected,
+    rejectedReplies: rejected.map((a) => rejectedErrors?.[refusal(a)]?.response ?? ""),
     response: info.response,
   };
 }
@@ -124,6 +184,7 @@ export async function submitToAll(opts: {
   raw: Buffer;
   mayMiss?: (reply: string) => boolean;
 }): Promise<{ sentTo: number; missed: { email: string; reply: string }[] }> {
+  checkEnvelope(opts.envelopeFrom, opts.rcptTo);
   // The transport's own settings and sign-in, with another connection class.
   const transport = (await smtpTransport(opts.provider, opts.creds)).transporter as unknown as {
     options: SMTPConnection.Options;

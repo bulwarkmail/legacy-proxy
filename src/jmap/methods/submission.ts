@@ -8,7 +8,7 @@ import { currentEmailId } from "../movedEmails.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { submit, type SubmitResult } from "../../smtp/submit.js";
+import { checkEnvelope, envelopeAddress, refuseMailFrom, refuseRecipients, submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
 import { applyEmailUpdate } from "./email.js";
@@ -179,33 +179,9 @@ export function withFreshMessageId(raw: Buffer): Buffer {
 
 export { headerValues, isPlainAddress, parseAddressList };
 
-// The refused entries as given, quoted so that spaces, commas and control
-// characters show; at most ten, so the description stays readable.
-function nameList(entries: string[]): string {
-  const shown = entries.slice(0, 10).map((e) => JSON.stringify(e)).join(", ");
-  return entries.length > 10 ? `${shown} and ${entries.length - 10} more` : shown;
-}
-
-/** invalidRecipients naming each refused entry as given, in the property and the description. */
-function refuseRecipients(invalid: string[]): never {
-  const what = invalid.length === 1 ? "this recipient is" : "these recipients are";
-  throw new JmapError("invalidRecipients", `${what} not a plain email address: ${nameList(invalid)}`, {
-    invalidRecipients: invalid,
-  });
-}
-
-/** forbiddenMailFrom naming the refused sender as given. */
-function refuseMailFrom(from: string): never {
-  throw new JmapError("forbiddenMailFrom", `the sender is not a plain email address: ${nameList([from])}`, {
-    mailFrom: from,
-  });
-}
-
-/** Accept an envelope only when all its addresses are plain; each is trimmed, and named as given when refused. */
+/** Accept an envelope only when mail can go to and from all its addresses; each is trimmed, and named as given when refused. */
 function checkedEnvelope(from: string, to: string[]): { from: string; to: string[] } {
-  const invalid = to.filter((a) => !isPlainAddress(a.trim()));
-  if (invalid.length > 0) refuseRecipients(invalid);
-  if (!isPlainAddress(from.trim())) refuseMailFrom(from);
+  checkEnvelope(from, to);
   return { from: from.trim(), to: to.map((a) => a.trim()) };
 }
 
@@ -245,8 +221,8 @@ async function resolveEnvelope(
   if (fromEntry && fromEntry.address === null) refuseMailFrom(fromEntry.written);
   const fromAddr = fromEntry ? fromEntry.address : null;
   const recipients = ["to", "cc", "bcc"].flatMap(entries);
-  // An entry that isn't one plain mailbox is refused, named as the message wrote it.
-  const invalid = recipients.filter((e) => e.address === null || !isPlainAddress(e.address));
+  // An entry that isn't one mailbox mail can go to is refused, named as the message wrote it.
+  const invalid = recipients.filter((e) => e.address === null || envelopeAddress(e.address) === null);
   if (invalid.length > 0) refuseRecipients(invalid.map((e) => e.address ?? e.written));
   const to = recipients.map((e) => e.address!);
   if (!fromAddr) {
