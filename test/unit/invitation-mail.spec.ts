@@ -787,6 +787,33 @@ it("invites to a meeting like one that was never saved, once that is long ago", 
   expect((await read(mails[1]!)).ics).toContain("UID:m2");
 });
 
+describe("a guest whose address can't be used", () => {
+  const BAD = ".a@corp.example";
+  const reason = { code: "noAddress", emails: [BAD], description: expect.stringContaining(BAD) };
+
+  it("keeps the invitation from everybody, as one the mail server refuses does, and is named", async () => {
+    const { notCreated } = await create(meeting([BEN, BAD]));
+    expect(notCreated!.n).toMatchObject({ type: "forbidden", description: expect.stringContaining(BAD), reason: { code: "noAddress", emails: [BAD] } });
+    expect([connections.n, mails.length, files.size]).toEqual([0, 0, 0]);
+  });
+
+  it("is named, and the others get their mail, when the change is saved anyway", async () => {
+    servers.oldClient = true;
+    await create();
+    expect((await update({ start: "2027-01-04T14:00:00", ...withGuests([BEN, CARA, BAD]) })).notTold).toEqual({ [idOf("m1")]: [reason] });
+    expect(mails.map((m) => m.to)).toEqual([[BEN, CARA], [BEN, CARA]]);
+  });
+
+  it.each([BAD, "a@corp]example"])("is named, and the others get the cancellation, when the meeting is deleted: %s", async (bad) => {
+    await set({ create: { n: meeting([BEN, bad]) } }, false);
+    wereInvited("m1", BEN, bad);
+    const res = await set({ destroy: [idOf("m1")] });
+    expect(res.destroyed).toHaveLength(1);
+    expect(res.notTold).toEqual({ [idOf("m1")]: [{ ...reason, emails: [bad], description: expect.stringContaining(bad) }] });
+    expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  });
+});
+
 describe("guests who are no people with a mailbox", () => {
   const ROOM = "urn:uuid:room";
 

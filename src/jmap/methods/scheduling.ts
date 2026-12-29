@@ -16,8 +16,8 @@ import {
 } from "../../caldav/itip.js";
 import type { JsEvent } from "../../caldav/ical.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { buildRfc822, isPlainAddress } from "../../mapping/buildMime.js";
-import { NotSentError, submitToAll } from "../../smtp/submit.js";
+import { buildRfc822, isPlainAddress, parseAddressList } from "../../mapping/buildMime.js";
+import { envelopeAddress, NotSentError, submitToAll } from "../../smtp/submit.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ProviderConfig } from "../../util/config.js";
 import { log } from "../../util/log.js";
@@ -255,6 +255,7 @@ function takeShare(ctx: SchedulingCtx, emails: string[], to = emails): () => voi
  */
 export async function deliver(messages: ItipMessage[], uid: string, ctx: SchedulingCtx, delivery: Delivery): Promise<void> {
   if (messages.length === 0) return;
+  messages = withoutUnusable(messages, delivery);
   const { store, account } = ctx;
   const now = Date.now();
   store.pruneInvitationMail(now - REMEMBER_MS);
@@ -294,6 +295,29 @@ export async function deliver(messages: ItipMessage[], uid: string, ctx: Schedul
     }
     if (delivery.raws.reduce((sum, r) => sum + r.length, 0) > MAX_HELD_BYTES) await fileInSent(delivery.raws.splice(0), ctx);
   }
+}
+
+/** Mail can go to and from it, and buildRfc822 can write it into a header: that takes none in quotes, and none it can't read back. */
+const isUsable = (email: string) => {
+  const address = envelopeAddress(email);
+  return address !== null && isPlainAddress(address) && parseAddressList(address)[0]?.address === address;
+};
+
+/**
+ * The messages without the people whose address can't be used. That is the
+ * same as a mail server that refuses them for good: an invitation goes to
+ * nobody then, and a cancellation to the others.
+ */
+function withoutUnusable(messages: ItipMessage[], delivery: Delivery): ItipMessage[] {
+  return messages.flatMap((m) => {
+    const emails = m.to.map((p) => p.email).filter((email) => !isUsable(email));
+    if (emails.length === 0) return [m];
+    const description = `${listed(emails.map((e) => JSON.stringify(e)))} ${emails.length > 1 ? "aren't email addresses" : "isn't an email address"} mail can be sent to`;
+    if (!delivery.savesAnyway && !m.courtesy && m.method !== "CANCEL") throw refuse(description, "noAddress", { emails });
+    delivery.notTold.push({ code: "noAddress", emails, description });
+    log.warn({ method: m.method, unusable: emails.length }, "invitation mail not sent to addresses that can't be used");
+    return emails.length < m.to.length ? [{ ...m, to: m.to.filter((p) => !emails.includes(p.email)) }] : [];
+  });
 }
 
 /**
@@ -350,11 +374,10 @@ async function sendOnce(m: ItipMessage, key: string, uid: string, ctx: Schedulin
   const { store, account } = ctx;
   const emails = m.to.map((p) => p.email);
   if (!ctx.provider.smtp) throw refuse("no mail server for sending is set up for this account", "notSetUp", { emails });
-  const bad = m.to.find((p) => !isPlainAddress(p.email));
-  if (bad) throw refuse(`${JSON.stringify(bad.email)} isn't an email address`, "noAddress", { emails: [bad.email] });
   const identities = allIdentities(account, store);
   const identity = identities.find((i) => sameMailbox(i.email, m.from));
   if (!identity) throw refuse(`${m.from} isn't one of your sender addresses`, "notYours", { emails: [m.from] });
+  if (!isUsable(identity.email)) throw refuse(`${JSON.stringify(identity.email)}, your sender address, isn't one mail can be sent from`);
   const domain = identity.email.slice(identity.email.lastIndexOf("@") + 1);
 
   const before = store.invitationMail(account.id, key);

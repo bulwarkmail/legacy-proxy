@@ -471,13 +471,13 @@ function draftAddressHeader(node: unknown, header: string, list: CheckedAddress[
   return `${mimeFuncs.foldLines(`${header}: ${value}`)}\r\n`;
 }
 
-/** The same mailbox: the local part exactly, the domain without regard to case or IDN form. */
-function sameMailbox(a: string, b: string): boolean {
+/** The same mailbox: the local part exactly, the domain without regard to case, IDN form or the dot of the DNS root. */
+export function sameMailbox(a: string, b: string): boolean {
   const split = (s: string): [string, string] => {
     const at = s.lastIndexOf("@");
     return [s.slice(0, at), s.slice(at + 1)];
   };
-  const domain = (d: string) => domainToASCII(d.toLowerCase()) || d.toLowerCase();
+  const domain = (d: string) => (domainToASCII(d.toLowerCase()) || d.toLowerCase()).replace(/\.$/, "");
   const [la, da] = split(a);
   const [lb, db] = split(b);
   return la === lb && domain(da) === domain(db);
