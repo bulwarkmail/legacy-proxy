@@ -226,6 +226,27 @@ export class CalDavClient extends CardDavClient {
     return etagDigest(members);
   }
 
+  /**
+   * Whether the calendar holds resources that aren't in `eventHrefs` (e.g.
+   * VTODOs or VJOURNALs in a mixed collection). Also true when the server
+   * reports a truncated listing (507), so deleting a calendar can't wipe items
+   * the proxy couldn't see.
+   */
+  async hasOtherMembers(calHref: string, eventHrefs: string[]): Promise<boolean> {
+    const xml = await this.propfind(calHref, 1, ["DAV:getetag"]);
+    const self = withoutTrailingSlashes(normalizeHref(calHref));
+    const events = new Set(eventHrefs.map((h) => withoutTrailingSlashes(normalizeHref(h))));
+    for (const r of splitResponses(xml)) {
+      if ([...elements(r, "status")].some((s) => /\s507(?:\s|$)/.test(s.content))) return true;
+      const href = extractHref(r);
+      if (!href) continue;
+      const norm = withoutTrailingSlashes(normalizeHref(href));
+      if (norm === self) continue;
+      if (!events.has(norm)) return true;
+    }
+    return false;
+  }
+
   /** Hrefs of the VEVENT resources in a calendar, optionally overlapping [after, before) (UTC ms). */
   async queryEvents(calHref: string, range?: { after?: number; before?: number }): Promise<string[]> {
     const tr = range && (range.after !== undefined || range.before !== undefined)

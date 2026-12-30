@@ -120,7 +120,9 @@ beforeEach(() => {
     }
     if (init.method === "REPORT") {
       reports.push(body);
-      const wanted = body.includes("calendar-multiget") ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!)) : [...store.keys()];
+      const wanted = body.includes("calendar-multiget")
+        ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!))
+        : [...store.keys()].filter((h) => h.startsWith(path) && store.get(h)!.data.includes("BEGIN:VEVENT"));
       return ms(wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!)).join(""));
     }
     if (init.method === "MKCALENDAR") {
@@ -804,4 +806,14 @@ it.each([
   collections.set("/cal/u/work/", { name: "Work", components, componentStatus });
   const result = await calendarEventGet({ accountId: "1" }, plainCtx());
   expect(result.list.map((event) => event.uid)).toEqual(["u1"]);
+});
+
+it.each([false, true])("protects tasks when deleting a calendar (remove events: %s)", async (onDestroyRemoveEvents) => {
+  const ctx = plainCtx();
+  collections.set("/cal/u/work/", { name: "Work", components: '<C:comp name="VEVENT"/><C:comp name="VTODO"/>' });
+  store.set("/cal/u/work/1.ics", { data: EVENT.replaceAll("VEVENT", "VTODO"), etag: '"2"' });
+  const [work] = (await calendarGet({ accountId: "1" }, ctx)).list;
+  const result = await calendarSet({ accountId: "1", destroy: [work!.id], onDestroyRemoveEvents }, ctx);
+  expect(result.notDestroyed?.[work!.id]?.type).toBe("forbidden");
+  expect(store.has("/cal/u/work/1.ics")).toBe(true);
 });

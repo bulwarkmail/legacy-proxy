@@ -331,7 +331,12 @@ export async function calendarSet(
         (out.notDestroyed ??= {})[id] = setError("notFound");
         continue;
       }
-      if (!args.onDestroyRemoveEvents && (await client.queryEvents(cal.href)).length > 0) {
+      const events = await client.queryEvents(cal.href);
+      if (await client.hasOtherMembers(cal.href, events)) {
+        (out.notDestroyed ??= {})[id] = setError("forbidden", "the calendar holds items other than events");
+        continue;
+      }
+      if (!args.onDestroyRemoveEvents && events.length > 0) {
         (out.notDestroyed ??= {})[id] = setError("calendarHasEvent", "the calendar still has events");
         continue;
       }
