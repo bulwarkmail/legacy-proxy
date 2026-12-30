@@ -885,3 +885,9 @@ it("keeps a floating recurrence UNTIL in local time while keeping UTC UNTIL for 
   ].join("\r\n");
   expect(eventToIcal(icalToEvent(custom, "e", "c")!, custom)).toMatch(/UNTIL=20270125T090000Z$/m);
 });
+
+it("omits DTEND and DURATION for an instantaneous timed event", () => {
+  const data = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270104T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).not.toMatch(/^(DTEND|DURATION)/m);
+});

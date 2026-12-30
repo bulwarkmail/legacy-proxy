@@ -1136,9 +1136,12 @@ function* vevent(
   out.push(dateLine("DTSTART", start, tz, allDay, customTz));
   const duration = stored && prop(stored, "DURATION");
   const span = String(e.duration ?? (allDay ? "P1D" : "PT0S"));
-  if (duration && duration.value === span) out.push(rawLine(duration));
-  else if (e.recurrenceRule && !allDay && parseDuration(span).days) out.push(`DURATION:${span}`);
-  else out.push(dateLine("DTEND", addDuration(start, span, tz, allDay), tz, allDay, endCustomTz));
+  const { days, seconds } = parseDuration(span);
+  if (allDay || days > 0 || (days === 0 && seconds > 0)) {
+    if (duration && duration.value === span) out.push(rawLine(duration));
+    else if (e.recurrenceRule && !allDay && days) out.push(`DURATION:${span}`);
+    else out.push(dateLine("DTEND", addDuration(start, span, tz, allDay), tz, allDay, endCustomTz));
+  }
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;
   for (const [name, value] of [["SUMMARY", e.title], ["DESCRIPTION", e.description], ["LOCATION", location]] as const) {
