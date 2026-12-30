@@ -1030,19 +1030,22 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
   // it for an untouched rule occurrence is harmless.
   const originalRdates = new Set(masterOrig && instance === null ? yield* rdateKeys(masterOrig, tz) : []);
   const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (originalRdates.has(k) || (!origOverrides.has(k) && !Object.keys(o).length));
+  // An unknown VTIMEZONE TZID reads as floating; keep it on dates that stay floating.
+  const masterCustomTz = !tz && !allDay ? customZone(masterOrig) : null;
   const rdates: string[] = [];
   const exdates: string[] = [];
   for (const [k, o] of Object.entries(overrides)) {
     if (++n % EVERY === 0) yield;
-    if (o.excluded) exdates.push(dateLine("EXDATE", k, tz, allDay));
-    if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay));
+    if (o.excluded) exdates.push(dateLine("EXDATE", k, tz, allDay, masterCustomTz));
+    if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay, masterCustomTz));
   }
   const origParts = participantLines(masterOrig);
   const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, tz, allDay)}`] : [];
-  const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay);
+  const instanceCustomTz = !instanceTz && !allDay ? customZone(masterOrig, "RECURRENCE-ID") ?? masterCustomTz : null;
+  const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay, instanceCustomTz);
   const stampOf = (c: Component | undefined) => (c && opts.keepStamp ? utcStamp(prop(c, "DTSTAMP")) : null);
   const masterStamp = stampOf(masterOrig) ?? (opts.keepStamp && typeof ev.updated === "string" ? ev.updated : null);
-  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig, masterOrig, masterStamp);
+  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig, masterOrig, masterStamp, masterOrig, masterCustomTz);
   if (instance !== null) {
     for (const c of origVevents) {
       if (c !== masterOrig && prop(c, "RECURRENCE-ID")) lines.add(rawComponent(c));
@@ -1069,7 +1072,9 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
     // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
     const alarmSource = own && "alerts" in patch ? own : masterOrig;
-    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig);
+    const ownCustomTz = !oTz && o.showWithoutTime !== true ? customZone(own) ?? (own ? null : masterCustomTz) : null;
+    const ridCustomTz = !tz && !allDay ? customZone(own, "RECURRENCE-ID") ?? masterCustomTz : null;
+    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay, ridCustomTz), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig, ownCustomTz);
   }
   lines.push("END:VCALENDAR");
   // Each entry is one content line. A line break in a value that skipped
@@ -1096,14 +1101,16 @@ function* vevent(
   stamp: string | null = null,
   /** What `e` was until now: `stored`, for a new day the series. */
   was: Component | undefined = stored,
+  customTz: string | null = null,
 ): Steps<void> {
   const start = String(e.start ?? "");
   // UID is TEXT (RFC 5545 §3.8.4.7) and read back unescaped, so it is written escaped.
   out.push("BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc((stamp && Date.parse(stamp)) || Date.now())}`);
   let n = 0;
   if (recurrenceId) out.push(recurrenceId);
-  out.push(dateLine("DTSTART", start, tz, allDay));
-  out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay));
+  const endCustomTz = !tz && !allDay ? customZone(stored, "DTEND") ?? customTz : null;
+  out.push(dateLine("DTSTART", start, tz, allDay, customTz));
+  out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay, endCustomTz));
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;
   for (const [name, value] of [["SUMMARY", e.title], ["DESCRIPTION", e.description], ["LOCATION", location]] as const) {
@@ -1168,11 +1175,19 @@ function rruleString(r: Record<string, unknown>, tz: string | null, allDay: bool
   return parts.join(";");
 }
 
-function dateLine(name: string, local: string, tz: string | null, allDay: boolean): string {
+/** An unknown TZID stored on `c`'s `propName`, null when it is a known zone, UTC or floating. */
+function customZone(c: Component | undefined, propName = "DTSTART"): string | null {
+  const line = c && prop(c, propName);
+  const tzid = line?.params.TZID?.[0];
+  return tzid && !zoneOf(line.params) ? tzid : null;
+}
+
+function dateLine(name: string, local: string, tz: string | null, allDay: boolean, customTz?: string | null): string {
   const compact = local.slice(0, 19).replace(/[-:]/g, "");
   if (allDay) return `${name};VALUE=DATE:${compact.slice(0, 8)}`;
   if (tz && isUtc(tz)) return `${name}:${compact}Z`;
-  return tz ? `${name};TZID=${tz}:${compact}` : `${name}:${compact}`;
+  const zone = tz ?? customTz;
+  return zone ? `${name};TZID=${quoteParam(zone)}:${compact}` : `${name}:${compact}`;
 }
 
 function addDuration(local: string, duration: string, tz: string | null, allDay: boolean): string {

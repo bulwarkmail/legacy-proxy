@@ -771,3 +771,25 @@ it("keeps an attachment on a recurring date with no other differences", () => {
   expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTACH:https:\/\/example\.org\/file/);
   expect(out).not.toContain("RDATE:");
 });
+
+it("keeps a custom VTIMEZONE TZID on DTSTART, DTEND, EXDATE and overrides when editing", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VTIMEZONE", "TZID:OfficeClock", "END:VTIMEZONE", "BEGIN:VEVENT", "UID:a",
+    "DTSTART;TZID=OfficeClock:20270104T090000", "DTEND;TZID=OfficeClock:20270104T100000",
+    "RRULE:FREQ=WEEKLY", "EXDATE;TZID=OfficeClock:20270118T090000", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  const out = eventToIcal({
+    ...ev,
+    title: "New",
+    duration: "PT2H",
+    recurrenceOverrides: {
+      ...(ev.recurrenceOverrides as Record<string, unknown>),
+      "2027-01-11T09:00:00": { title: "Moved", start: "2027-01-11T10:00:00" },
+    },
+  }, data);
+  expect(out).toContain("DTSTART;TZID=OfficeClock:20270104T090000\r\nDTEND;TZID=OfficeClock:20270104T110000");
+  expect(out).toContain("EXDATE;TZID=OfficeClock:20270118T090000");
+  expect(out).toContain("RECURRENCE-ID;TZID=OfficeClock:20270111T090000");
+  expect(out).toContain("DTSTART;TZID=OfficeClock:20270111T100000\r\nDTEND;TZID=OfficeClock:20270111T120000");
+});
