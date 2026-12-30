@@ -866,3 +866,8 @@ it("distinguishes a recurring nominal day from an exact 24 hours", () => {
   expect(out).not.toContain("DTEND");
   expect(icalToEvent(data.replace("DURATION:P1D", "DTEND;TZID=Europe/Berlin:20260322T100000"), "e", "c")!.duration).toBe("PT24H");
 });
+
+it("uses the first repeated hour and the pre-transition offset for missing times", () => {
+  expect(localToUtc("2026-10-25T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-10-25T00:30:00Z"));
+  expect(localToUtc("2026-03-29T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-03-29T01:30:00Z"));
+});

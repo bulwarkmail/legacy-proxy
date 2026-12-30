@@ -832,9 +832,13 @@ export function utcToLocal(ms: number, tz: string): string {
 /** Instant at which the wall clock in `tz` reads `local`. */
 export function localToUtc(local: string, tz: string): number {
   const naive = Date.parse(local + "Z");
+  if (Number.isNaN(naive)) return NaN;
   const offsetAt = (t: number) => wallClock(t, tz) - t;
-  // Second pass settles instants near a DST switch.
-  return naive - offsetAt(naive - offsetAt(naive));
+  // RFC 5545 §3.3.5 uses the earlier offset in both a fold and a gap.
+  const early = naive - offsetAt(naive - 86_400_000);
+  if (wallClock(early, tz) === naive) return early;
+  const late = naive - offsetAt(naive + 86_400_000);
+  return wallClock(late, tz) === naive ? late : early;
 }
 
 function isoUtc(ms: number): string {
