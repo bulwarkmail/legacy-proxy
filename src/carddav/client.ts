@@ -716,7 +716,7 @@ export class CardDavClient {
     if (res.status === 207) {
       const text = await readText(res);
       if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) {
-        throw new Error("CardDAV MKCOL: the server refused a property");
+        throw new JmapError("invalidProperties", "CardDAV MKCOL: the server refused a property");
       }
     }
   }
@@ -744,7 +744,7 @@ export class CardDavClient {
     if (!res.ok && res.status !== 207) throw await httpError("PROPPATCH", href, res);
     const text = await readText(res);
     if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) {
-      throw new Error("CardDAV PROPPATCH: the server refused a property");
+      throw new JmapError("invalidProperties", "CardDAV PROPPATCH: the server refused a property");
     }
   }
 

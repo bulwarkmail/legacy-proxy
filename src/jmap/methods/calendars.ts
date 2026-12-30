@@ -304,7 +304,7 @@ export async function calendarSet(
       (out.created ??= {})[tempId] = { id: encodeId(href), isDefault: false, myRights: rights(true), ...CALENDAR_FIXED };
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "Calendar/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -320,7 +320,7 @@ export async function calendarSet(
       (out.updated ??= {})[id] = null;
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "Calendar/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 

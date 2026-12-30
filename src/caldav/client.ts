@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import {
   CardDavClient, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
+import { JmapError } from "../jmap/errors.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 import { elements, firstElement } from "../util/xml.js";
@@ -170,7 +171,7 @@ export class CalDavClient extends CardDavClient {
       // request() bounds the answer's size and time; like httpError, the error
       // carries nothing of the answer, since its message reaches the client.
       const text = await this.request("PROPPATCH", href, body);
-      if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) throw new Error("CalDAV PROPPATCH: the server refused a property");
+      if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) throw new JmapError("invalidProperties", "CalDAV PROPPATCH: the server refused a property");
     } finally {
       this.wroteCal();
     }

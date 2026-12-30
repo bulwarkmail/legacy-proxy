@@ -150,8 +150,9 @@ function bookState(b: AddressBookInfo): string {
 const CARD_FORM = 2;
 
 function combinedState(books: AddressBookInfo[]): string {
+  if (books.some((b) => b.ctag === null)) return `U${crypto.randomUUID()}`;
   const h = crypto.createHash("sha1").update(`${CARD_FORM}\0`);
-  for (const b of books) h.update(b.href + "\0" + (b.ctag ?? "") + "\0");
+  for (const b of books) h.update(b.href + "\0" + b.ctag + "\0");
   return h.digest("base64url").slice(0, 16);
 }
 
@@ -590,7 +591,7 @@ export async function contactCardSet(
       (out.created ??= {})[tempId] = { id, ...(input["uid"] === uid ? {} : { uid }) };
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "ContactCard/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -678,7 +679,7 @@ export async function contactCardSet(
       (out.updated ??= {})[id] = rekeyedProps(cleaned, draft, parseVCards(vcard)[0]);
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "ContactCard/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 
@@ -704,9 +705,17 @@ export async function contactCardSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    books = await client.listAddressBooks();
-    out.newState = combinedState(books);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      books = await client.listAddressBooks(true);
+      out.newState = combinedState(books);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
   }
   return out;
 }
@@ -841,7 +850,7 @@ export async function addressBookSet(
       books = [...books, info];
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "AddressBook/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -876,7 +885,7 @@ export async function addressBookSet(
       (out.updated ??= {})[id] = null;
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "AddressBook/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 
@@ -903,9 +912,17 @@ export async function addressBookSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    books = await client.listAddressBooks();
-    out.newState = combinedState(books);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      books = await client.listAddressBooks(true);
+      out.newState = combinedState(books);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
   }
   return out;
 }

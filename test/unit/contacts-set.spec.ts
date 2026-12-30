@@ -1459,3 +1459,44 @@ it("reports re-keyed emails when a client sends existing keys in swapped order",
     },
   });
 });
+
+it("reports serverFail and refreshes newState after a dropped ContactCard/set write", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const [id] = (await ids()).cardIds;
+  const realHandle = dav.handle.bind(dav);
+  let dropCreate = true;
+  let dropUpdate = true;
+  dav.handle = (method, url, headers, body) => {
+    const res = realHandle(method, url, headers, body);
+    if (method === "PUT" && dropCreate && !url.endsWith("alice.vcf")) {
+      dropCreate = false;
+      throw new TypeError("fetch failed");
+    }
+    if (method === "PUT" && dropUpdate && url.endsWith("alice.vcf")) {
+      dropUpdate = false;
+      throw new TypeError("fetch failed");
+    }
+    return res;
+  };
+  const created = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+  expect(created.notCreated?.c?.type).toBe("serverFail");
+  expect(created.newState).not.toBe(created.oldState);
+
+  const updated = await contactCardSet({ accountId: "7", update: { [id!]: { "name/full": "Alice Two" } } }, ctx);
+  expect(updated.notUpdated?.[id!]?.type).toBe("serverFail");
+  expect(updated.newState).not.toBe(updated.oldState);
+  expect(dav.books.get(href)!.resources.size).toBe(2);
+});
+
+it("reports cannotCalculateChanges when a CardDAV server omits ctag, sync-token and card etags", async () => {
+  const href = dav.addBook("untagged", "Untagged", [["alice.vcf", ALICE]]);
+  dav.books.get(href)!.bare = true;
+  dav.books.get(href)!.resources.get(`${href}alice.vcf`)!.etag = "";
+  const first = await addressBookGet({ accountId: "7", ids: null }, ctx);
+  await expect(contactCardChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+  await expect(addressBookChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+});
