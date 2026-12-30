@@ -35,6 +35,11 @@ import {
   resolveQueryStart,
 } from "./_shared.js";
 import { decodeCounterState, decodeEmailState } from "../../state/states.js";
+import { accountTurns } from "../../sieve/turns.js";
+
+// Serialize email mutations per account so concurrent calls carrying ifInState
+// cannot both pass the state check and store duplicate messages.
+const emailWriteTurns = accountTurns();
 
 // Shared handler context. `pool` is optional (unit tests construct contexts
 // without one); when present, long-running scans ride the bulk connection.
@@ -1353,7 +1358,13 @@ export async function emailSet(
   ctx: MailCtx,
 ): Promise<EmailSetResponse> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return emailWriteTurns(ctx.account.id, () => emailSetInTurn(args, ctx));
+}
 
+async function emailSetInTurn(
+  args: EmailSetArgs,
+  ctx: MailCtx,
+): Promise<EmailSetResponse> {
   const oldState = reportedEmailStateString(ctx);
   if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
@@ -2484,6 +2495,19 @@ export async function emailImport(
   notCreated: Record<string, SetError> | null;
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return emailWriteTurns(ctx.account.id, () => emailImportInTurn(args, ctx));
+}
+
+async function emailImportInTurn(
+  args: EmailImportArgs,
+  ctx: MailCtx,
+): Promise<{
+  accountId: string;
+  oldState: string;
+  newState: string;
+  created: Record<string, { id: string; blobId: string; threadId: string; size: number }> | null;
+  notCreated: Record<string, SetError> | null;
+}> {
   const oldState = reportedEmailStateString(ctx);
   if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
@@ -2732,6 +2756,13 @@ export async function emailCopy(
       "cross-account Email/copy is not supported by the IMAP backend",
     );
   }
+  return emailWriteTurns(ctx.account.id, () => emailCopyInTurn(args, ctx));
+}
+
+async function emailCopyInTurn(
+  args: EmailCopyArgs,
+  ctx: MailCtx,
+): Promise<EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   const oldState = reportedEmailStateString(ctx);
   if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
