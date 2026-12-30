@@ -705,3 +705,10 @@ it("treats Apple X-ABShowAs:COMPANY as kind=org and drops it when changed to ano
   expect(asPerson).not.toMatch(/X-ABShowAs/i);
   expect(parseVCards(asPerson)[0]!.kind).toBe("individual");
 });
+
+it("keeps an ORG department in units when the company name is empty", () => {
+  const text = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:1\r\nFN:Ada\r\nORG:;Research;AI\r\nEND:VCARD";
+  const card = parseVCards(text)[0]!;
+  expect(card.organizations).toEqual({ o1: { units: [{ name: "Research" }, { name: "AI" }] } });
+  expect(serializeVCard({ ...card, notes: { n1: { note: "x" } } }, { preserveFrom: text })).toContain("ORG:;Research;AI\r\n");
+});

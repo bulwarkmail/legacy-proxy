@@ -601,9 +601,9 @@ function toJsContact(props: ParsedLine[]): JsContact {
       }
       case "ORG": {
         const id = `o${++orgIdxByCount.i}`;
-        const parts = splitValue(p.value, ";").map(unescapeValue).filter(Boolean);
-        if (parts.length === 0) break;
-        const [name, ...units] = parts;
+        const [name = "", ...rest] = splitValue(p.value, ";").map(unescapeValue);
+        const units = rest.filter(Boolean);
+        if (!name && units.length === 0) break;
         c.organizations = c.organizations ?? {};
         c.organizations[id] = {
           ...(name ? { name } : {}),
