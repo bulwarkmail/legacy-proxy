@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMember, calendarEventChanges, calendarSet, calendarUserAddresses, calendarEventGet, calendarEventParse, calendarEventQuery, calendarEventSet, calendarGet, type CalendarCtx } from "../../src/jmap/methods/calendars.js";
-import { resetCardDavCaches } from "../../src/carddav/client.js";
+import { cardDavLimits, resetCardDavCaches } from "../../src/carddav/client.js";
 import { resetCalDavCaches } from "../../src/caldav/client.js";
 import { Readable } from "node:stream";
 import type { AccountRow, Store } from "../../src/state/store.js";
@@ -46,8 +46,8 @@ let noDescription = false;
 const propOf = (body: string, name: string) => new RegExp(`<[A-Z]:${name}>([^<]*)</[A-Z]:${name}>`).exec(body)?.[1];
 const logChange = (href: string, gone: boolean) => changeLog.push({ seq: ++syncSeq, href, gone });
 // Like real servers, answer with percent-encoded hrefs (`@` -> `%40`).
-const resp = (href: string, r: { data: string; etag: string }) =>
-  `<D:response><D:href>${href.replace(/@/g, "%40")}</D:href><D:propstat><D:prop>${noEtags ? "" : `<D:getetag>${r.etag}</D:getetag>`}<C:calendar-data>${r.data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:calendar-data></D:prop></D:propstat></D:response>`;
+const resp = (href: string, r: { data: string; etag: string }, withData = true) =>
+  `<D:response><D:href>${href.replace(/@/g, "%40")}</D:href><D:propstat><D:prop>${noEtags ? "" : `<D:getetag>${r.etag}</D:getetag>`}${withData ? `<C:calendar-data>${r.data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:calendar-data>` : ""}</D:prop></D:propstat></D:response>`;
 
 beforeEach(() => {
   resetCardDavCaches();
@@ -114,14 +114,20 @@ beforeEach(() => {
       const items = [...latest].map(([h, gone]) =>
         gone ? `<D:response><D:href>${h}</D:href><D:status>HTTP/1.1 404${bareStatus ? "" : " Not Found"}</D:status></D:response>` : resp(h, store.get(h)!),
       );
+      const self = oddSelfHref ? `<D:response><D:href>https://dav.example${path.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"col"</D:getetag></D:prop></D:propstat></D:response>` : "";
       // bareStatus also cuts the answer short (RFC 6578 §3.6: 507 on the collection).
       const cut = bareStatus ? `<D:response><D:href>${path}</D:href><D:status>HTTP/1.1 507</D:status></D:response>` : "";
-      return ms(items.join("") + cut + `<D:sync-token>http://t/${syncSeq}</D:sync-token>`);
+      return ms(self + items.join("") + cut + `<D:sync-token>http://t/${syncSeq}</D:sync-token>`);
     }
     if (init.method === "REPORT") {
       reports.push(body);
-      const wanted = body.includes("calendar-multiget") ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!)) : [...store.keys()];
-      return ms(wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!)).join(""));
+      const wanted = body.includes("calendar-multiget")
+        ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!))
+        : [...store.keys()].filter((h) => h.startsWith(path) && store.get(h)!.data.includes("BEGIN:VEVENT"));
+      const self = oddSelfHref && !body.includes("calendar-multiget")
+        ? `<D:response><D:href>https://dav.example${path.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"col"</D:getetag></D:prop></D:propstat></D:response>`
+        : "";
+      return ms(self + wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!, body.includes("calendar-data"))).join(""));
     }
     if (init.method === "MKCALENDAR") {
       if (collections.has(path)) return new Response("", { status: 405 });
@@ -149,6 +155,11 @@ beforeEach(() => {
       for (const h of [...store.keys()]) if (h.startsWith(path)) store.delete(h);
       return new Response(null, { status: 204 });
     }
+    if (init.method === "GET") {
+      const existing = store.get(path);
+      if (!existing) return new Response("", { status: 404 });
+      return new Response(existing.data, { status: 200, headers: noEtags ? {} : { etag: existing.etag } });
+    }
     const headers = init.headers as Record<string, string>;
     if (init.method === "PUT") {
       const existing = store.get(path);
@@ -160,6 +171,8 @@ beforeEach(() => {
       return new Response(null, { status: existing ? 204 : 201, headers: { etag } });
     }
     if (init.method === "DELETE") {
+      const existing = store.get(path);
+      if (headers["If-Match"] && headers["If-Match"] !== existing?.etag) return new Response("", { status: 412 });
       const existed = store.delete(path);
       if (existed) logChange(path, true);
       return new Response(null, { status: existed ? 204 : 404 });
@@ -804,4 +817,248 @@ it.each([
   collections.set("/cal/u/work/", { name: "Work", components, componentStatus });
   const result = await calendarEventGet({ accountId: "1" }, plainCtx());
   expect(result.list.map((event) => event.uid)).toEqual(["u1"]);
+});
+
+it.each([false, true])("protects tasks when deleting a calendar (remove events: %s)", async (onDestroyRemoveEvents) => {
+  const ctx = plainCtx();
+  collections.set("/cal/u/work/", { name: "Work", components: '<C:comp name="VEVENT"/><C:comp name="VTODO"/>' });
+  store.set("/cal/u/work/1.ics", { data: EVENT.replaceAll("VEVENT", "VTODO"), etag: '"2"' });
+  const [work] = (await calendarGet({ accountId: "1" }, ctx)).list;
+  const result = await calendarSet({ accountId: "1", destroy: [work!.id], onDestroyRemoveEvents }, ctx);
+  expect(result.notDestroyed?.[work!.id]?.type).toBe("forbidden");
+  expect(store.has("/cal/u/work/1.ics")).toBe(true);
+});
+
+it("refuses to delete a detached invitation when another date shares its file", async () => {
+  const ctx = plainCtx();
+  const day = (date: string) => `BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:${date}T120000Z\r\nDTSTART:${date}T120000Z\r\nEND:VEVENT`;
+  const data = ["BEGIN:VCALENDAR", day("20261005"), day("20261009"), "END:VCALENDAR"].join("\r\n");
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const result = await calendarEventSet({ accountId: "1", destroy: [id!] }, ctx);
+  expect(result.notDestroyed?.[id!]?.type).toBe("forbidden");
+  expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
+});
+
+it("refuses to edit a series with a RANGE=THISANDFUTURE occurrence", async () => {
+  const ctx = plainCtx();
+  const data = EVENT.replace("END:VEVENT", [
+    "RRULE:FREQ=WEEKLY", "END:VEVENT", "BEGIN:VEVENT", "UID:u1",
+    "RECURRENCE-ID;RANGE=THISANDFUTURE:20261014T120000Z", "DTSTART:20261014T130000Z", "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const result = await calendarEventSet({ accountId: "1", update: { [id!]: { title: "New" } } }, ctx);
+  expect(result.notUpdated?.[id!]?.type).toBe("forbidden");
+  expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
+});
+
+it("keeps a changed day's sequence when a reply echoes the series sequence", async () => {
+  const ctx = plainCtx();
+  const people = ["ORGANIZER:mailto:boss@example.org", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:mail@example.org"];
+  const data = EVENT.replace("END:VEVENT", [
+    "SEQUENCE:1", "RRULE:FREQ=WEEKLY", ...people, "END:VEVENT", "BEGIN:VEVENT", "UID:u1",
+    "RECURRENCE-ID:20261014T120000Z", "DTSTART:20261014T130000Z", "SEQUENCE:5", ...people, "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [ev] = (await calendarEventGet({ accountId: "1" }, ctx)).list;
+  const me = Object.entries(ev!.participants as Record<string, { email: string }>).find(([, p]) => p.email === "mail@example.org")![0];
+  const result = await calendarEventSet(
+    { accountId: "1", update: { [ev!.id]: { sequence: 1, [`participants/${me}/participationStatus`]: "accepted" } } },
+    ctx,
+  );
+  expect(result.notUpdated).toBeNull();
+  expect(store.get("/cal/u/work/1.ics")!.data.match(/^SEQUENCE:\d+/gm)).toEqual(["SEQUENCE:1", "SEQUENCE:5"]);
+});
+
+it("creates events inside calendars listed without a trailing slash", async () => {
+  collections.clear();
+  collections.set("/cal/u/work", { name: "Work" });
+  const ctx = plainCtx();
+  const [cal] = (await calendarGet({ accountId: "1" }, ctx)).list;
+  const res = await calendarEventSet(
+    { accountId: "1", create: { n: { calendarIds: { [cal!.id]: true }, uid: "inside", title: "New", start: "2027-01-04T10:00:00", duration: "PT1H" } } },
+    ctx,
+  );
+  expect(res.notCreated).toBeNull();
+  expect(store.has("/cal/u/work/inside.ics")).toBe(true);
+});
+
+it("finds a guest invited only to one occurrence", async () => {
+  const data = EVENT.replace("END:VEVENT", [
+    "RRULE:FREQ=WEEKLY", "END:VEVENT", "BEGIN:VEVENT", "UID:u1", "RECURRENCE-ID:20261014T120000Z",
+    "DTSTART:20261014T120000Z", "ATTENDEE;CN=Cara:mailto:cara@example.org", "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  for (const filter of [{ attendee: "cara@example.org" }, { text: "Cara" }]) {
+    expect((await calendarEventQuery({ accountId: "1", filter }, plainCtx())).ids).toHaveLength(1);
+  }
+});
+
+it("checks live calendar state for CalendarEvent/set ifInState, including empty state strings", async () => {
+  const ctx = plainCtx();
+  const { state, list } = await calendarEventGet({ accountId: "1" }, ctx);
+  // Another device edits the calendar within the 15s list cache TTL.
+  store.set("/cal/u/work/1.ics", { data: EVENT.replace("Standup", "Remote"), etag: '"99"' });
+  logChange("/cal/u/work/1.ics", false);
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: state, update: { [list[0]!.id]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: "", update: { [list[0]!.id]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+});
+
+it("keeps UTC and offset filter bounds exact instead of shifting them by timeZone", async () => {
+  const ctx = plainCtx();
+  await calendarEventQuery(
+    { accountId: "1", filter: { after: "2026-10-01T00:00:00Z", before: "2026-11-01T00:00:00Z" }, timeZone: "Europe/Berlin" },
+    ctx,
+  );
+  expect(reports[0]).toContain(`start="20261001T000000Z" end="20261101T000000Z"`);
+
+  await calendarEventQuery(
+    {
+      accountId: "1",
+      filter: {
+        operator: "AND",
+        conditions: [
+          { after: "2026-10-01T00:00:00Z", before: "2026-11-01T00:00:00+02:00" },
+          { after: "2026-10-01T01:00:00+02:00", before: "2026-10-31T23:00:00Z" },
+        ],
+      },
+      timeZone: "Europe/Berlin",
+    },
+    ctx,
+  );
+  expect(reports[1]).toContain(`start="20261001T000000Z" end="20261031T220000Z"`);
+});
+
+it("splits oversized calendar multiget batches and leaves out a single event that exceeds the size limit", async () => {
+  const ctx = plainCtx();
+  const saved = cardDavLimits.maxResponseBytes;
+  cardDavLimits.maxResponseBytes = 12_000;
+  try {
+    store.clear();
+    const make = (i: number, size: number) =>
+      `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:big-${i}\r\nDTSTART:20261007T120000Z\r\nDTEND:20261007T130000Z\r\nSUMMARY:E ${i}\r\nDESCRIPTION:${"a".repeat(size)}\r\nEND:VEVENT\r\nEND:VCALENDAR`;
+    for (let i = 0; i < 6; i++) store.set(`/cal/u/work/e${i}.ics`, { data: make(i, 3_000), etag: `"e${i}"` });
+
+    // All 6 events together exceed 12 KB, but each fits in a smaller batch.
+    const all = await calendarEventGet({ accountId: "1" }, ctx);
+    expect(all.list.map((e) => e.title).sort()).toEqual(["E 0", "E 1", "E 2", "E 3", "E 4", "E 5"]);
+    expect(all.notFound).toEqual([]);
+
+    // One event larger than the limit by itself is skipped without breaking the others or marking it notFound.
+    resetCardDavCaches();
+    resetCalDavCaches();
+    store.set("/cal/u/work/e3.ics", { data: make(3, 20_000), etag: `"huge"` });
+    const withHuge = await calendarEventGet({ accountId: "1" }, ctx);
+    expect(withHuge.list.map((e) => e.title).sort()).toEqual(["E 0", "E 1", "E 2", "E 4", "E 5"]);
+    expect(withHuge.notFound).toEqual([]);
+    const hugeId = Buffer.from("/cal/u/work/\n/cal/u/work/e3.ics", "utf8").toString("base64url");
+    expect(await calendarEventGet({ accountId: "1", ids: [hugeId] }, ctx)).toMatchObject({ list: [], notFound: [] });
+    expect((await calendarEventSet({ accountId: "1", update: { [hugeId]: { title: "x" } } }, ctx)).notUpdated).toMatchObject({
+      [hugeId]: { type: "tooLarge" },
+    });
+  } finally {
+    cardDavLimits.maxResponseBytes = saved;
+  }
+});
+
+it("ignores the calendar collection itself when query or sync reports it with an alternate href", async () => {
+  oddSelfHref = true;
+  const ctx = plainCtx();
+  const q = await calendarEventQuery({ accountId: "1" }, ctx);
+  expect(q.ids).toEqual([Buffer.from("/cal/u/work/\n/cal/u/work/1.ics", "utf8").toString("base64url")]);
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2"), etag: '"2"' });
+  logChange("/cal/u/work/2.ics", false);
+  const delta = await calendarEventChanges({ accountId: "1", sinceState: q.queryState }, ctx);
+  expect(delta.updated).toEqual([Buffer.from("/cal/u/work/\n/cal/u/work/2.ics", "utf8").toString("base64url")]);
+  expect(delta.destroyed).toEqual([]);
+});
+
+it("does not serve a stale cached event body after the calendar token moves", async () => {
+  const ctx = plainCtx();
+  const q = await calendarEventQuery({ accountId: "1" }, ctx);
+  const first = await calendarEventGet({ accountId: "1", ids: q.ids }, ctx);
+  expect(first.list[0]!.title).toBe("Lunch & talk");
+
+  // External edit updates the event on the server within the 60s etag cache TTL.
+  store.set("/cal/u/work/1.ics", { data: EVENT.replace("Lunch & talk", "Remote edit"), etag: '"99"' });
+  logChange("/cal/u/work/1.ics", false);
+
+  // ifInState check (or /changes) reads the live token, sees it moved, and rejects the stale write.
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: first.state, update: { [q.ids[0]!]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+
+  // Refetching by id immediately afterwards must return the new body, not the stale cached one.
+  const refreshed = await calendarEventGet({ accountId: "1", ids: q.ids }, ctx);
+  expect(refreshed.state).not.toBe(first.state);
+  expect(refreshed.list[0]!.title).toBe("Remote edit");
+});
+
+it("refuses to destroy an oversized event or a VTODO resource", async () => {
+  const ctx = plainCtx();
+  const todoHref = "/cal/u/work/task.ics";
+  store.set(todoHref, { data: EVENT.replaceAll("VEVENT", "VTODO"), etag: '"t1"' });
+  const todoId = Buffer.from(`/cal/u/work/\n${todoHref}`, "utf8").toString("base64url");
+  const delTodo = await calendarEventSet({ accountId: "1", destroy: [todoId] }, ctx);
+  expect(delTodo.notDestroyed?.[todoId]).toMatchObject({ type: "notFound" });
+  expect(store.has(todoHref)).toBe(true);
+
+  const saved = cardDavLimits.maxResponseBytes;
+  cardDavLimits.maxResponseBytes = 8_000;
+  try {
+    const bigHref = "/cal/u/work/big.ics";
+    store.set(bigHref, {
+      data: EVENT.replace("END:VEVENT", `DESCRIPTION:${"x".repeat(12_000)}\r\nEND:VEVENT`),
+      etag: '"b1"',
+    });
+    const bigId = Buffer.from(`/cal/u/work/\n${bigHref}`, "utf8").toString("base64url");
+    const delBig = await calendarEventSet({ accountId: "1", destroy: [bigId] }, ctx);
+    expect(delBig.notDestroyed?.[bigId]).toMatchObject({ type: "tooLarge" });
+    expect(store.has(bigHref)).toBe(true);
+  } finally {
+    cardDavLimits.maxResponseBytes = saved;
+  }
+});
+
+it("uses GET for body and etag when calendar-multiget omits getetag", async () => {
+  noEtags = true;
+  const ctx = plainCtx();
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const inner = globalThis.fetch;
+  let putIfMatch: string | undefined;
+  let deleteIfMatch: string | undefined;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const h = (init.headers ?? {}) as Record<string, string>;
+    if (init.method === "GET") {
+      const latest = EVENT.replace("Lunch & talk", "Lunch & talk").replace("END:VEVENT", "X-KEEP:fresh\r\nEND:VEVENT");
+      store.set("/cal/u/work/1.ics", { data: latest, etag: '"from-get"' });
+      return new Response(latest, { status: 200, headers: { etag: '"from-get"' } });
+    }
+    if (init.method === "PUT") putIfMatch = h["If-Match"];
+    if (init.method === "DELETE") deleteIfMatch = h["If-Match"];
+    return inner(url, init);
+  });
+  const upd = await calendarEventSet({ accountId: "1", update: { [id!]: { title: "Updated" } } }, ctx);
+  expect(upd.notUpdated).toBeNull();
+  expect(putIfMatch).toBe('"from-get"');
+  expect(store.get("/cal/u/work/1.ics")!.data).toContain("X-KEEP:fresh");
+
+  const del = await calendarEventSet({ accountId: "1", destroy: [id!] }, ctx);
+  expect(del.notDestroyed).toBeNull();
+  expect(deleteIfMatch).toBe('"from-get"');
+});
+
+it("returns empty without querying CalDAV when after is not before before", async () => {
+  const ctx = plainCtx();
+  const res = await calendarEventQuery(
+    { accountId: "1", filter: { after: "2026-10-10T00:00:00Z", before: "2026-10-05T00:00:00Z" } },
+    ctx,
+  );
+  expect(res.ids).toEqual([]);
+  expect(reports).toEqual([]);
 });

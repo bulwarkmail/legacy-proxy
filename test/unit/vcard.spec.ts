@@ -663,3 +663,71 @@ describe("long lines", () => {
     expect(out).toContain("\r\nLANG:changed\r\n");
   });
 });
+
+it("keeps translated FN and N variants when editing a note or the displayed name", () => {
+  const text = [
+    "BEGIN:VCARD",
+    "VERSION:4.0",
+    "UID:1",
+    "FN;ALTID=1;LANGUAGE=ja:Yamada Taro",
+    "FN;ALTID=1;LANGUAGE=en:Taro Yamada",
+    "N;ALTID=1;LANGUAGE=en:Yamada;Taro;;;",
+    "N;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th",
+    "NOTE:old",
+    "END:VCARD",
+  ].join("\r\n");
+  const card = parseVCards(text)[0]!;
+  expect(card.name?.full).toBe("Taro Yamada");
+  expect(card.name?.components).toEqual([{ kind: "surname", value: "Yamada" }, { kind: "given", value: "Taro" }]);
+
+  const noteEdit = serializeVCard({ ...card, notes: { n1: { note: "new" } } }, { preserveFrom: text });
+  expect(noteEdit).toContain("FN;ALTID=1;LANGUAGE=ja:Yamada Taro\r\nFN;ALTID=1;LANGUAGE=en:Taro Yamada\r\n");
+  expect(noteEdit).toContain("N;ALTID=1;LANGUAGE=en:Yamada;Taro;;;\r\nN;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th\r\n");
+
+  const nameEdit = serializeVCard(
+    { ...card, name: { full: "Taro Sato", components: [{ kind: "surname", value: "Sato" }, { kind: "given", value: "Taro" }] } },
+    { preserveFrom: text },
+  );
+  expect(nameEdit).toContain("FN;ALTID=1;LANGUAGE=ja:Yamada Taro\r\nFN;ALTID=1;LANGUAGE=en:Taro Sato\r\n");
+  expect(nameEdit).toContain("N;ALTID=1;LANGUAGE=en:Sato;Taro;;;\r\nN;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th\r\n");
+});
+
+it("treats Apple X-ABShowAs:COMPANY as kind=org and drops it when changed to another kind", () => {
+  const company = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:1\r\nFN:Acme\r\nORG:Acme\r\nX-ABShowAs:COMPANY\r\nEND:VCARD";
+  const card = parseVCards(company)[0]!;
+  expect(card.kind).toBe("org");
+
+  // Explicit KIND wins over X-ABShowAs:COMPANY.
+  const explicit = company.replace("END:VCARD", "KIND:group\r\nEND:VCARD");
+  expect(parseVCards(explicit)[0]!.kind).toBe("group");
+
+  const asPerson = serializeVCard({ ...card, kind: "individual" }, { preserveFrom: company });
+  expect(asPerson).not.toMatch(/X-ABShowAs/i);
+  expect(parseVCards(asPerson)[0]!.kind).toBe("individual");
+});
+
+it("keeps an ORG department in units when the company name is empty", () => {
+  const text = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:1\r\nFN:Ada\r\nORG:;Research;AI\r\nEND:VCARD";
+  const card = parseVCards(text)[0]!;
+  expect(card.organizations).toEqual({ o1: { units: [{ name: "Research" }, { name: "AI" }] } });
+  expect(serializeVCard({ ...card, notes: { n1: { note: "x" } } }, { preserveFrom: text })).toContain("ORG:;Research;AI\r\n");
+});
+
+it("encodes inline photos with data URI parameters or base64 whitespace as ENCODING=b in vCard 3.0", () => {
+  const stored = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:1\r\nFN:Ada\r\nEND:VCARD";
+  const out = serializeVCard(
+    {
+      uid: "1",
+      name: { full: "Ada" },
+      media: {
+        m1: { kind: "photo", uri: "data:image/png;name=face.png;base64,QUJD REVG\r\n" },
+      },
+    },
+    { preserveFrom: stored },
+  );
+  expect(out).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJDREVG");
+  expect(out).not.toContain("VALUE=uri");
+  expect(parseVCards(out)[0]!.media).toEqual({
+    m1: { kind: "photo", uri: "data:image/png;base64,QUJDREVG", mediaType: "image/png" },
+  });
+});

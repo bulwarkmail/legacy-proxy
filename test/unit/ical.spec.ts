@@ -760,3 +760,149 @@ it.each(["constructor", "toString", "__proto__"])("reads an event and a contact 
   const [card] = parseVCards(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nKEY;ENCODING=b;TYPE=${name}:QUJD\r\nEND:VCARD`);
   expect(Object.values(card!.cryptoKeys!)[0]).toMatchObject({ mediaType: "application/octet-stream" });
 });
+
+it("keeps an attachment on a recurring date with no other differences", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T090000Z",
+    "ATTACH:https://example.org/file", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTACH:https:\/\/example\.org\/file/);
+  expect(out).not.toContain("RDATE:");
+});
+
+it("keeps a custom VTIMEZONE TZID on DTSTART, DTEND, EXDATE and overrides when editing", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VTIMEZONE", "TZID:OfficeClock", "END:VTIMEZONE", "BEGIN:VEVENT", "UID:a",
+    "DTSTART;TZID=OfficeClock:20270104T090000", "DTEND;TZID=OfficeClock:20270104T100000",
+    "RRULE:FREQ=WEEKLY", "EXDATE;TZID=OfficeClock:20270118T090000", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  const out = eventToIcal({
+    ...ev,
+    title: "New",
+    duration: "PT2H",
+    recurrenceOverrides: {
+      ...(ev.recurrenceOverrides as Record<string, unknown>),
+      "2027-01-11T09:00:00": { title: "Moved", start: "2027-01-11T10:00:00" },
+    },
+  }, data);
+  expect(out).toContain("DTSTART;TZID=OfficeClock:20270104T090000\r\nDTEND;TZID=OfficeClock:20270104T110000");
+  expect(out).toContain("EXDATE;TZID=OfficeClock:20270118T090000");
+  expect(out).toContain("RECURRENCE-ID;TZID=OfficeClock:20270111T090000");
+  expect(out).toContain("DTSTART;TZID=OfficeClock:20270111T100000\r\nDTEND;TZID=OfficeClock:20270111T120000");
+});
+
+it("keeps an occurrence's alarm recipient when the trigger matches the series", () => {
+  const alarm = (name: string) => ["BEGIN:VALARM", "ACTION:EMAIL", "TRIGGER:-PT15M", `ATTENDEE:mailto:${name}@example.org`, "END:VALARM"];
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", ...alarm("team"), "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T100000Z", ...alarm("ben"), "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTENDEE:mailto:ben@example\.org/);
+});
+
+it("imports an added RDATE with its own details without emitting RDATE for regular rule slots", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", "RDATE:20270108T090000Z", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270108T090000Z", "DTSTART:20270108T090000Z", "SUMMARY:Extra", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T100000Z", "SUMMARY:Moved", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal(icalToEvents(data)[0]!);
+  expect(out).toContain("RDATE:20270108T090000Z");
+  expect(out).not.toContain("RDATE:20270111T090000Z");
+  expect(out).toMatch(/RECURRENCE-ID:20270108T090000Z[\s\S]*SUMMARY:Extra/);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*SUMMARY:Moved/);
+});
+
+it("keeps non-mailto calendar URIs separate from scheduling email addresses", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z",
+    "ORGANIZER:https://example.org/user",
+    "ATTENDEE;EMAIL=org@example.org:https://example.org/user",
+    "ATTENDEE;EMAIL=ben@example.org:urn:uuid:123",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  expect(Object.values(ev.participants!)).toMatchObject([
+    { email: "org@example.org", calendarAddress: "https://example.org/user" },
+    { email: "ben@example.org", calendarAddress: "urn:uuid:123" },
+  ]);
+  const out = eventToIcal({ ...ev, title: "New" }, data).replace(/\r\n /g, "");
+  expect(out).toContain("ORGANIZER;EMAIL=org@example.org:https://example.org/user");
+  expect(out).toMatch(/ATTENDEE;.*EMAIL=ben@example\.org.*:urn:uuid:123/);
+
+  const withEmptyCalAddr = eventToIcal({
+    uid: "b", start: "2027-01-04T09:00:00", timeZone: "Etc/UTC", duration: "PT1H",
+    participants: { p1: { "@type": "Participant", email: "alice@example.org", calendarAddress: "", roles: { attendee: true } } },
+  });
+  expect(withEmptyCalAddr).toContain("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@example.org");
+});
+
+it("preserves separate organizer and attendee details for an organizer who also attends", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z",
+    "ORGANIZER;CN=Boss:mailto:b@example.org",
+    'ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;CN=Office;SENT-BY="mailto:pa@example.org":mailto:b@example.org',
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  expect(Object.values(ev.participants!)[0]).toMatchObject({ kind: "individual", roles: { owner: true, informational: true } });
+  const out = eventToIcal({ ...ev, title: "New" }, data).replace(/\r\n /g, "");
+  expect(out).toContain("ORGANIZER;CN=Boss:mailto:b@example.org");
+  expect(out).not.toMatch(/^ORGANIZER;.*CUTYPE=/m);
+  expect(out).toMatch(/ATTENDEE;CN=Office;.*SENT-BY="mailto:pa@example\.org".*ROLE=NON-PARTICIPANT.*:mailto:b@example\.org/);
+});
+
+it("distinguishes a recurring nominal day from an exact 24 hours", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=Europe/Berlin:20260321T100000",
+    "DURATION:P1D", "RRULE:FREQ=WEEKLY", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toContain("DURATION:P1D");
+  expect(out).not.toContain("DTEND");
+  expect(icalToEvent(data.replace("DURATION:P1D", "DTEND;TZID=Europe/Berlin:20260322T100000"), "e", "c")!.duration).toBe("PT24H");
+});
+
+it("uses the first repeated hour and the pre-transition offset for missing times", () => {
+  expect(localToUtc("2026-10-25T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-10-25T00:30:00Z"));
+  expect(localToUtc("2026-03-29T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-03-29T01:30:00Z"));
+});
+
+it("keeps a floating recurrence UNTIL in local time while keeping UTC UNTIL for custom zones", () => {
+  const floating = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000",
+    "RRULE:FREQ=WEEKLY;UNTIL=20270125T090000", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  expect(eventToIcal(icalToEvent(floating, "e", "c")!, floating)).toMatch(/UNTIL=20270125T090000$/m);
+
+  const custom = [
+    "BEGIN:VCALENDAR", "BEGIN:VTIMEZONE", "TZID:OfficeClock", "END:VTIMEZONE", "BEGIN:VEVENT", "UID:a",
+    "DTSTART;TZID=OfficeClock:20270104T090000", "RRULE:FREQ=WEEKLY;UNTIL=20270125T090000Z", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  expect(eventToIcal(icalToEvent(custom, "e", "c")!, custom)).toMatch(/UNTIL=20270125T090000Z$/m);
+});
+
+it("omits DTEND and DURATION for an instantaneous timed event", () => {
+  const data = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270104T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).not.toMatch(/^(DTEND|DURATION)/m);
+});
+
+it("keeps all-day events at least one day long even with a sub-day duration", () => {
+  for (const [start, duration] of [["2027-01-04T09:00:00", "PT1H"], ["2027-01-04T23:30:00", "PT0S"], ["2027-01-04T00:00:00", "-PT1H"]]) {
+    const out = eventToIcal({ uid: "a", start, showWithoutTime: true, duration });
+    expect(out).toContain("DTSTART;VALUE=DATE:20270104");
+    expect(out).toContain("DTEND;VALUE=DATE:20270105");
+  }
+  const storedTimed = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270104T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR";
+  const toggled = eventToIcal({ ...icalToEvent(storedTimed, "e", "c")!, showWithoutTime: true, timeZone: null }, storedTimed);
+  expect(toggled).toContain("DTSTART;VALUE=DATE:20270104");
+  expect(toggled).toContain("DTEND;VALUE=DATE:20270105");
+  expect(toggled).not.toContain("DURATION:PT1H");
+  const multi = eventToIcal({ uid: "b", start: "2027-01-04T23:30:00", showWithoutTime: true, duration: "P2DT2H" });
+  expect(multi).toContain("DTEND;VALUE=DATE:20270106");
+});

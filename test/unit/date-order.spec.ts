@@ -57,6 +57,16 @@ function inbox(n: number, capabilities: string[]) {
 const down = (n: number) => Array.from({ length: n }, (_, i) => n - 1 - i);
 
 describe.each(SERVERS)("on a server that %s", (_what, capabilities) => {
+  it("uses exact received times before counting and paging in a folder and across folders", async () => {
+    const f = inbox(8, capabilities);
+    const bounds = { after: at(2).toISOString(), before: at(5).toISOString() };
+    for (const filter of [{ inMailbox: f.box, ...bounds }, bounds]) {
+      const result = await f.query({ filter, position: 1, limit: 1 });
+      expect([result.total, f.numbers(result.ids)]).toEqual([3, [3]]);
+      expect(await f.list({ filter })).toEqual([4, 3, 2]);
+    }
+  });
+
   it.each([5, 30, 60])("the list is by date after the %i oldest of 120 were moved away and back", async (n) => {
     const f = inbox(120, capabilities);
     expect(await f.list()).toEqual(down(120));

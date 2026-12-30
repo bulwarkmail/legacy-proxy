@@ -3,11 +3,11 @@ import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { buildPreview, dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
-import { isFolderOf, withMailbox } from "../../imap/client.js";
+import { buildPreview, dateMs, fetchEmailsBatch, isoDate, THREAD_HEADER_FIELDS, type JmapEmail } from "../../imap/fetcher.js";
+import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
-import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
+import { compileFilter, UnsupportedFilter, type CompileOpts, type Filter, type FilterCondition } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
@@ -15,7 +15,7 @@ import { changeEmailState, reportedEmailStateString, type EmailStateView } from 
 import { withMailLineEnds } from "../../mapping/lineEnds.js";
 import { readFolder } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
-import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
+import { asMessageIds, computeThreadIdFromHeaders, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { selectBodies, structureToBodyParts } from "../../mapping/structure.js";
@@ -35,6 +35,11 @@ import {
   resolveQueryStart,
 } from "./_shared.js";
 import { decodeCounterState, decodeEmailState } from "../../state/states.js";
+import { accountTurns } from "../../sieve/turns.js";
+
+// Serialize email mutations per account so concurrent calls carrying ifInState
+// cannot both pass the state check and store duplicate messages.
+const emailWriteTurns = accountTurns();
 
 // Shared handler context. `pool` is optional (unit tests construct contexts
 // without one); when present, long-running scans ride the bulk connection.
@@ -301,68 +306,142 @@ function findHasAttachment(filter: Filter): boolean | null {
   return (filter as { hasAttachment?: boolean }).hasAttachment ?? null;
 }
 
-// Top-level noneInThreadHaveKeyword (RFC 8621 §4.4.4): "include emails whose
-// thread contains no message bearing this keyword". We honor it as a post-
-// filter against the thread index, so the IMAP search side can ignore it.
-function findNoneInThreadHaveKeyword(filter: Filter): string | null {
+interface ThreadKeywordFilters {
+  some: string[];
+  all: string[];
+  none: string[];
+}
+
+// Top-level *InThreadHaveKeyword (RFC 8621 §4.4.1). Honored as a post-filter
+// against the thread index so the IMAP search side can ignore them.
+function findThreadKeywordFilters(filter: Filter): ThreadKeywordFilters {
+  const out: ThreadKeywordFilters = { some: [], all: [], none: [] };
+  const walk = (f: Filter): void => {
+    if ("operator" in f) {
+      if (f.operator === "AND") for (const c of f.conditions) walk(c);
+      return;
+    }
+    if (f.someInThreadHaveKeyword != null) out.some.push(f.someInThreadHaveKeyword);
+    if (f.allInThreadHaveKeyword != null) out.all.push(f.allInThreadHaveKeyword);
+    if (f.noneInThreadHaveKeyword != null) out.none.push(f.noneInThreadHaveKeyword);
+  };
+  walk(filter);
+  return out;
+}
+
+function findDateBounds(filter: Filter): { after: number | null; before: number | null } {
+  let after: number | null = null;
+  let before: number | null = null;
+  const walk = (f: Filter): void => {
+    if ("operator" in f) {
+      if (f.operator === "AND") for (const c of f.conditions) walk(c);
+      return;
+    }
+    if (f.after != null) {
+      const ms = Date.parse(f.after);
+      if (Number.isFinite(ms)) after = after === null ? ms : Math.max(after, ms);
+    }
+    if (f.before != null) {
+      const ms = Date.parse(f.before);
+      if (Number.isFinite(ms)) before = before === null ? ms : Math.min(before, ms);
+    }
+  };
+  walk(filter);
+  return { after, before };
+}
+
+function validateMailboxFilters(filter: Filter): void {
   if ("operator" in filter) {
-    if (filter.operator !== "AND") return null;
-    for (const c of filter.conditions) {
-      const m = findNoneInThreadHaveKeyword(c);
-      if (m) return m;
-    }
-    return null;
+    for (const c of filter.conditions) validateMailboxFilters(c);
+    return;
   }
-  return (filter as { noneInThreadHaveKeyword?: string }).noneInThreadHaveKeyword ?? null;
+  const c = filter as FilterCondition;
+  if (c.inMailbox != null) {
+    try {
+      decodeMailboxId(c.inMailbox);
+    } catch {
+      throw invalidArguments(`invalid inMailbox id: ${c.inMailbox}`);
+    }
+  }
+  if (c.inMailboxOtherThan != null) {
+    if (!Array.isArray(c.inMailboxOtherThan)) {
+      throw invalidArguments("inMailboxOtherThan must be an array");
+    }
+    for (const enc of c.inMailboxOtherThan) {
+      try {
+        decodeMailboxId(enc);
+      } catch {
+        throw invalidArguments(`invalid inMailboxOtherThan id: ${enc}`);
+      }
+    }
+  }
 }
 
-// Top-level inMailboxOtherThan; only AND trees recurse. RFC 8621 §4.4.4 lets a
-// client say "anywhere except in these folders" — which only makes sense in the
-// account-wide path, since the single-mailbox path already pins one folder.
-function findInMailboxOtherThan(filter: Filter): string[] | null {
+function hasNestedMailboxFilter(filter: Filter, inOrOrNot = false): boolean {
   if ("operator" in filter) {
-    if (filter.operator !== "AND") return null;
-    for (const c of filter.conditions) {
-      const m = findInMailboxOtherThan(c);
-      if (m) return m;
+    const nested = inOrOrNot || filter.operator !== "AND";
+    return filter.conditions.some((c) => hasNestedMailboxFilter(c, nested));
+  }
+  const c = filter as FilterCondition;
+  return inOrOrNot && (c.inMailbox != null || c.inMailboxOtherThan != null);
+}
+
+// Remove mailbox membership predicates so compileFilter can validate the rest
+// of the tree (non-mailbox local predicates inside OR/NOT, dates, sizes, terms).
+function stripMailboxConditions(filter: Filter): Filter {
+  if ("operator" in filter) {
+    return { operator: filter.operator, conditions: filter.conditions.map(stripMailboxConditions) };
+  }
+  const { inMailbox: _a, inMailboxOtherThan: _b, ...rest } = filter as FilterCondition;
+  return rest;
+}
+
+// Evaluate inMailbox and inMailboxOtherThan against one folder, folding the
+// boolean tree so IMAP SEARCH never has to express folder membership.
+function specializeFilterForMailbox(filter: Filter, mailboxId: string): Filter | boolean {
+  if ("operator" in filter) {
+    if (filter.operator === "AND") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === false) return false;
+        if (r !== true) rest.push(r);
+      }
+      if (rest.length === 0) return true;
+      return rest.length === 1 ? rest[0]! : { operator: "AND", conditions: rest };
     }
-    return null;
-  }
-  return filter.inMailboxOtherThan ?? null;
-}
-
-// An OR of bare inMailbox conditions, at the top or in an AND tree: "in any of
-// these folders", as cross-account views (all unread, all starred) send it.
-// IMAP SEARCH has no folder criterion, so the folders choose which ones the
-// account-wide path searches and the OR leaves the IMAP filter.
-function isInMailboxAny(filter: Filter): filter is { operator: "OR"; conditions: Array<{ inMailbox: string }> } {
-  return (
-    "operator" in filter &&
-    filter.operator === "OR" &&
-    filter.conditions.length > 0 &&
-    filter.conditions.every(
-      (c) => !("operator" in c) && Object.keys(c).length === 1 && typeof c.inMailbox === "string",
-    )
-  );
-}
-
-function findInMailboxAny(filter: Filter): string[] | null {
-  if (isInMailboxAny(filter)) return filter.conditions.map((c) => c.inMailbox);
-  if ("operator" in filter && filter.operator === "AND") {
-    for (const c of filter.conditions) {
-      const m = findInMailboxAny(c);
-      if (m) return m;
+    if (filter.operator === "OR") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === true) return true;
+        if (r !== false) rest.push(r);
+      }
+      if (rest.length === 0) return false;
+      return rest.length === 1 ? rest[0]! : { operator: "OR", conditions: rest };
+    }
+    if (filter.operator === "NOT") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === true) return false;
+        if (r !== false) rest.push(r);
+      }
+      if (rest.length === 0) return true;
+      return { operator: "NOT", conditions: rest };
     }
   }
-  return null;
-}
-
-function withoutInMailboxAny(filter: Filter): Filter {
-  if (isInMailboxAny(filter)) return {};
-  if ("operator" in filter && filter.operator === "AND") {
-    return { operator: "AND", conditions: filter.conditions.map(withoutInMailboxAny) };
+  const c = filter as FilterCondition;
+  if (c.inMailbox != null && c.inMailbox !== mailboxId) return false;
+  if (c.inMailboxOtherThan != null && c.inMailboxOtherThan.includes(mailboxId)) return false;
+  if (c.inMailbox == null && c.inMailboxOtherThan == null) {
+    return Object.keys(c).length === 0 ? true : c;
   }
-  return filter;
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (k !== "inMailbox" && k !== "inMailboxOtherThan" && v !== undefined) copy[k] = v;
+  }
+  return Object.keys(copy).length === 0 ? true : (copy as FilterCondition);
 }
 
 export async function emailQuery(
@@ -378,12 +457,13 @@ export async function emailQuery(
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const filter = args.filter ?? ({} as Filter);
+  const compileOpts: CompileOpts = {
+    dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
+  };
 
   let imapFilter;
   try {
-    imapFilter = compileFilter(withoutInMailboxAny(filter), {
-      dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
-    });
+    imapFilter = compileFilter(stripMailboxConditions(filter), compileOpts);
   } catch (e) {
     if (e instanceof UnsupportedFilter) throw unsupportedFilter(e.message);
     throw e;
@@ -398,7 +478,7 @@ export async function emailQuery(
   const ascending = sort[0]?.isAscending === true;
   const lim = Math.min(args.limit ?? 50, 500);
 
-  const inMailbox = findInMailbox(filter);
+  const inMailbox = !hasNestedMailboxFilter(filter) ? findInMailbox(filter) : null;
   // Every Gmail message is in All Mail except those in Trash and Spam, so an
   // account-wide search only needs those three folders, minus any the filter
   // excludes.
@@ -424,11 +504,19 @@ export async function emailQuery(
       if (scoped.some((m) => m.role === "all")) searchScope = new Set(scoped.map((m) => m.id));
     }
   }
+  const singleSpecialized = inMailbox ? specializeFilterForMailbox(filter, inMailbox) : null;
   const full = inMailbox
-    ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
-    : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
+    ? singleSpecialized === false
+      ? (validateMailboxFilters(filter), { ids: [] as IdList, queryState: reportedEmailStateString(ctx) })
+      : await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
+    : await emailQueryAccountWideFull(ctx, filter, compileOpts, sort, ascending, needsFetch, searchScope);
 
   let orderedIds: IdList = full.ids;
+
+  const { after, before } = findDateBounds(filter);
+  if (after !== null || before !== null) {
+    orderedIds = await postFilterByReceivedAt(ctx, orderedIds.slice(), after, before);
+  }
 
   const wantsHasAttachment = findHasAttachment(filter);
   // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
@@ -437,30 +525,43 @@ export async function emailQuery(
     orderedIds = await postFilterByHasAttachment(ctx, orderedIds.slice(), wantsHasAttachment);
   }
 
-  const noneKw = findNoneInThreadHaveKeyword(filter);
-  if (noneKw) {
-    // Flags are mutable, so the index only carries them on request — this
-    // filter is the one consumer that needs them.
+  const threadKw = findThreadKeywordFilters(filter);
+  if (threadKw.some.length || threadKw.all.length || threadKw.none.length) {
+    // Flags are mutable, so the index only carries them on request — thread
+    // keyword filters are the consumer that needs them.
     const indexed = await buildThreadIndex(ctx, { withFlags: true });
-    let imapFlag: string;
-    try {
-      imapFlag = keywordToFlag(noneKw);
-    } catch {
-      imapFlag = noneKw;
-    }
-    const threadHasKeyword = new Map<string, boolean>();
-    for (const [tid, members] of indexed.members) {
-      let any = false;
-      for (const eid of members) {
-        const flags = indexed.flagsByEmail.get(eid);
-        if (flags && flags.has(imapFlag)) { any = true; break; }
+    const toFlag = (kw: string): string => {
+      try {
+        return keywordToFlag(kw);
+      } catch {
+        return kw;
       }
-      threadHasKeyword.set(tid, any);
+    };
+    const someFlags = threadKw.some.map(toFlag);
+    const allFlags = threadKw.all.map(toFlag);
+    const noneFlags = threadKw.none.map(toFlag);
+    const threadMatches = new Map<string, boolean>();
+    for (const [tid, members] of indexed.members) {
+      let ok = true;
+      for (const flag of someFlags) {
+        if (!members.some((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+      }
+      if (ok) {
+        for (const flag of allFlags) {
+          if (members.length === 0 || !members.every((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+        }
+      }
+      if (ok) {
+        for (const flag of noneFlags) {
+          if (members.some((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+        }
+      }
+      threadMatches.set(tid, ok);
     }
     orderedIds = orderedIds.slice().filter((id) => {
       const tid = indexed.byEmail.get(id);
-      if (!tid) return true; // unknown thread → don't drop
-      return !threadHasKeyword.get(tid);
+      if (!tid) return someFlags.length === 0 && allFlags.length === 0;
+      return threadMatches.get(tid) ?? false;
     });
   }
 
@@ -638,6 +739,87 @@ function pickFirstAddr(addrs: { address?: string }[] | undefined): string | unde
   return addrs?.[0]?.address ?? undefined;
 }
 
+// Post-filter emailIds by exact INTERNALDATE (RFC 8621 §4.4.1: `after` is
+// inclusive, `before` is exclusive). Uses cached timestamps when exact (> 1;
+// 0 is unknown and 1 is dateOrder's pre-1970 clamp) and fetches only the rest.
+async function postFilterByReceivedAt(
+  ctx: MailCtx,
+  ids: string[],
+  after: number | null,
+  before: number | null,
+): Promise<string[]> {
+  if (ids.length === 0) return ids;
+  if (after !== null && before !== null && after >= before) return [];
+  const matches = (ms: number) => (after === null || ms >= after) && (before === null || ms < before);
+  const groups = new Map<string, { mailboxIdx: number; uidvalidity: number; ids: string[] }>();
+  for (const id of ids) {
+    let parts;
+    try { parts = decodeEmailId(id); } catch { continue; }
+    if (parts.accountIdx !== ctx.account.id) continue;
+    const key = `${parts.mailboxIdx}|${parts.uidvalidity}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { mailboxIdx: parts.mailboxIdx, uidvalidity: parts.uidvalidity, ids: [] };
+      groups.set(key, g);
+    }
+    g.ids.push(id);
+  }
+  const keep = new Set<string>();
+  for (const { mailboxIdx, uidvalidity, ids: gids } of groups.values()) {
+    const row = ctx.store
+      .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
+      .get(mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
+    if (!row) continue;
+    const uidByEid = new Map<number, string>();
+    for (const id of gids) {
+      try {
+        const parts = decodeEmailId(id);
+        uidByEid.set(parts.uid, id);
+      } catch { /* skip */ }
+    }
+    if (uidByEid.size === 0) continue;
+
+    const cachedRows = ctx.store.getEmailCacheRows(
+      ctx.account.id, mailboxIdx, uidvalidity, [...uidByEid.keys()],
+    );
+    const missingUids: number[] = [];
+    for (const [uid, eid] of uidByEid) {
+      const cached = cachedRows.get(uid);
+      if (cached && cached.internaldate > 1) {
+        if (matches(cached.internaldate)) keep.add(eid);
+        continue;
+      }
+      missingUids.push(uid);
+    }
+    if (missingUids.length === 0) continue;
+    await readFolder(
+      ctx,
+      row.name,
+      async (client) => {
+        if (!isFolderOf(client, uidvalidity)) return;
+        const upserts: EmailCacheUpsert[] = [];
+        for await (const msg of fetchByUid(client, missingUids, { uid: true, internalDate: true })) {
+          const uid = Number(msg.uid);
+          const eid = uidByEid.get(uid);
+          const ms = dateMs(msg.internalDate);
+          if (!eid || ms === null) continue;
+          if (matches(ms)) keep.add(eid);
+          upserts.push({
+            accountId: ctx.account.id,
+            mailboxId: mailboxIdx,
+            uidvalidity,
+            uid,
+            internaldate: Math.max(1, ms),
+          });
+        }
+        ctx.store.upsertEmailCacheRows(upserts);
+      },
+      ctx.client,
+    );
+  }
+  return ids.filter((id) => keep.has(id));
+}
+
 // Post-filter emailIds by their bodyStructure-derived hasAttachment flag.
 // IMAP doesn't expose attachment presence as a SEARCH criterion (without an
 // extension), so this runs an extra FETCH per mailbox group. Performance is
@@ -649,28 +831,30 @@ async function postFilterByHasAttachment(
   want: boolean,
 ): Promise<string[]> {
   if (ids.length === 0) return ids;
-  const groups = new Map<number, string[]>();
+  const groups = new Map<string, { mailboxIdx: number; uidvalidity: number; ids: string[] }>();
   for (const id of ids) {
     let parts;
     try { parts = decodeEmailId(id); } catch { continue; }
     if (parts.accountIdx !== ctx.account.id) continue;
-    const arr = groups.get(parts.mailboxIdx) ?? [];
-    arr.push(id);
-    groups.set(parts.mailboxIdx, arr);
+    const key = `${parts.mailboxIdx}|${parts.uidvalidity}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { mailboxIdx: parts.mailboxIdx, uidvalidity: parts.uidvalidity, ids: [] };
+      groups.set(key, g);
+    }
+    g.ids.push(id);
   }
   const keep = new Set<string>();
-  for (const [mailboxIdx, gids] of groups) {
+  for (const { mailboxIdx, uidvalidity, ids: gids } of groups.values()) {
     const row = ctx.store
       .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
       .get(mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
     if (!row) continue;
     const uidByEid = new Map<number, string>();
-    let uidvalidity = 0;
     for (const id of gids) {
       try {
         const parts = decodeEmailId(id);
         uidByEid.set(parts.uid, id);
-        uidvalidity = parts.uidvalidity;
       } catch { /* skip */ }
     }
     if (uidByEid.size === 0) continue;
@@ -698,6 +882,7 @@ async function postFilterByHasAttachment(
       ctx,
       row.name,
       async (client) => {
+        if (!isFolderOf(client, uidvalidity)) return;
         const upserts: EmailCacheUpsert[] = [];
         const judged = new Set<number>();
         for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
@@ -860,35 +1045,13 @@ const ACCOUNT_SCAN_CONCURRENCY = 3;
 async function emailQueryAccountWideFull(
   ctx: MailCtx,
   filter: Filter,
-  imapFilter: ReturnType<typeof compileFilter>,
+  compileOpts: CompileOpts,
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
   scope: Set<number> | null = null,
 ): Promise<{ ids: IdList; queryState: string }> {
-  const otherThan = findInMailboxOtherThan(filter);
-  const excludedIdxs = new Set<number>();
-  if (otherThan) {
-    for (const enc of otherThan) {
-      try {
-        excludedIdxs.add(decodeMailboxId(enc).mailboxIdx);
-      } catch {
-        throw invalidArguments(`invalid inMailboxOtherThan id: ${enc}`);
-      }
-    }
-  }
-  const anyOf = findInMailboxAny(filter);
-  let onlyIdxs: Set<number> | null = null;
-  if (anyOf) {
-    onlyIdxs = new Set();
-    for (const enc of anyOf) {
-      try {
-        onlyIdxs.add(decodeMailboxId(enc).mailboxIdx);
-      } catch {
-        throw invalidArguments(`invalid inMailbox id: ${enc}`);
-      }
-    }
-  }
+  validateMailboxFilters(filter);
 
   // Statuses from after the last change, so their HIGHESTMODSEQ can vouch
   // for the folder search cache.
@@ -909,42 +1072,46 @@ async function emailQueryAccountWideFull(
   // Each folder's hits are collected separately and concatenated in
   // listMailboxes order, so the merge below sees exactly the input it saw
   // when this ran serially. The result is identical, only sooner.
-  const targets: Array<{ idx: number; row: MboxRow }> = [];
+  type ScanTarget = { idx: number; row: MboxRow; filter: Filter; imapFilter: ReturnType<typeof compileFilter> };
+  const targets: ScanTarget[] = [];
   for (const m of all) {
     const idx = decodeMailboxId(m.id).mailboxIdx;
-    if (excludedIdxs.has(idx)) continue;
     if (scope && !scope.has(idx)) continue;
-    if (onlyIdxs && !onlyIdxs.has(idx)) continue;
+    const specialized = specializeFilterForMailbox(filter, m.id);
+    if (specialized === false) continue;
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
     // the same window the search cache already tolerates).
-    if (m.totalEmails === 0) continue;
+    if (!m.myRights.mayReadItems) continue;
     const row = rowById.get(idx);
-    if (!row) continue;
-    targets.push({ idx, row });
+    if (!row || (m.totalEmails === 0 && liveMailboxStatus(ctx.account.id, row.name)?.messages === 0)) continue;
+    const folderFilter: Filter = specialized === true ? {} : specialized;
+    const folderImap = specialized === true ? {} : compileFilter(folderFilter, compileOpts);
+    targets.push({ idx, row, filter: folderFilter, imapFilter: folderImap });
   }
 
   // A folder whose HIGHESTMODSEQ hasn't moved since its last search, with
   // every hit's date in the SQLite cache, is answered without a connection.
-  const fromCache = (idx: number, row: MboxRow): SortableHit[] | null => {
+  const fromCache = (t: ScanTarget): SortableHit[] | null => {
     // The key carries the UIDVALIDITY the LIST reported, so a recreated
     // folder never matches an entry of the old one.
     if (needsFetch) return null;
-    const live = liveMailboxStatus(ctx.account.id, row.name);
+    const live = liveMailboxStatus(ctx.account.id, t.row.name);
     if (!live) return null;
-    const uids = folderSearchHit(searchCacheKey(ctx.account.id, idx, live.uidValidity, filter), live);
+    const uids = folderSearchHit(searchCacheKey(ctx.account.id, t.idx, live.uidValidity, t.filter), live);
     if (!uids) return null;
-    const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, idx, live.uidValidity, uids);
+    const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, t.idx, live.uidValidity, uids);
     const found: SortableHit[] = [];
     for (const uid of uids) {
       const r = cachedRows.get(uid);
       if (!r || !(r.internaldate > 0)) return null;
-      found.push({ mailboxIdx: idx, uidvalidity: live.uidValidity, uid, receivedAt: r.internaldate });
+      found.push({ mailboxIdx: t.idx, uidvalidity: live.uidValidity, uid, receivedAt: r.internaldate });
     }
     return found;
   };
 
-  const scanFolder = async (idx: number, row: MboxRow): Promise<SortableHit[]> => {
+  const scanFolder = async (t: ScanTarget): Promise<SortableHit[]> => {
+    const { idx, row, filter: folderFilter, imapFilter } = t;
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
@@ -955,7 +1122,7 @@ async function emailQueryAccountWideFull(
         (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
       );
 
-      const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
+      const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, folderFilter);
       // Only a SEARCH that just ran vouches for the modseq read before it; a
       // searchCache hit may be older than that.
       const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, () => searchUids(client, imapFilter), wasOpen, (found) => {
@@ -1014,10 +1181,10 @@ async function emailQueryAccountWideFull(
   let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     if (failed) return [];
-    const cached = fromCache(t.idx, t.row);
+    const cached = fromCache(t);
     if (cached) return cached;
     try {
-      return await scanFolder(t.idx, t.row);
+      return await scanFolder(t);
     } catch (e) {
       failed = true;
       throw e;
@@ -1047,7 +1214,7 @@ export async function emailGet(
   args: {
     accountId: string;
     ids: string[];
-    properties?: string[];
+    properties?: string[] | null;
     fetchTextBodyValues?: boolean;
     fetchHTMLBodyValues?: boolean;
     fetchAllBodyValues?: boolean;
@@ -1056,13 +1223,16 @@ export async function emailGet(
   ctx: MailCtx,
 ): Promise<{ accountId: string; state: string; list: Record<string, unknown>[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  if (args.properties != null && !Array.isArray(args.properties)) {
+    throw invalidArguments("properties must be an array or null");
+  }
   const list: JmapEmail[] = [];
   const notFound: string[] = [];
   // If the client picked an explicit property set, skip the preview FETCH
   // unless `preview` was requested. This is the common path for header-only
   // list views and saves one IMAP round trip per Email/get page.
   const wantsPreview =
-    args.properties === undefined || args.properties.includes("preview");
+    args.properties == null || args.properties.includes("preview");
   // Only `headers` and `header:*` projections need the complete header block;
   // everything else (references, threading) is covered by the threading-field
   // subset, which is a fraction of the bytes on modern messages.
@@ -1152,7 +1322,7 @@ export async function emailGet(
       else notFound.push(e.id);
     }
   }
-  const projected = list.map((e) => projectEmailForGet(e, args.properties));
+  const projected = list.map((e) => projectEmailForGet(e, args.properties ?? undefined));
   return {
     accountId: args.accountId,
     state: reportedEmailStateString(ctx),
@@ -1246,7 +1416,13 @@ export async function emailSet(
   ctx: MailCtx,
 ): Promise<EmailSetResponse> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return emailWriteTurns(ctx.account.id, () => emailSetInTurn(args, ctx));
+}
 
+async function emailSetInTurn(
+  args: EmailSetArgs,
+  ctx: MailCtx,
+): Promise<EmailSetResponse> {
   const oldState = reportedEmailStateString(ctx);
   if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
@@ -1439,6 +1615,33 @@ function computeNewMailboxIds(
   return [...next];
 }
 
+// Gmail files its own Sent copy. Only a draft being filed there can be
+// discarded, and the proxy cannot edit the flags of that automatic copy.
+export function filesDraftInSent(id: string, patch: Record<string, unknown>, ctx: MailCtx): boolean {
+  const { mailboxIdx } = locateEmail(id, ctx);
+  const accountIdx = ctx.account.id;
+  const resolved = resolvePatch(patch);
+  const target = computeNewMailboxIds(resolved, encodeMailboxId({ accountIdx, mailboxIdx }));
+  if (target?.length !== 1) return false;
+  let dest: { id: number };
+  try {
+    dest = lookupMailboxByEncodedId(ctx.store, accountIdx, target[0]!);
+  } catch {
+    return false;
+  }
+  const hasRole = ctx.store.prep("SELECT 1 FROM mailbox WHERE account_id=? AND id=? AND role=?");
+  if (!hasRole.get(accountIdx, mailboxIdx, "drafts") || !hasRole.get(accountIdx, dest.id, "sent")) return false;
+  if (
+    (resolved.keywordSet && (!resolved.keywordSet.$seen || Object.keys(resolved.keywordSet).length !== 1)) ||
+    [...resolved.keywordAdd].some((kw) => kw !== "$seen") ||
+    [...resolved.keywordRemove].some((kw) => kw !== "$draft") ||
+    resolved.rejectedProperties.length
+  ) {
+    throw invalidArguments("Cannot change properties on Gmail's automatic Sent copy");
+  }
+  return true;
+}
+
 // What an Email/set did, by the ids the messages have now.
 interface EmailChanges {
   created: string[];
@@ -1514,7 +1717,15 @@ async function applyEmailUpdatesBatched(
         if (newMailboxIds.length === 0) {
           // Empty mailboxIds = removed from all mailboxes ⇒ destroy. Rare;
           // apply individually.
-          await applyEmailDestroy(id, ctx);
+          try {
+            await applyEmailDestroy(id, ctx);
+          } catch (e) {
+            if (e instanceof JmapError && e.type === "serverPartialFail") {
+              out.touchedMailboxes.add(srcMbox.id);
+              out.changes.incomplete = true;
+            }
+            throw e;
+          }
           out.updated[id] = null;
           out.changes.destroyed.push(currentId);
           out.touchedMailboxes.add(srcMbox.id);
@@ -1561,8 +1772,30 @@ async function applyEmailUpdatesBatched(
   };
 
   for (const ops of groups.values()) {
+    let flagsWritten = false;
+    let moveAttempted = false;
+    const hooks = {
+      wrote: () => { flagsWritten = true; },
+      onMove: () => { moveAttempted = true; },
+    };
+    const failed = (op: UpdateOp, err: unknown, copied = false) => {
+      if (flagsWritten || copied) {
+        out.touchedMailboxes.add(op.srcMbox.id);
+        if (op.destMbox) out.touchedMailboxes.add(op.destMbox.id);
+        out.changes.incomplete = true;
+        out.notUpdated[op.id] = {
+          type: "serverPartialFail",
+          description:
+            copied && err instanceof Error
+              ? err.message
+              : "Flags changed before the operation failed. Refresh the folder.",
+        };
+      } else {
+        out.notUpdated[op.id] = toSetError(err);
+      }
+    };
     try {
-      const result = await runUpdate(ops, ctx);
+      const result = await runUpdate(ops, ctx, hooks);
       for (const op of ops) done(op, result);
     } catch (err) {
       const { srcMbox, destMbox } = ops[0]!;
@@ -1572,20 +1805,29 @@ async function applyEmailUpdatesBatched(
       // the delete was refused the copies are there, and a retry would add more.
       // A connection lost during a move leaves open whether it was done.
       const lost = ctx.client.usable === false;
-      const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
-      if (forAll || copied || ops.length === 1) {
-        for (const op of ops) out.notUpdated[op.id] = toSetError(err);
-        if (copied) {
-          out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+      const partial = err instanceof JmapError && err.type === "serverPartialFail";
+      const copied = destMbox !== null && moveAttempted && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
+      if (forAll || copied || flagsWritten || lost || ops.length === 1) {
+        for (const op of ops) failed(op, err, copied);
+        if (copied || partial) {
+          out.touchedMailboxes.add(srcMbox.id);
+          if (destMbox) out.touchedMailboxes.add(destMbox.id);
           out.changes.incomplete = true;
         }
         continue;
       }
       // The batched command failed as a unit — retry each id individually so
       // per-id success/error reporting stays exact.
+      let connectionLost: JmapError | null = null;
       for (const op of ops) {
+        if (connectionLost !== null) {
+          out.notUpdated[op.id] = toSetError(connectionLost);
+          continue;
+        }
+        flagsWritten = false;
+        moveAttempted = false;
         try {
-          const result = await runUpdate([op], ctx);
+          const result = await runUpdate([op], ctx, hooks);
           if (destMbox && result.gone.has(op.uid)) {
             // A MOVE that failed may have moved some of its messages.
             out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
@@ -1593,7 +1835,17 @@ async function applyEmailUpdatesBatched(
           }
           done(op, result);
         } catch (e) {
-          out.notUpdated[op.id] = toSetError(e);
+          const opPartial = e instanceof JmapError && e.type === "serverPartialFail";
+          const opCopied = destMbox !== null && moveAttempted && ctx.client.usable === false;
+          failed(op, e, opCopied);
+          if (opPartial) {
+            out.touchedMailboxes.add(srcMbox.id);
+            if (destMbox) out.touchedMailboxes.add(destMbox.id);
+            out.changes.incomplete = true;
+          }
+          if (ctx.client.usable === false) {
+            connectionLost = new JmapError("serverFail", "the connection to the mail server was lost");
+          }
         }
       }
     }
@@ -1632,6 +1884,10 @@ async function missingUids(client: ImapFlow, uids: number[], synced: boolean): P
   return missing;
 }
 
+function boundedUidRanges(uids: number[]): (number[] | string)[] {
+  return uids.join(",").length > 4000 ? uidSets(uids) : [uids];
+}
+
 /**
  * Changes keywords in the open folder and fails when they aren't stored.
  * imapflow answers false when the server refused the STORE, and leaves out
@@ -1646,6 +1902,7 @@ async function storeFlags(
   uids: number[],
   keywords: string[],
   moving: boolean,
+  wrote?: () => void,
 ): Promise<void> {
   let flags = keywords.map(keywordToFlag);
   const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
@@ -1664,19 +1921,34 @@ async function storeFlags(
       if (flags.length === 0 && action !== "set") return;
     }
   }
-  const stored =
-    action === "set"
-      ? await client.messageFlagsSet(uids, flags, { uid: true })
-      : action === "add"
-        ? await client.messageFlagsAdd(uids, flags, { uid: true })
-        : await client.messageFlagsRemove(uids, flags, { uid: true });
-  if (stored) return;
-  if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
-  throw new JmapError("serverFail", "the mail server refused to change the message's flags");
+  for (const range of boundedUidRanges(uids)) {
+    const stored =
+      action === "set"
+        ? await client.messageFlagsSet(range, flags, { uid: true })
+        : action === "add"
+          ? await client.messageFlagsAdd(range, flags, { uid: true })
+          : await client.messageFlagsRemove(range, flags, { uid: true });
+    if (stored) {
+      wrote?.();
+      continue;
+    }
+    if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+    if (client.usable === false) {
+      throw new JmapError(
+        "serverPartialFail",
+        "the connection to the mail server was lost while changing flags; refresh the folder",
+      );
+    }
+    throw new JmapError("serverFail", "the mail server refused to change the message's flags");
+  }
 }
 
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
-async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
+async function runUpdate(
+  ops: Omit<UpdateOp, "id">[],
+  ctx: MailCtx,
+  hooks?: { wrote?: () => void; onMove?: () => void },
+): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
   const idIn = (folder: MailboxLookup, validity: number, uid: number) =>
     encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, uidvalidity: validity, uid });
@@ -1691,27 +1963,45 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
     // Flag changes precede the move: after MOVE the source UIDs are gone.
     const moving = destMbox !== null;
     if (resolved.keywordSet !== null) {
-      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving);
+      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving, hooks?.wrote);
     } else {
-      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving);
-      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
+      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving, hooks?.wrote);
+      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving, hooks?.wrote);
     }
     if (destMbox) {
-      if (!ctx.client.capabilities.has("UIDPLUS")) {
+      if (!hasImapCapability(ctx.client, "UIDPLUS")) {
         trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
       }
-      const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
-      if (!moved) {
-        throw new JmapError(
-          "serverFail",
-          ctx.client.usable === false
-            ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
-            : `MOVE to "${destMbox.name}" failed`,
-        );
+      let movedAny = false;
+      for (const range of boundedUidRanges(uids)) {
+        hooks?.onMove?.();
+        const moved = await ctx.client.messageMove(range, destMbox.name, { uid: true });
+        if (!moved) {
+          if (movedAny) {
+            throw new JmapError(
+              "serverPartialFail",
+              `Some messages were moved to "${destMbox.name}" before the operation failed. Refresh the folder.`,
+            );
+          }
+          throw new JmapError(
+            "serverFail",
+            ctx.client.usable === false
+              ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
+              : !hasImapCapability(ctx.client, "MOVE")
+                ? `Move to "${destMbox.name}" could not be finished; a copy may already be in "${destMbox.name}". Refresh the folder before retrying.`
+                : `MOVE to "${destMbox.name}" failed`,
+          );
+        }
+        movedAny = true;
+        const movedValidity = moved.uidValidity != null ? Number(moved.uidValidity) : 0;
+        if (movedValidity > 0) {
+          for (const [uid, newUid] of moved.uidMap ?? []) {
+            if (newUid > 0) newIds.set(uid, idIn(destMbox, movedValidity, newUid));
+          }
+        }
       }
       noteOwnChange(ctx.account.id, destMbox.name, uids.length);
       noteOwnRemoval(ctx.account.id, srcMbox.name);
-      for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
   });
@@ -1771,15 +2061,59 @@ async function applyEmailDestroysBatched(
         out.changes.destroyed.push(e.currentId);
       }
       out.touchedMailboxes.add(g.mbox.id);
-    } catch {
+    } catch (err) {
+      const forAll = err instanceof JmapError && err.type !== "serverFail";
+      const lost = ctx.client.usable === false;
+      const partial = lost || (err instanceof JmapError && err.type === "serverPartialFail");
+      if (forAll || lost || g.entries.length === 1) {
+        if (partial) {
+          ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
+          out.touchedMailboxes.add(g.mbox.id);
+          out.changes.incomplete = true;
+        }
+        for (const e of g.entries) {
+          out.notDestroyed[e.id] =
+            lost && !(err instanceof JmapError && err.type === "serverPartialFail")
+              ? {
+                  type: "serverPartialFail",
+                  description:
+                    err instanceof Error
+                      ? err.message
+                      : "the connection to the mail server was lost while deleting the message; refresh the folder",
+                }
+              : toSetError(err);
+        }
+        continue;
+      }
+      let connectionLost: JmapError | null = null;
       for (const e of g.entries) {
+        if (connectionLost !== null) {
+          out.notDestroyed[e.id] = toSetError(connectionLost);
+          continue;
+        }
         try {
           await applyEmailDestroy(e.id, ctx);
           out.destroyed.push(e.id);
           out.changes.destroyed.push(e.currentId);
           out.touchedMailboxes.add(g.mbox.id);
-        } catch (err) {
-          out.notDestroyed[e.id] = toSetError(err);
+        } catch (inner) {
+          if (ctx.client.usable === false) {
+            connectionLost =
+              inner instanceof JmapError && inner.type === "serverPartialFail"
+                ? inner
+                : new JmapError(
+                    "serverPartialFail",
+                    inner instanceof Error
+                      ? inner.message
+                      : "the connection to the mail server was lost while deleting the message; refresh the folder",
+                  );
+            ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
+            out.touchedMailboxes.add(g.mbox.id);
+            out.changes.incomplete = true;
+            out.notDestroyed[e.id] = toSetError(connectionLost);
+          } else {
+            out.notDestroyed[e.id] = toSetError(inner);
+          }
         }
       }
     }
@@ -1791,6 +2125,7 @@ export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
+  hooks?: { onMove?: () => void },
 ): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
@@ -1842,7 +2177,35 @@ export async function applyEmailUpdate(
     if (target.id !== srcMbox.id) destMbox = target;
   }
 
-  const { gone } = await runUpdate([{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }], ctx);
+  let flagsWritten = false;
+  let moveAttempted = false;
+  let gone: Set<number>;
+  try {
+    ({ gone } = await runUpdate(
+      [{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }],
+      ctx,
+      {
+        wrote: () => { flagsWritten = true; },
+        onMove: () => {
+          moveAttempted = true;
+          hooks?.onMove?.();
+        },
+      },
+    ));
+  } catch (err) {
+    const forAll = err instanceof JmapError && err.type !== "serverFail";
+    const lost = moveAttempted && ctx.client.usable === false;
+    const copied = destMbox !== null && moveAttempted && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
+    if (flagsWritten || copied) {
+      throw new JmapError(
+        "serverPartialFail",
+        copied && err instanceof Error
+          ? err.message
+          : "Flags changed before the operation failed. Refresh the folder.",
+      );
+    }
+    throw err;
+  }
   if (gone.has(parts.uid)) throw notFound();
   return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
@@ -1859,8 +2222,12 @@ function referencedBlobIds(create: JmapEmailCreate): Map<string, number> {
     p.subParts?.forEach(walk);
   };
   if (create.bodyStructure) walk(create.bodyStructure);
-  else create.attachments?.forEach(walk);
+  else for (const list of [create.textBody, create.htmlBody, create.attachments]) list?.forEach(walk);
   return out;
+}
+
+function threadIdFromRaw(raw: Buffer, fallbackEmailId: string): string {
+  return computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(raw))) ?? fallbackEmailId;
 }
 
 interface CreatedEmailResult {
@@ -1871,26 +2238,63 @@ interface CreatedEmailResult {
 }
 
 /**
- * The UID a message just stored in `folder` got, for servers that don't tell
- * (no UIDPLUS): the newest message with its Message-ID, or without one the
- * newest message.
+ * Captures UIDNEXT and UIDVALIDITY before an APPEND or COPY on servers without
+ * UIDPLUS, so only messages arriving after this fence are inspected.
  */
-async function newestUid(
+async function beforeStore(ctx: MailCtx, folder: MailboxLookup) {
+  if (hasImapCapability(ctx.client, "UIDPLUS") || typeof ctx.client.status !== "function") return null;
+  if (isOpen(ctx.client, folder.name) && typeof ctx.client.noop === "function") {
+    await ctx.client.noop().catch(() => {});
+  }
+  const s = await ctx.client.status(folder.name, { uidNext: true, uidValidity: true }).catch(() => null);
+  if (!s || !s.uidNext || !s.uidValidity) return null;
+  return { first: s.uidNext, validity: Number(s.uidValidity) };
+}
+
+function reconcileStore(ctx: MailCtx): never {
+  invalidateSearchCacheForAccount(ctx.account.id);
+  changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
+  ctx.store.bumpState(ctx.account.id, "mailbox");
+  throw new JmapError("serverPartialFail", "Mail may have been stored. Refresh the folder before retrying.");
+}
+
+// Only a unique byte-for-byte match among UIDs at or after the pre-store fence
+// identifies the stored mail. Sizes are checked first so unrelated large
+// messages arriving concurrently are never downloaded.
+async function identifyStore(
   ctx: MailCtx,
   folder: MailboxLookup,
-  messageId: string | null,
+  fence: Awaited<ReturnType<typeof beforeStore>>,
+  raw: Buffer,
 ): Promise<{ uid: number; uidvalidity: number }> {
-  return await withMailbox(ctx.client, folder.name, async () => {
-    // Without a NOOP a folder that was open already doesn't show the message.
+  if (!fence) return reconcileStore(ctx);
+  const uid = await withMailbox(ctx.client, folder.name, async () => {
     await ctx.client.noop();
-    const query = messageId ? { header: { "message-id": messageId } } : { uid: "*" };
-    const uids = await ctx.client.search(query, { uid: true });
-    if (!Array.isArray(uids) || uids.length === 0) {
-      throw new JmapError("serverFail", "the message was stored, but the mail server does not list it");
+    const box = ctx.client.mailbox;
+    if (!box || Number(box.uidValidity) !== fence.validity) return null;
+    const candidates: number[] = [];
+    for await (const m of ctx.client.fetch(`${fence.first}:*`, { uid: true, size: true }, { uid: true })) {
+      if (m.uid >= fence.first && m.size === raw.length) candidates.push(m.uid);
     }
-    const live = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox.uidValidity : undefined;
-    return { uid: uids.reduce((a, b) => Math.max(a, b)), uidvalidity: Number(live ?? folder.uidvalidity) };
-  });
+    if (candidates.length === 0) return null;
+    let match: number | null = null;
+    let ambiguous = false;
+    for await (const m of fetchByUid(ctx.client, candidates, {
+      uid: true,
+      source: { start: 0, maxLength: raw.length + 1 },
+    })) {
+      if (!m.source) {
+        ambiguous = true;
+        continue;
+      }
+      if (!m.source.equals(raw)) continue;
+      if (match !== null) ambiguous = true;
+      match = m.uid;
+    }
+    return ambiguous ? null : match;
+  }).catch(() => null);
+  if (!uid) return reconcileStore(ctx);
+  return { uid, uidvalidity: fence.validity };
 }
 
 /** Stores a message in a folder and returns the email id it got. */
@@ -1901,24 +2305,41 @@ async function appendMessage(
   flags: string[],
   idate: Date | undefined,
 ): Promise<string> {
+  const fence = await beforeStore(ctx, folder);
   let res;
   try {
     res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
   } catch (e) {
+    if (ctx.client.usable === false) reconcileStore(ctx);
     // Why it was refused says what to do about it: a quota, a size, a mail with NUL bytes.
     const { responseStatus, responseText } = e as { responseStatus?: string; responseText?: string };
     if (responseStatus !== "NO" || !responseText) throw e;
     throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
   }
-  if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  if (!res) {
+    if (ctx.client.usable === false) reconcileStore(ctx);
+    throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  }
   noteOwnChange(ctx.account.id, folder.name, 1);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
   const stored =
-    res.uid != null && res.uidValidity != null
+    res.uid != null && res.uid > 0 && res.uidValidity != null && Number(res.uidValidity) > 0
       ? { uid: res.uid, uidvalidity: Number(res.uidValidity) }
-      : await newestUid(ctx, folder, messageIdOf(raw.subarray(0, 256 * 1024)));
+      : await identifyStore(ctx, folder, fence, raw);
   return encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, ...stored });
+}
+
+function parseOptionalDate(value: unknown, property: string): Date | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new JmapError("invalidProperties", `${property} must be a string`, { properties: [property] });
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new JmapError("invalidProperties", `${property} is not a valid date`, { properties: [property] });
+  }
+  return date;
 }
 
 async function applyEmailCreate(
@@ -1961,8 +2382,9 @@ async function applyEmailCreate(
     }
   }
 
-  // Before any blob is read: blobIds and bodyValues must be strings.
+  // Before any blob is read: blobIds, bodyValues and dates must be valid.
   checkEmailCreate(payload);
+  const idate = parseOptionalDate(payload.receivedAt, "receivedAt");
   const headers = [...((payload as JmapEmailCreate).headers ?? []), ...headerProperties(payload as Record<string, unknown>)];
 
   // buildRfc822 looks blobs up synchronously, so load them first. Besides
@@ -1998,12 +2420,11 @@ async function applyEmailCreate(
     throw e;
   }
 
-  const idate = typeof payload.receivedAt === "string" ? new Date(payload.receivedAt) : undefined;
   const emailId = await appendMessage(ctx, target, mime, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
-    threadId: emailId,
+    threadId: threadIdFromRaw(mime, emailId),
     size: mime.length,
   };
 }
@@ -2011,9 +2432,29 @@ async function applyEmailCreate(
 // imapflow answers false both when the server refused the STORE or EXPUNGE and
 // when the folder is empty, where the messages are gone already.
 async function deleteMessages(client: ImapFlow, uids: number[]): Promise<void> {
-  const deleted = await client.messageDelete(uids, { uid: true });
-  const exists = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : null;
-  if (deleted === false && exists !== 0) throw new JmapError("serverFail", "the mail server refused to delete the message");
+  let deletedAny = false;
+  for (const range of boundedUidRanges(uids)) {
+    const deleted = await client.messageDelete(range, { uid: true });
+    const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+    const exists = folder ? folder.exists : null;
+    if (deleted === false && exists !== 0) {
+      if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+      if (client.usable === false) {
+        throw new JmapError(
+          "serverPartialFail",
+          "the connection to the mail server was lost while deleting the message; refresh the folder",
+        );
+      }
+      if (deletedAny) {
+        throw new JmapError(
+          "serverPartialFail",
+          "Some messages were deleted before the mail server refused the rest. Refresh the folder.",
+        );
+      }
+      throw new JmapError("serverFail", "the mail server refused to delete the message");
+    }
+    deletedAny = true;
+  }
 }
 
 /** Answers with the folder it was in. */
@@ -2024,11 +2465,19 @@ async function applyEmailDestroy(
   const parts = locateEmail(id, ctx);
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
-  await withMailbox(ctx.client, mbox.name, async () => {
-    if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
-    await deleteMessages(ctx.client, [parts.uid]);
-    noteOwnRemoval(ctx.account.id, mbox.name);
-  });
+  try {
+    await withMailbox(ctx.client, mbox.name, async () => {
+      if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
+      await deleteMessages(ctx.client, [parts.uid]);
+      noteOwnRemoval(ctx.account.id, mbox.name);
+    });
+  } catch (e) {
+    if (ctx.client.usable === false || (e instanceof JmapError && e.type === "serverPartialFail")) {
+      ctx.store.deleteEmailCacheUids(ctx.account.id, mbox.id, [parts.uid]);
+    }
+    throw e;
+  }
+  ctx.store.deleteEmailCacheUids(ctx.account.id, mbox.id, [parts.uid]);
   return mbox.id;
 }
 
@@ -2269,6 +2718,19 @@ export async function emailImport(
   notCreated: Record<string, SetError> | null;
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return emailWriteTurns(ctx.account.id, () => emailImportInTurn(args, ctx));
+}
+
+async function emailImportInTurn(
+  args: EmailImportArgs,
+  ctx: MailCtx,
+): Promise<{
+  accountId: string;
+  oldState: string;
+  newState: string;
+  created: Record<string, { id: string; blobId: string; threadId: string; size: number }> | null;
+  notCreated: Record<string, SetError> | null;
+}> {
   const oldState = reportedEmailStateString(ctx);
   if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
@@ -2344,13 +2806,13 @@ async function applyEmailImport(
       }
     }
   }
-  const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
+  const idate = parseOptionalDate(payload.receivedAt, "receivedAt");
   const raw = withMailLineEnds(upload.body);
   const emailId = await appendMessage(ctx, target, raw, flags, idate);
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
-    threadId: emailId,
+    threadId: threadIdFromRaw(raw, emailId),
     size: raw.length,
   };
 }
@@ -2449,10 +2911,16 @@ export async function emailQueryChanges(
   if (entries.some((e) => e.action === "updated")) {
     throw new JmapError("cannotCalculateChanges", "messages were updated since this state");
   }
+  if (args.collapseThreads === true) {
+    throw new JmapError("cannotCalculateChanges", "cannot calculate query changes with collapseThreads");
+  }
 
   // Re-run the query to know which ids the client should currently see.
   // The diff is then the destroyed ids and the created ones that match.
   const fresh = await emailQuery(args, ctx);
+  if (fresh.position !== 0 || fresh.ids.length !== fresh.total) {
+    throw new JmapError("cannotCalculateChanges", "Only part of the query result is available");
+  }
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
   const added: { id: string; index: number }[] = [];
@@ -2468,6 +2936,7 @@ export async function emailQueryChanges(
       added.push({ id: e.id, index });
     }
   }
+  added.sort((a, b) => a.index - b.index);
   return {
     accountId: args.accountId,
     oldQueryState: args.sinceQueryState,
@@ -2483,7 +2952,7 @@ export interface EmailCopyArgs {
   accountId: string;
   ifFromInState?: string | null;
   ifInState?: string | null;
-  create: Record<string, { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> }>;
+  create: Record<string, { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> | null }>;
   onSuccessDestroyOriginal?: boolean;
   destroyFromIfInState?: string | null;
 }
@@ -2510,11 +2979,19 @@ export async function emailCopy(
       "cross-account Email/copy is not supported by the IMAP backend",
     );
   }
+  return emailWriteTurns(ctx.account.id, () => emailCopyInTurn(args, ctx));
+}
+
+async function emailCopyInTurn(
+  args: EmailCopyArgs,
+  ctx: MailCtx,
+): Promise<EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   const oldState = reportedEmailStateString(ctx);
-  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
+  const startEmailState = accountEmailState(ctx.store, ctx.account.id);
+  if (args.ifInState != null && args.ifInState !== startEmailState) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
-  if (args.ifFromInState != null && args.ifFromInState !== accountEmailState(ctx.store, ctx.account.id)) {
+  if (args.ifFromInState != null && args.ifFromInState !== startEmailState) {
     throw new JmapError("stateMismatch", "ifFromInState does not match current Email state");
   }
 
@@ -2524,7 +3001,7 @@ export async function emailCopy(
 
   for (const [cid, payload] of Object.entries(args.create ?? {})) {
     try {
-      const result = await applyEmailCopy(payload, ctx);
+      const result = await applyEmailCopy(payload, ctx, args.onSuccessDestroyOriginal === true);
       created[cid] = result;
       successfulOriginals.push(payload.id);
     } catch (e) {
@@ -2536,15 +3013,33 @@ export async function emailCopy(
   const destroyed: string[] = [];
   const destroyedNow: string[] = [];
   const notDestroyed: Record<string, SetError> = {};
-  if (args.onSuccessDestroyOriginal === true) {
+  const notDestroyedNow: string[] = [];
+  let incompleteDestroy = false;
+  const staleDelete =
+    args.onSuccessDestroyOriginal === true &&
+    args.destroyFromIfInState != null &&
+    args.destroyFromIfInState !== startEmailState;
+  if (args.onSuccessDestroyOriginal === true && !staleDelete) {
     for (const id of new Set(successfulOriginals)) {
+      let currentId: string | null = null;
       try {
-        const { currentId } = locateEmail(id, ctx);
+        ({ currentId } = locateEmail(id, ctx));
         await applyEmailDestroy(id, ctx);
         destroyed.push(id);
         destroyedNow.push(currentId);
       } catch (e) {
-        notDestroyed[id] = toSetError(e);
+        const err =
+          ctx.client.usable === false && !(e instanceof JmapError && e.type === "serverPartialFail")
+            ? new JmapError(
+                "serverPartialFail",
+                e instanceof Error
+                  ? e.message
+                  : "the connection to the mail server was lost while deleting the original; refresh the folder",
+              )
+            : e;
+        notDestroyed[id] = toSetError(err);
+        if (currentId) notDestroyedNow.push(currentId);
+        if (err instanceof JmapError && err.type === "serverPartialFail") incompleteDestroy = true;
       }
     }
   }
@@ -2552,11 +3047,16 @@ export async function emailCopy(
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
     const ids = Object.values(created).map((c) => c.id);
-    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }));
+    changeEmailState(ctx, () =>
+      incompleteDestroy
+        ? ctx.store.bumpState(ctx.account.id, "email")
+        : ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }),
+    );
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
       ...destroyedNow,
+      ...notDestroyedNow,
     ]);
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
@@ -2570,7 +3070,9 @@ export async function emailCopy(
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
-  if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
+  if (staleDelete && successfulOriginals.length > 0) {
+    response[SIDE_RESPONSES] = [["error", { type: "stateMismatch", description: "destroyFromIfInState does not match current Email state" }, ""]];
+  } else if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
     // RFC 8620 §5.4: the implicit Email/set gets a response of its own. The
     // dispatch loop fills in the call id.
     const implicitSet: EmailSetResponse = {
@@ -2590,8 +3092,9 @@ export async function emailCopy(
 }
 
 async function applyEmailCopy(
-  payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> },
+  payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> | null },
   ctx: MailCtx,
+  verifyDest = false,
 ): Promise<{ id: string; blobId: string; threadId: string; size: number }> {
   const srcParts = locateEmail(payload.id, ctx);
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, srcParts.mailboxIdx);
@@ -2613,38 +3116,89 @@ async function applyEmailCopy(
   const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, targetIds[0]!);
 
   const keywords = payload.keywords ?? {};
-  const flags: string[] = [];
+  const activeKeywords: string[] = [];
   for (const kw of Object.keys(keywords)) {
     if (keywords[kw] !== true) continue;
     try {
-      flags.push(keywordToFlag(kw));
+      keywordToFlag(kw);
+      activeKeywords.push(kw);
     } catch (e) {
       throw new JmapError("invalidProperties", (e as Error).message, { properties: ["keywords"] });
     }
   }
 
-  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { messageId: string | null }>(ctx.client, srcMbox.name, async () => {
+  const cached = ctx.store
+    .getEmailCacheRows(ctx.account.id, srcMbox.id, srcParts.uidvalidity, [srcParts.uid])
+    .get(srcParts.uid);
+  let threadId: string | null = cached?.thread_id ?? null;
+
+  const fence = await beforeStore(ctx, target);
+  const needsSource = !hasImapCapability(ctx.client, "UIDPLUS");
+  let preRaw: Buffer | null = null;
+  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { raw: Buffer }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
-    const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
-    if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    if (needsSource && typeof ctx.client.fetchOne === "function") {
+      const src = await ctx.client.fetchOne(String(srcParts.uid), { uid: true, source: true }, { uid: true });
+      if (!src) throw notFound();
+      if (src.source) {
+        preRaw = src.source;
+        if (!threadId) threadId = computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(src.source)));
+      }
+    } else if (!threadId && typeof ctx.client.fetchOne === "function") {
+      const meta = await ctx.client.fetchOne(
+        String(srcParts.uid),
+        { uid: true, headers: THREAD_HEADER_FIELDS, envelope: true },
+        { uid: true },
+      );
+      if (!meta) throw notFound();
+      const rawHeaders =
+        typeof meta.headers === "string" || Buffer.isBuffer(meta.headers)
+          ? meta.headers
+          : meta.source
+            ? headerBlockOf(meta.source)
+            : "";
+      const env = meta.envelope as { messageId?: string } | undefined;
+      threadId = computeThreadIdFromHeaders(parseHeaderBlock(rawHeaders), env?.messageId ?? null);
+    }
+    let res;
+    try {
+      res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
+    } catch (e) {
+      if (ctx.client.usable === false) return reconcileStore(ctx);
+      throw e;
+    }
+    if (!res) {
+      if (ctx.client.usable === false) return reconcileStore(ctx);
+      throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    }
     noteOwnChange(ctx.account.id, target.name, 1);
     // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
     const uid = res.uidMap?.get(srcParts.uid);
-    if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };
+    if (uid !== undefined && uid > 0 && res.uidValidity != null && Number(res.uidValidity) > 0) {
+      return { uid, uidvalidity: Number(res.uidValidity) };
+    }
+    if (preRaw) return { raw: preRaw };
     // A COPY of a UID the folder doesn't hold is answered with OK.
-    const src = await ctx.client.fetchOne(`${srcParts.uid}`, { uid: true, envelope: true }, { uid: true });
+    const src = await ctx.client.fetchOne(String(srcParts.uid), { uid: true, source: true }, { uid: true })
+      .catch(() => reconcileStore(ctx));
     if (!src) throw notFound();
-    return { messageId: src.envelope?.messageId ?? null };
+    if (!src.source) return reconcileStore(ctx);
+    return { raw: src.source };
   });
-  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await newestUid(ctx, target, copied.messageId);
+  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await identifyStore(ctx, target, fence, copied.raw);
 
-  // Apply keyword changes on the new copy if requested. As with a create or an
-  // import, a flag the folder doesn't keep is left out: the copy is made, and
-  // a client told that it failed would make another.
-  if (flags.length > 0) {
+  // Apply keyword changes on the new copy if requested, or verify the
+  // destination folder still has the same UIDVALIDITY before deleting the
+  // original. As with a create or an import, a flag the folder doesn't keep is
+  // left out: the copy is made, and a client told that it failed would make another.
+  if (payload.keywords != null || verifyDest) {
     await withMailbox(ctx.client, target.name, async () => {
-      await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
-    });
+      const box = ctx.client.mailbox;
+      if (!box || !uidvalidity || Number(box.uidValidity) !== uidvalidity) {
+        throw new Error("Copy destination changed");
+      }
+      if (payload.keywords != null) await storeFlags(ctx.client, "set", [newUid], activeKeywords, true);
+    }).catch(() => reconcileStore(ctx));
   }
 
   const newId = encodeEmailId({
@@ -2653,10 +3207,14 @@ async function applyEmailCopy(
     uidvalidity,
     uid: newUid,
   });
+  if (!threadId && "raw" in copied) {
+    threadId = computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(copied.raw)));
+  }
+
   // Without fetching the MIME we don't know the size; report 0 rather than
   // the source size (which may differ if server adds trailing markers).
   // Clients that need size will issue Email/get on the new id.
-  return { id: newId, blobId: encodeBlobId(newId), threadId: newId, size: 0 };
+  return { id: newId, blobId: encodeBlobId(newId), threadId: threadId ?? newId, size: 0 };
 }
 
 // Test surface — kept private from production code paths but exposed under a

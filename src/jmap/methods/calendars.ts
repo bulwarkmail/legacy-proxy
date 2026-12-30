@@ -19,7 +19,7 @@ import type { Credentials } from "../../auth/credentials.js";
 import type { InvitationSender, ProviderConfig } from "../../util/config.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { everybody, organizerOf, type Person, type StoredEvent } from "../../caldav/itip.js";
+import { everybody, organizerOf, peopleOf, type Person, type StoredEvent } from "../../caldav/itip.js";
 import { accountTurns } from "../../sieve/turns.js";
 import { deliver, earlierTry, fileInSent, listed, mergeReasons, planFor, reasonOf, senderTest, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
 import { mailboxKey, sameMailbox } from "./submission.js";
@@ -304,7 +304,7 @@ export async function calendarSet(
       (out.created ??= {})[tempId] = { id: encodeId(href), isDefault: false, myRights: rights(true), ...CALENDAR_FIXED };
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "Calendar/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -320,7 +320,7 @@ export async function calendarSet(
       (out.updated ??= {})[id] = null;
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "Calendar/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 
@@ -331,7 +331,12 @@ export async function calendarSet(
         (out.notDestroyed ??= {})[id] = setError("notFound");
         continue;
       }
-      if (!args.onDestroyRemoveEvents && (await client.queryEvents(cal.href)).length > 0) {
+      const events = await client.queryEvents(cal.href);
+      if (await client.hasOtherMembers(cal.href, events)) {
+        (out.notDestroyed ??= {})[id] = setError("forbidden", "the calendar holds items other than events");
+        continue;
+      }
+      if (!args.onDestroyRemoveEvents && events.length > 0) {
         (out.notDestroyed ??= {})[id] = setError("calendarHasEvent", "the calendar still has events");
         continue;
       }
@@ -343,9 +348,19 @@ export async function calendarSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    cals = await client.listCalendars(true);
-    out.newState = state(cals);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      cals = await client.listCalendars(true);
+      out.newState = state(cals);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
+  }
+  if (succeeded) {
     // A server may accept a property and not keep it (Open-Xchange takes a
     // description or calendar-order with 200 and drops it). RFC 8620 §5.3
     // has the server return such values, so the client shows what is stored.
@@ -418,11 +433,19 @@ const FILTER_KEYS = new Set<string>(["inCalendar", "inCalendars", "after", "befo
 interface EventQueryPlan {
   /** Calendar ids the event must be in; null = any. */
   calendars: Set<string> | null;
-  after?: string;
-  before?: string;
+  after?: number;
+  before?: number;
   uid?: string;
   /** Text conditions; all must match. */
   texts: { key: TextKey; value: string }[];
+}
+
+function boundToUtc(value: string, zone: string): number {
+  const trimmed = value.trim();
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return Date.parse(trimmed.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  }
+  return localToUtc(trimmed.slice(0, 19), zone);
 }
 
 // Answering a filter we can't evaluate with every event is worse than failing:
@@ -435,20 +458,20 @@ interface EventQueryPlan {
 // §5.5), nested ANDs flatten, and an OR is fine as long as it only picks
 // calendars - that is how a client sends "this range, in these calendars".
 // Anything else (NOT, an OR over ranges or uids) is refused.
-function planFilter(f: EventFilter | undefined): EventQueryPlan {
+function planFilter(f: EventFilter | undefined, zone = "Etc/UTC"): EventQueryPlan {
   const plan: EventQueryPlan = { calendars: null, texts: [] };
-  if (f) addToPlan(f, plan);
+  if (f) addToPlan(f, plan, zone);
   return plan;
 }
 
-function addToPlan(f: EventFilter, plan: EventQueryPlan): void {
+function addToPlan(f: EventFilter, plan: EventQueryPlan, zone: string): void {
   const unknown = Object.keys(f).filter((k) => !FILTER_KEYS.has(k));
   if (unknown.length) throw unsupportedFilter(`unsupported CalendarEvent filter: ${unknown.join(", ")}`);
 
   if (f.operator !== undefined) {
     const conditions = f.conditions ?? [];
     if (f.operator === "AND") {
-      for (const c of conditions) addToPlan(c, plan);
+      for (const c of conditions) addToPlan(c, plan, zone);
     } else if (f.operator === "OR") {
       const ids = conditions.map(calendarIdsOnly);
       if (ids.some((x) => x === null)) throw unsupportedFilter("only calendar conditions are supported inside OR");
@@ -461,10 +484,15 @@ function addToPlan(f: EventFilter, plan: EventQueryPlan): void {
 
   if (f.inCalendar !== undefined) restrictCalendars(plan, new Set([f.inCalendar]));
   if (f.inCalendars !== undefined) restrictCalendars(plan, new Set(f.inCalendars));
-  // Several bounds in one AND: the narrowest wins. LocalDateTimes of the same
-  // zone compare as strings.
-  if (f.after !== undefined && (plan.after === undefined || f.after > plan.after)) plan.after = f.after;
-  if (f.before !== undefined && (plan.before === undefined || f.before < plan.before)) plan.before = f.before;
+  // Several bounds in one AND: the narrowest UTC instant wins.
+  if (f.after) {
+    const ms = boundToUtc(f.after, zone);
+    if (!Number.isNaN(ms) && (plan.after === undefined || ms > plan.after)) plan.after = ms;
+  }
+  if (f.before) {
+    const ms = boundToUtc(f.before, zone);
+    if (!Number.isNaN(ms) && (plan.before === undefined || ms < plan.before)) plan.before = ms;
+  }
   for (const key of TEXT_KEYS) {
     const value = f[key];
     if (typeof value === "string" && value.trim()) plan.texts.push({ key, value: value.trim().toLowerCase() });
@@ -507,14 +535,12 @@ async function readEvent(data: string, id: string, calendarId: string): Promise<
 async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: string): Promise<{ ids: string[]; state: string }> {
   const client = makeClient(ctx);
   const cals = await client.listCalendars();
-  const plan = planFilter(filter);
-  const wanted = plan.calendars;
-  // after/before are LocalDateTimes in the request's time zone (UTC by default).
+  // Floating after/before are LocalDateTimes in the request's time zone (UTC by default);
+  // UTCDate / offset bounds keep their exact instant.
   const zone = timeZone ?? "Etc/UTC";
-  const range = {
-    after: plan.after ? localToUtc(plan.after.slice(0, 19), zone) : undefined,
-    before: plan.before ? localToUtc(plan.before.slice(0, 19), zone) : undefined,
-  };
+  const plan = planFilter(filter, zone);
+  const wanted = plan.calendars;
+  const range = { after: plan.after, before: plan.before };
   const targets = cals.filter((c) => !wanted || wanted.has(encodeId(c.href)));
   const perCal = await mapWithConcurrency(targets, 4, async (c) => {
     let hrefs = await client.queryEvents(c.href, range);
@@ -526,6 +552,7 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
       const res = await client.multiGetEvents(c.href, hrefs);
       hrefs = [];
       for (const r of res) {
+        if (!r.data) continue;
         const ev = await readEvent(r.data, encodeId(`${c.href}\n${r.href}`), encodeId(c.href));
         if (ev && (plan.uid === undefined || ev.uid === plan.uid) && plan.texts.every((t) => matchesText(ev, t.key, t.value))) hrefs.push(r.href);
       }
@@ -539,19 +566,18 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
 function textFields(ev: JsEvent, key: TextKey): string[] {
   const versions: Record<string, unknown>[] = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>)];
   const out: string[] = [];
-  const people = (role: "owner" | "attendee") =>
-    Object.values((ev.participants ?? {}) as Record<string, { name?: string | null; email?: string; roles?: Record<string, boolean> }>)
-      .filter((p) => p.roles?.[role])
-      .flatMap((p) => [p.name ?? "", p.email ?? ""]);
   for (const v of versions) {
+    if (key === "owner" || key === "attendee" || key === "text") {
+      for (const p of peopleOf(v.participants)) {
+        if (key === "text" || p[key]) out.push(p.name, p.email);
+      }
+    }
     if (key === "title" || key === "text") out.push(String(v.title ?? ""));
     if (key === "description" || key === "text") out.push(String(v.description ?? ""));
     if (key === "location" || key === "text") {
       for (const l of Object.values((v.locations ?? {}) as Record<string, { name?: string }>)) out.push(l?.name ?? "");
     }
   }
-  if (key === "owner" || key === "text") out.push(...people("owner"));
-  if (key === "attendee" || key === "text") out.push(...people("attendee"));
   return out;
 }
 
@@ -606,6 +632,10 @@ export async function calendarEventGet(args: { accountId: string; ids?: string[]
     for (const r of await client.multiGetEvents(calHref, [...hrefs.keys()])) {
       const id = hrefs.get(r.href);
       if (!id) continue;
+      if (!r.data) {
+        found.add(r.href);
+        continue;
+      }
       const ev = await readEvent(r.data, id, encodeId(calHref));
       if (ev) {
         list.push(withBothForms(ev));
@@ -892,7 +922,7 @@ class Scheduling {
    * the proxy. One that sends without saying so may do it at any change.
    */
   async savesQuietly(calHref: string, ev: JsEvent): Promise<boolean> {
-    if (everybody(ev).every((p) => p.owner || p.agent === "client")) return true;
+    if (everybody(ev).every((p) => p.owner || p.agent === "client" || p.agent === "none")) return true;
     const announced = await this.announces(calHref);
     if (announced === null) throw new JmapError("serverFail", UNKNOWN_SENDER.description);
     return !announced && this.sender !== "server";
@@ -912,18 +942,43 @@ class Scheduling {
     const announced = await this.announces(calHref);
     // See plan for who sends answers.
     const allOurs = announced === false && (this.sender !== "server" || guestCopy);
-    const stored = new Map(before ? everybody(before).map((p) => [p.email.toLowerCase(), p.agent]) : []);
-    const lists = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>)].map((e) => e.participants);
-    for (const list of lists) {
-      for (const p of Object.values((list ?? {}) as Record<string, Record<string, unknown>>)) {
-        const roles = (p.roles ?? {}) as Record<string, boolean>;
-        if (p.scheduleAgent === "none") continue;
-        const email = String(p.email ?? "").toLowerCase();
-        const isNew = !stored.has(email);
-        if (guestCopy ? !roles.owner : roles.owner) {
-          if (announced !== null) delete p.scheduleAgent;
-        } else if (allOurs || (isNew ? this.sender === "proxy" : stored.get(email) === "client")) p.scheduleAgent = "client";
-        else if (p.scheduleAgent === "client" && (!isNew || this.sender === "server")) delete p.scheduleAgent;
+    const wasDays = (before?.recurrenceOverrides ?? {}) as Record<string, JsEvent>;
+    const keyOf = (p: { email?: unknown; calendarAddress?: unknown }) => String(p.email || p.calendarAddress || "").toLowerCase();
+    const agents = (list: unknown) => new Map(peopleOf(list).map((p) => [keyOf(p), p.agent]));
+    const main = agents(before?.participants);
+    const days = (ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>;
+    const setAgent = (p: Record<string, unknown>, stored: Map<string, string | null>) => {
+      const roles = (p.roles ?? {}) as Record<string, boolean>;
+      const email = keyOf(p);
+      if (stored.get(email) === "none") p.scheduleAgent = "none";
+      if (p.scheduleAgent === "none") return;
+      const isNew = !stored.has(email);
+      if (guestCopy ? !roles.owner : roles.owner) {
+        if (announced !== null) delete p.scheduleAgent;
+      } else if (allOurs || (isNew ? this.sender === "proxy" : stored.get(email) === "client")) p.scheduleAgent = "client";
+      else if (p.scheduleAgent === "client" && (!isNew || this.sender === "server")) delete p.scheduleAgent;
+    };
+    for (const [key, item] of [["", ev] as const, ...Object.entries(days)]) {
+      if (!item || typeof item !== "object") continue;
+      const prior = key ? wasDays[key] : undefined;
+      const stored = prior && "participants" in prior ? agents(prior.participants) : main;
+      for (const p of Object.values((item.participants ?? {}) as Record<string, Record<string, unknown> | null>)) {
+        if (p && typeof p === "object") setAgent(p, stored);
+      }
+      if (!key) continue;
+      for (const [path, val] of Object.entries(item)) {
+        if (/^participants\/[^/]+$/.test(path) && val && typeof val === "object") {
+          setAgent(val as Record<string, unknown>, stored);
+        } else if (/^participants\/[^/]+\/scheduleAgent$/.test(path)) {
+          const id = path.split("/")[1]!;
+          const base = ((item.participants as Record<string, Record<string, unknown> | undefined> | undefined)?.[id] ??
+            (ev.participants as Record<string, Record<string, unknown> | undefined> | undefined)?.[id]) as Record<string, unknown> | undefined;
+          if (!base) continue;
+          const copy = { ...base, scheduleAgent: val };
+          setAgent(copy, stored);
+          if (copy.scheduleAgent === undefined) delete item[path];
+          else item[path] = copy.scheduleAgent;
+        }
       }
     }
   }
@@ -1015,9 +1070,9 @@ export async function calendarEventSet(
 ) {
   checkAccount(args.accountId, ctx);
   const client = makeClient(ctx);
-  const cals = await client.listCalendars();
+  const cals = await client.listCalendars(true);
   const oldState = eventState(cals);
-  if (args.ifInState && args.ifInState !== oldState) throw new JmapError("stateMismatch", "ifInState does not match");
+  if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch", "ifInState does not match");
 
   const created: Record<string, { id: string; uid: string }> = {};
   const notCreated: Record<string, SetError> = {};
@@ -1072,7 +1127,7 @@ export async function calendarEventSet(
         let after = await write();
         // The resource name only has to be unique in the collection; the UID is,
         // and keeping to a safe character set spares us URL-encoding questions.
-        const hrefOf = (uid: string) => `${cal.href}${uid.replace(/[^\w.@-]/g, "_")}.ics`;
+        const hrefOf = (uid: string) => `${withoutTrailingSlashes(cal.href)}/${uid.replace(/[^\w.@-]/g, "_")}.ics`;
         const isThere = async (uid: string) => (await client.fetchEvents(cal.href, [hrefOf(uid)])).length > 0;
         const earlier = !mayBeSent ? null
           : args.sendSchedulingMessages && !savesAnyway ? await scheduling.earlierTry(cal.href, after)
@@ -1092,7 +1147,7 @@ export async function calendarEventSet(
         if (args.sendSchedulingMessages && (await isThere(uid))) throw new CardDavConflict(href);
         const change = { before: null, after, sequence: Number(event.sequence) };
         const missed = await scheduling.tell(cal, uid, change, async () => {
-          await client.putEvent(href, after.ics);
+          await client.putEvent(href, after.ics, undefined, { noReply: !args.sendSchedulingMessages && people });
         }, { seen: earlier?.seen, savesAnyway });
         note(cid, missed);
         created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
@@ -1117,9 +1172,15 @@ export async function calendarEventSet(
       const calId = encodeId(parts.calHref);
       if (!calById.has(calId) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
-        const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        let [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        if (res && !res.data) throw new JmapError("tooLarge", "the event is too large to be changed");
+        if (res && !res.etag) res = (await client.currentEvent(parts.href)) ?? res;
         const current = res && (await icalToEventInSlices(res.data, id, calId));
         if (!res || !current) throw new JmapError("notFound", "no such event");
+        if ((await componentsInSlices(res.data)).some((c) => c.children.some((v) =>
+          v.type === "VEVENT" && v.props.some((p) => p.name === "RECURRENCE-ID" && /^THISAND(?:FUTURE|PRIOR)$/i.test(p.params.RANGE?.[0] ?? ""))))) {
+          throw new JmapError("forbidden", "Edit this series in a calendar that supports this and future dates");
+        }
 
         const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !EVENT_READ_ONLY.has(k.split("/")[0]!) && !ORGANIZER_COPIES.has(k.split("/")[0]!)));
         // Compared after patching, so a path like "calendarIds/<id>" is caught too.
@@ -1136,7 +1197,7 @@ export async function calendarEventSet(
         // §2.1.4), and an attendee's PARTSTAT change must leave it as it is, like
         // anything else a guest changes in their own copy.
         const guestCopy = await scheduling.isGuestCopy(before);
-        const reply = !("sequence" in p) && (guestCopy || isReply(before, current));
+        const reply = current.sequence === before.sequence && (guestCopy || isReply(before, current));
         if (!("sequence" in p) && !reply) {
           current.sequence = Math.max(Number(current.sequence) || 0, await highestSequenceInSlices(res.data)) + 1;
         }
@@ -1155,10 +1216,11 @@ export async function calendarEventSet(
         };
         const repeats = ruleOf(before) !== null || typeof before.recurrenceId === "string";
         const savesAnyway = isOldClient && (repeats || !isEditorPatch(patch));
+        const hasPeople = everybody(before).length > 0 || everybody(current).length > 0;
         note(id, await scheduling.tell(calById.get(calId)!, String(before.uid), change, async () => {
           // Without an etag there is nothing to make the write conditional on;
           // If-None-Match: * would refuse it, since the resource exists.
-          await client.putEvent(parts.href, ics, res.etag, { overwrite: true });
+          await client.putEvent(parts.href, ics, res.etag, { overwrite: true, noReply: !args.sendSchedulingMessages && hasPeople });
         }, { savesAnyway }));
         if (isOldClient && ruleOf(before) && ruleOf(patch)?.until) endedSeries.set(ctx.account.id, Date.now() + REST_FOLLOWS_MS);
         updated[id] = null;
@@ -1174,9 +1236,18 @@ export async function calendarEventSet(
       if (!parts || !calById.has(encodeId(parts.calHref)) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
         const file = normalizeHref(parts.href).split("/").pop()!.replace(/\.ics$/, "");
-        const [res] = args.sendSchedulingMessages ? await client.fetchEvents(parts.calHref, [parts.href]) : [];
-        const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
-        const remove = () => client.deleteEvent(parts.href);
+        let [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        if (!res) throw new JmapError("notFound", "no such event");
+        if (!res.data) throw new JmapError("tooLarge", "the event is too large to be changed");
+        if (!res.etag) res = (await client.currentEvent(parts.href)) ?? res;
+        const rows = (await componentsInSlices(res.data)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
+        if (rows.length === 0) throw new JmapError("notFound", "no such event");
+        if (rows.length > 1 && rows.every((v) => v.props.some((p) => p.name === "RECURRENCE-ID"))) {
+          throw new JmapError("forbidden", "This file contains several separate invitations. Remove the date in a calendar that shows them all.");
+        }
+        const event = args.sendSchedulingMessages && (await readEvent(res.data, id, encodeId(parts.calHref)));
+        const hasPeople = /^(?:ORGANIZER|ATTENDEE)[;:]/im.test(res.data);
+        const remove = () => client.deleteEvent(parts.href, res.etag, { noReply: !args.sendSchedulingMessages && hasPeople });
         if (event) {
           const sequence = (await highestSequenceInSlices(res.data)) + 1;
           note(id, await scheduling.tell(calById.get(encodeId(parts.calHref))!, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove, { savesAnyway: isOldClient }));
@@ -1190,10 +1261,22 @@ export async function calendarEventSet(
   }
 
   const orNull = <T extends object>(o: T) => (Object.keys(o).length ? o : null);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(Object.keys(created).length || Object.keys(updated).length || destroyed.length);
+  let newState = oldState;
+  if (attempted) {
+    try {
+      newState = served(ctx.account, eventState(await client.listCalendars(true)));
+    } catch (e) {
+      if (succeeded) throw e;
+    }
+  }
   return {
     accountId: args.accountId,
     oldState,
-    newState: served(ctx.account, eventState(await client.listCalendars())),
+    newState,
     created: orNull(created),
     updated: orNull(updated),
     destroyed: destroyed.length ? destroyed : null,

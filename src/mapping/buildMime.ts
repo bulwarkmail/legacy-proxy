@@ -250,10 +250,6 @@ interface JmapAddress {
   email?: string;
 }
 
-interface BodyPartRef {
-  partId?: string;
-}
-
 interface BodyValue {
   value?: string;
 }
@@ -286,8 +282,8 @@ export interface JmapEmailCreate {
   references?: string[] | null;
   messageId?: string[] | null;
   sentAt?: string | null;
-  textBody?: BodyPartRef[] | null;
-  htmlBody?: BodyPartRef[] | null;
+  textBody?: BodyStructurePart[] | null;
+  htmlBody?: BodyStructurePart[] | null;
   // RFC 8621 §4.6: with textBody / htmlBody, attachments (inline images with
   // a cid, and files) are listed here instead of in a bodyStructure.
   attachments?: BodyStructurePart[] | null;
@@ -574,6 +570,9 @@ export function checkEmailCreate(create: unknown): asserts create is JmapEmailCr
   }
   checkOptionalString("subject", create.subject);
   checkOptionalString("sentAt", create.sentAt);
+  if (typeof create.sentAt === "string" && Number.isNaN(Date.parse(create.sentAt))) {
+    throw invalid("sentAt", "is not a valid date");
+  }
   checkStringList("messageId", create.messageId);
   checkStringList("inReplyTo", create.inReplyTo);
   checkStringList("references", create.references);
@@ -621,6 +620,9 @@ function nodeFromBodyStructure(
     return node;
   }
   // Leaf part: either text content via bodyValues, or a blob attachment.
+  if (part.partId && part.blobId) {
+    throw invalid("bodyStructure", "a body part cannot specify both partId and blobId");
+  }
   const value = part.partId ? bodyValues?.[part.partId]?.value : undefined;
   const blob = value === undefined && part.blobId ? getBlob(part.blobId) : null;
   // An attached email. One that can't go out as lines of text is a file, with
@@ -661,6 +663,8 @@ function nodeFromBodyStructure(
     if (!email) node.setHeader(ENCODING, "base64");
     else if (email.has8bit) node.setHeader(ENCODING, "8bit");
     node.setContent(email?.body ?? blob.body);
+  } else {
+    throw invalid("bodyValues", part.partId ? `missing value for ${part.partId}` : "a body part needs a partId or blobId");
   }
   return node;
 }
@@ -669,21 +673,6 @@ export class MissingBlobError extends Error {
   constructor(readonly blobId: string) {
     super(`blob ${blobId} not found`);
   }
-}
-
-function resolveBody(
-  refs: BodyPartRef[] | null | undefined,
-  values: Record<string, BodyValue> | null | undefined,
-): string | null {
-  if (!refs || refs.length === 0 || !values) return null;
-  const chunks: string[] = [];
-  for (const r of refs) {
-    if (!r.partId) continue;
-    const v = values[r.partId]?.value;
-    if (typeof v === "string") chunks.push(v);
-  }
-  if (chunks.length === 0) return null;
-  return chunks.join("\r\n");
 }
 
 // RFC 8621 §4.6: inline parts with a cid sit next to the HTML they are
@@ -695,6 +684,7 @@ function wrapAttachments(
   hasHtml: boolean,
   getBlob: BlobLookup,
   hostname: string,
+  values: Record<string, BodyValue> | null,
 ): MimeNode {
   const related = hasHtml ? attachments.filter((a) => a.cid && a.disposition === "inline") : [];
   const mixed = attachments.filter((a) => !related.includes(a));
@@ -704,7 +694,7 @@ function wrapAttachments(
     const wrapper = newNode(type, hostname);
     addPart(wrapper, root);
     for (const p of parts) {
-      addPart(wrapper, nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, null, getBlob, hostname));
+      addPart(wrapper, nodeFromBodyStructure({ ...p, disposition: p.disposition ?? "attachment" }, values, getBlob, hostname));
     }
     root = wrapper;
   }
@@ -737,20 +727,31 @@ export async function buildRfc822(
   if (create.bodyStructure) {
     root = nodeFromBodyStructure(create.bodyStructure, create.bodyValues ?? null, getBlob, hostname);
   } else {
-    const text = resolveBody(create.textBody, create.bodyValues);
-    const html = resolveBody(create.htmlBody, create.bodyValues);
+    const values = create.bodyValues ?? null;
+    const body = (parts: BodyStructurePart[], fallbackType: string, property: string) => {
+      const nodes = parts.map((p) => {
+        const type = p.type || fallbackType;
+        if (type.toLowerCase().startsWith("multipart/")) {
+          throw invalid(property, "cannot contain a multipart part");
+        }
+        return nodeFromBodyStructure({ ...p, type }, values, getBlob, hostname);
+      });
+      if (nodes.length <= 1) return nodes[0];
+      const mixed = newNode("multipart/mixed", hostname);
+      for (const n of nodes) addPart(mixed, n);
+      return mixed;
+    };
+    const text = body(create.textBody ?? [], "text/plain", "textBody");
+    const html = body(create.htmlBody ?? [], "text/html", "htmlBody");
     if (text && html) {
       root = newNode("multipart/alternative", hostname);
-      root.appendChild(newNode("text/plain; charset=utf-8", hostname)).setContent(withCrlf(text));
-      root.appendChild(newNode("text/html; charset=utf-8", hostname)).setContent(withCrlf(html));
-    } else if (html) {
-      root = newNode("text/html; charset=utf-8", hostname);
-      root.setContent(withCrlf(html));
+      addPart(root, text);
+      addPart(root, html);
     } else {
-      root = newNode("text/plain; charset=utf-8", hostname);
-      root.setContent(withCrlf(text ?? ""));
+      root = html ?? text ?? newNode("text/plain; charset=utf-8", hostname);
+      if (!html && !text) root.setContent("");
     }
-    root = wrapAttachments(root, create.attachments ?? [], html !== null, getBlob, hostname);
+    root = wrapAttachments(root, create.attachments ?? [], !!html, getBlob, hostname, values);
   }
 
   root.keepBcc = keepBcc;

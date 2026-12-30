@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { participantId } from "../../src/caldav/ical.js";
 import { messagesToGuests } from "../../src/caldav/itip.js";
 import { setPatience } from "../../src/smtp/submit.js";
-import { remembered, wait, connections, ctx, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, said, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
+import { remembered, wait, connections, ctx, deletes, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, said, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -890,4 +890,137 @@ it.each([true, false])("keeps the first reply's version when the address lookup 
   } finally {
     lookup.mockRestore();
   }
+});
+
+it("keeps the scheduling agent separate for the series and a changed day", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  const owner = "ORGANIZER:mailto:" + ME;
+  keep("m1", [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:m1", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", owner,
+    "ATTENDEE;SCHEDULE-AGENT=SERVER:mailto:" + BEN, "END:VEVENT",
+    "BEGIN:VEVENT", "UID:m1", "DTSTART:20270111T100000Z", "RECURRENCE-ID:20270111T090000Z", owner,
+    "ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:" + BEN, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  expect((await update({ keywords: { work: true } })).notUpdated).toBeNull();
+  const [, master, day] = stored("m1")!.split("BEGIN:VEVENT");
+  expect(master).toMatch(/ATTENDEE;.*SCHEDULE-AGENT=SERVER/);
+  expect(day).toMatch(/ATTENDEE;.*SCHEDULE-AGENT=CLIENT/);
+  expect(mails).toEqual([]);
+  await update({ "recurrenceOverrides/2027-01-11T09:00:00/start": "2027-01-11T11:00:00" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  expect((await read(mails[0]!)).ics).toContain("RECURRENCE-ID:20270111T090000Z");
+});
+
+it("does not exclude a server-scheduled occurrence when sending a client-scheduled series update", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  const owner = "ORGANIZER:mailto:" + ME;
+  keep("m1", [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:m1", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", owner,
+    "ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:" + BEN, "END:VEVENT",
+    "BEGIN:VEVENT", "UID:m1", "DTSTART:20270111T100000Z", "RECURRENCE-ID:20270111T090000Z", owner,
+    "ATTENDEE;SCHEDULE-AGENT=SERVER:mailto:" + BEN, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  await update({ title: "Renamed" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  const { ics } = await read(mails[0]!);
+  expect(ics).toContain("SUMMARY:Renamed");
+  expect(ics).not.toContain("EXDATE");
+});
+
+it("tells a guest on one date when an inherited series field changes", async () => {
+  const day = "2027-01-11T10:00:00";
+  await create(meeting([BEN], {
+    recurrenceRule: { frequency: "weekly", count: 5 },
+    locations: { l: { name: "First" } },
+    recurrenceOverrides: { [day]: withGuests([BEN, CARA]) },
+  }));
+  mails.length = 0;
+  await update({ locations: { l: { name: "Second" } } });
+  const forCara = mails.filter((m) => m.to.includes(CARA));
+  expect(forCara).toHaveLength(1);
+  const { ics } = await read(forCara[0]!);
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("LOCATION:Second");
+});
+
+it("cancels only the dates a one-day guest attended when the whole series is deleted", async () => {
+  const day = "2027-01-11T10:00:00";
+  await create(meeting([BEN], {
+    recurrenceRule: { frequency: "weekly", count: 5 },
+    recurrenceOverrides: { [day]: withGuests([BEN, CARA]) },
+  }));
+  mails.length = 0;
+  await set({ destroy: [idOf("m1")] });
+  const { ics } = await read(mails.find((m) => m.to.includes(CARA))!);
+  expect(ics).toContain("METHOD:CANCEL");
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("mailto:" + CARA);
+  expect(ics).not.toContain("mailto:" + BEN);
+  expect((await read(mails.find((m) => m.to.includes(BEN))!)).ics).not.toContain("RECURRENCE-ID");
+});
+
+it("notifies only the affected guest when their role changes on a series or one date", async () => {
+  await create(meeting([BEN, CARA], { recurrenceRule: { frequency: "weekly", count: 5 } }));
+  mails.length = 0;
+  await update({ [`participants/${participantId(BEN)}/role`]: "optional" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  expect((await read(mails[0]!)).ics).toContain("ROLE=OPT-PARTICIPANT");
+  await update({ "recurrenceOverrides/2027-01-11T10:00:00": { [`participants/${participantId(BEN)}/role`]: "chair" } });
+  expect(mails.map((m) => m.to)).toEqual([[BEN], [BEN]]);
+  const { ics } = await read(mails[1]!);
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("ROLE=CHAIR");
+});
+
+it("declines a guest's only invited date with its own sequence when excluded", async () => {
+  const series = invited("RRULE:FREQ=WEEKLY;COUNT=3").split("\r\n").filter((line) => !line.endsWith("mailto:" + ME)).join("\r\n");
+  const day = invited("RECURRENCE-ID:20270111T090000Z", "ACCEPTED")
+    .replaceAll("20270104", "20270111")
+    .replace("SEQUENCE:3", "SEQUENCE:5");
+  keep("m1", series.replace("END:VCALENDAR", day.slice(day.indexOf("BEGIN:VEVENT"))));
+  const result = await update({ "recurrenceOverrides/2027-01-11T09:00:00": { excluded: true } });
+  expect(result.notUpdated).toBeNull();
+  expect(mails).toHaveLength(1);
+  const { ics } = await read(mails[0]!);
+  expect(ics).toMatch(/METHOD:REPLY[\s\S]*RECURRENCE-ID:20270111T090000Z[\s\S]*SEQUENCE:5[\s\S]*PARTSTAT=DECLINED/);
+  expect(ics).toContain("mailto:" + ME);
+});
+
+it("sends no answer or decline when the organizer disables scheduling", async () => {
+  keep("m1", invited().replace("ORGANIZER;", "ORGANIZER;SCHEDULE-AGENT=NONE;"));
+  expect((await answer("accepted")).notUpdated).toBeNull();
+  expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toBeNull();
+  expect(mails).toEqual([]);
+});
+
+it("marks and invites a guest added to one date via a participants/<id> patch path", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  servers.sender = "proxy";
+  await create(meeting([BEN], { recurrenceRule: { frequency: "weekly", count: 3 } }));
+  mails.length = 0;
+  await update({ "recurrenceOverrides/2027-01-11T10:00:00/participants~1extra": guest(CARA) });
+  const [, , day] = stored("m1")!.split("BEGIN:VEVENT");
+  expect(day).toMatch(/ATTENDEE;[^\r]*SCHEDULE-AGENT=CLIENT[^\r]*mailto:cara@other\.example/);
+  expect(mails.map((m) => m.to)).toEqual([[CARA]]);
+});
+
+it("sends Schedule-Reply: F on silent saves and deletes of scheduled events", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  keep("m1", invited());
+  await update({ [`participants/${participantId(ME)}/participationStatus`]: "accepted" }, false);
+  expect(puts.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  await answer("tentative");
+  expect(puts.at(-1)).not.toHaveProperty("Schedule-Reply");
+
+  await set({ destroy: [idOf("m1")] }, false);
+  expect(deletes.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  keep("m1", invited());
+  await set({ destroy: [idOf("m1")] }, true);
+  expect(deletes.at(-1)).not.toHaveProperty("Schedule-Reply");
+
+  // Silent create of a scheduled event sends Schedule-Reply: F; a plain event without participants does not.
+  await set({ create: { n: meeting([BEN], { uid: "m2" }) } }, false);
+  expect(puts.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  await set({ create: { n: { uid: "plain", title: "Solo", start: "2027-01-04T10:00:00", timeZone: "Europe/Berlin", duration: "PT1H" } } }, false);
+  expect(puts.at(-1)).not.toHaveProperty("Schedule-Reply");
 });

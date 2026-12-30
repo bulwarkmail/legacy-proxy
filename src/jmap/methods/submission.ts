@@ -5,19 +5,46 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
 import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
-import { isFolderOf, withMailbox } from "../../imap/client.js";
+import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { checkEnvelope, envelopeAddress, refuseMailFrom, refuseRecipients, submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
-import { applyEmailUpdate } from "./email.js";
+import { applyEmailUpdate, filesDraftInSent } from "./email.js";
 import { refreshMailboxCounts } from "./mailbox.js";
 import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { changeEmailState, reportedEmailState, type EmailStateView } from "../emailState.js";
 import { encodeEmailState } from "../../state/states.js";
 import { log } from "../../util/log.js";
+import { accountTurns } from "../../sieve/turns.js";
+
+const submissionTurns = accountTurns();
+const pendingCounters = new WeakMap<Store, Map<number, Set<string>>>();
+
+function notePendingCounter(store: Store, accountId: number, kind: string): void {
+  let byAccount = pendingCounters.get(store);
+  if (!byAccount) pendingCounters.set(store, (byAccount = new Map()));
+  let kinds = byAccount.get(accountId);
+  if (!kinds) byAccount.set(accountId, (kinds = new Set()));
+  kinds.add(kind);
+}
+
+function flushPendingCounters(store: Store, accountId: number): void {
+  const byAccount = pendingCounters.get(store);
+  const kinds = byAccount?.get(accountId);
+  if (!kinds) return;
+  for (const kind of [...kinds]) {
+    try {
+      store.bumpState(accountId, kind);
+      kinds.delete(kind);
+    } catch {
+      // Still unavailable; try again on the next request.
+    }
+  }
+  if (kinds.size === 0) byAccount!.delete(accountId);
+}
 
 interface SetError {
   type: string;
@@ -197,6 +224,12 @@ async function resolveEnvelope(
     if (!mailFrom || typeof mailFrom !== "object" || typeof mailFrom.email !== "string") {
       throw invalidEnvelope("envelope.mailFrom must be an address with an email");
     }
+    if (mailFrom.parameters != null && (typeof mailFrom.parameters !== "object" || Array.isArray(mailFrom.parameters))) {
+      throw invalidEnvelope("envelope.mailFrom.parameters must be an object");
+    }
+    if (Object.keys(mailFrom.parameters ?? {}).some((k) => /^(holdfor|holduntil)$/i.test(k))) {
+      throw invalidEnvelope("Delayed sending is unavailable on this account");
+    }
     if (!Array.isArray(envelope.rcptTo)) throw invalidEnvelope("envelope.rcptTo must be a list of addresses");
     if (envelope.rcptTo.length === 0) throw new JmapError("noRecipients", "envelope.rcptTo is empty");
     return checkedEnvelope(
@@ -345,12 +378,10 @@ function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string
 }
 
 /** What the client wants done with a sent draft: the patch for Email/set, `{ mailboxIds: {} }` to delete it. Null for nothing. */
-function afterSending(args: EmailSubmissionSetArgs, tempId: string, gmail: boolean): Record<string, unknown> | null {
+function afterSending(args: EmailSubmissionSetArgs, tempId: string): Record<string, unknown> | null {
   const isIt = (ref: string) => (ref.startsWith("#") ? ref.slice(1) : ref) === tempId;
   if ((args.onSuccessDestroyEmail ?? []).some(isIt)) return { mailboxIds: {} };
-  const patch = Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1];
-  // Gmail files the sent copy itself, see below.
-  return patch ? (gmail ? { mailboxIds: {} } : (patch as Record<string, unknown>)) : null;
+  return Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1] ?? null;
 }
 
 /** For a mail that went out: a fault of the database may not tell the client that it didn't. */
@@ -391,9 +422,10 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
     let mayCopy = false;
     try {
       await pool.withConnection(account, "interactive", async (client) => {
-        // Without MOVE a move is a copy and then a delete: each try after a refused delete would add a copy.
-        mayCopy = !client.capabilities.has("MOVE");
-        const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store });
+        // Without MOVE a move is a copy and then a delete: only once COPY has been attempted would another try add a copy.
+        const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store }, {
+          onMove: () => { if (!hasImapCapability(client, "MOVE")) mayCopy = true; },
+        });
         await refreshMailboxCounts(client, account, store, touched);
       });
       log.info({ accountId, emailId }, "submission: finished a mail that was sent before the proxy ended");
@@ -444,7 +476,13 @@ export async function emailSubmissionSet(
   ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store; emailState?: EmailStateView },
 ): Promise<EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return submissionTurns(ctx.account.id, () => sendOnce(args, ctx));
+}
 
+async function sendOnce(
+  args: EmailSubmissionSetArgs,
+  ctx: Parameters<typeof emailSubmissionSet>[1],
+): ReturnType<typeof emailSubmissionSet> {
   const login = storedLogin(ctx.cfg, ctx.account);
   const { provider } = login;
   if (!provider.smtp) {
@@ -452,16 +490,21 @@ export async function emailSubmissionSet(
   }
   const { creds } = login;
 
+  flushPendingCounters(ctx.store, ctx.account.id);
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  if (args.ifInState != null && args.ifInState !== oldState) {
+    throw new JmapError("stateMismatch", "ifInState does not match current EmailSubmission state");
+  }
   const oldEmailState = reportedEmailState(ctx);
   const gmail = ctx.account.kind === "gmail";
   const identities = allIdentities(ctx.account, ctx.store);
 
   const created: Record<string, SubmissionResult> = {};
   const notCreated: Record<string, SetError> = {};
+  let uncertain = false;
   // Track which submission tempIds succeeded so we can apply
   // onSuccessUpdateEmail / onSuccessDestroyEmail keyed by `#tempId`.
-  const successByTempId = new Map<string, { emailId: string }>();
+  const successByTempId = new Map<string, { emailId: string; filing: boolean }>();
 
   for (const [tempId, payload] of Object.entries(args.create ?? {})) {
     try {
@@ -488,7 +531,9 @@ export async function emailSubmissionSet(
       const env = await resolveEnvelope(raw, payload.envelope ?? null);
       const identityId = verifySubmissionIdentity(raw, env.from, payload.identityId, identities);
       const outgoing = gmail ? withFreshMessageId(stripBccHeader(raw)) : stripBccHeader(raw);
-      const after = afterSending(args, tempId, gmail);
+      const patch = afterSending(args, tempId);
+      const filing = gmail && patch !== null && filesDraftInSent(payload.emailId, patch, ctx);
+      const after = filing ? { mailboxIds: {} } : patch;
       if (after) ctx.store.putSending(ctx.account.id, payload.emailId, false, after);
       const result = await submit({
         provider,
@@ -532,7 +577,7 @@ export async function emailSubmissionSet(
       };
       created[tempId] = sub;
       rememberSubmission(ctx.account.id, sub);
-      successByTempId.set(tempId, { emailId: payload.emailId });
+      successByTempId.set(tempId, { emailId: payload.emailId, filing });
     } catch (e) {
       const smtp = e as { response?: string; responseCode?: number; command?: string; code?: string };
       log.warn(
@@ -547,6 +592,7 @@ export async function emailSubmissionSet(
         "submission failed",
       );
       quietly(() => ctx.store.dropSending(ctx.account.id, String(payload.emailId)));
+      if (e instanceof JmapError && e.type === "serverPartialFail") uncertain = true;
       notCreated[tempId] = toSetError(e);
     }
   }
@@ -594,7 +640,7 @@ export async function emailSubmissionSet(
     if (skipDestroy.has(ok.emailId)) continue;
     // Gmail's SMTP server has already filed the sent copy in Sent (see
     // withFreshMessageId), so the draft goes instead of being filed again.
-    if (gmail) {
+    if (ok.filing) {
       try {
         await apply(ok.emailId, { mailboxIds: {} });
         implicitDestroyed.push(ok.emailId);
@@ -614,20 +660,43 @@ export async function emailSubmissionSet(
   // Also when it failed: the client is told.
   for (const { emailId } of successByTempId.values()) quietly(() => ctx.store.dropSending(ctx.account.id, emailId));
 
-  if (Object.keys(created).length > 0) {
-    ctx.store.bumpState(ctx.account.id, "submission");
-    changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
-    // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
-    // into Sent or destroy it, both of which shift folder counts. Bump
-    // Mailbox too so caches drop the now-wrong unread/total numbers.
-    ctx.store.bumpState(ctx.account.id, "mailbox");
-    if (touched.size > 0) await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
+  if (Object.keys(created).length > 0 || uncertain) {
+    const bump = (kind: string, write: () => unknown = () => ctx.store.bumpState(ctx.account.id, kind)) => {
+      try {
+        write();
+      } catch (e) {
+        notePendingCounter(ctx.store, ctx.account.id, kind);
+        log.error({ err: (e as Error).message, kind }, "submission: state counter could not be updated after send");
+      }
+    };
+    bump("submission");
+    if (Object.keys(created).length > 0) {
+      bump("email", () => changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email")));
+      // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
+      // into Sent or destroy it, both of which shift folder counts. Bump
+      // Mailbox too so caches drop the now-wrong unread/total numbers.
+      bump("mailbox");
+      if (touched.size > 0) {
+        try {
+          await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
+        } catch (e) {
+          log.warn({ err: (e as Error).message }, "submission: mailbox counts could not be refreshed after send");
+        }
+      }
+    }
+  }
+
+  let newSubmissionState = oldState;
+  try {
+    newSubmissionState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  } catch {
+    // Keep oldState if SQLite cannot be read right after send.
   }
 
   const primary: EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     accountId: args.accountId,
     oldState,
-    newState: stateString(ctx.store.getState(ctx.account.id, "submission")),
+    newState: newSubmissionState,
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
     updated: null,
@@ -642,10 +711,16 @@ export async function emailSubmissionSet(
     implicitDestroyed.length > 0 ||
     Object.keys(implicitNotDestroyed).length > 0;
   if (hasImplicit) {
+    let newEmailState = oldEmailState;
+    try {
+      newEmailState = reportedEmailState(ctx);
+    } catch {
+      // Keep oldEmailState if SQLite cannot be read right after send.
+    }
     const implicitEmailSet: Record<string, unknown> = {
       accountId: args.accountId,
       oldState: encodeEmailState({ uidvalidity: 0, modseq: oldEmailState }),
-      newState: encodeEmailState({ uidvalidity: 0, modseq: reportedEmailState(ctx) }),
+      newState: encodeEmailState({ uidvalidity: 0, modseq: newEmailState }),
       created: null,
       notCreated: null,
       updated: Object.keys(implicitUpdated).length ? implicitUpdated : null,
@@ -671,6 +746,7 @@ export async function emailSubmissionGet(
   ctx: { account: AccountRow; store: Store },
 ): Promise<{ accountId: string; state: string; list: SubmissionResult[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   const list: SubmissionResult[] = [];
   const notFound: string[] = [];
   if (args.ids == null) {
@@ -704,6 +780,7 @@ export async function emailSubmissionQuery(
   ids: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   return {
     accountId: args.accountId,
     queryState: stateString(ctx.store.getState(ctx.account.id, "submission")),
@@ -727,6 +804,7 @@ export async function emailSubmissionChanges(
   destroyed: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   const cur = stateString(ctx.store.getState(ctx.account.id, "submission"));
   // We don't persist submissions, so the only `sinceState` we can answer for
   // is the current one (no changes since). Anything else means the client

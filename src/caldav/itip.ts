@@ -7,11 +7,12 @@
 // and comparing them finds real differences only.
 
 import crypto from "node:crypto";
+import { roleOf } from "./roles.js";
 import { fold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { isPlainAddress } from "../mapping/buildMime.js";
 import { applyPatch } from "../jmap/methods/dav.js";
-import { componentsInSlices, endOf, eventToIcalInSlices, generatedZone, occurrenceKey, prop, rawComponent, rawLine, yearOfStart, type Component, type JsEvent } from "./ical.js";
+import { componentsInSlices, endOf, eventToIcalInSlices, generatedZone, occurrenceKey, prop, rawComponent, rawLine, schedulingEmail, yearOfStart, type Component, type JsEvent } from "./ical.js";
 
 /** An event as it is stored: read, and the file itself. */
 export interface StoredEvent {
@@ -22,8 +23,10 @@ export interface StoredEvent {
 export interface Person {
   name: string;
   email: string;
+  calendarAddress?: string;
   owner: boolean;
   attendee: boolean;
+  role?: string;
   /** participationStatus */
   status: string;
   /** scheduleAgent, "none" when nobody is to write to them. */
@@ -85,23 +88,33 @@ const lower = (s: string) => s.toLowerCase();
 
 /** The people of an event, or of one of its days. */
 export function peopleOf(participants: unknown): Person[] {
-  return Object.values((participants ?? {}) as Record<string, Record<string, unknown>>).map((p) => {
-    const roles = (p.roles ?? {}) as Record<string, boolean>;
-    return {
-      name: typeof p.name === "string" ? p.name : "",
-      email: String(p.email ?? ""),
-      owner: roles.owner === true,
-      attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
-      status: String(p.participationStatus ?? "needs-action"),
-      agent: typeof p.scheduleAgent === "string" ? p.scheduleAgent : null,
-    };
-  });
+  return Object.values((participants ?? {}) as Record<string, Record<string, unknown> | null>)
+    .filter((p): p is Record<string, unknown> => !!p && typeof p === "object")
+    .map((p) => {
+      const roles = (p.roles ?? {}) as Record<string, boolean>;
+      return {
+        name: typeof p.name === "string" ? p.name : "",
+        email: String(p.email ?? ""),
+        calendarAddress: typeof p.calendarAddress === "string" ? p.calendarAddress : "",
+        owner: roles.owner === true,
+        attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
+        role: roleOf(roles),
+        status: String(p.participationStatus ?? "needs-action"),
+        agent: typeof p.scheduleAgent === "string" ? p.scheduleAgent : null,
+      };
+    });
 }
 
 /** The people of the event and of all its days. */
 export function everybody(ev: JsEvent): Person[] {
   const out = peopleOf(ev.participants);
-  for (const o of Object.values(overridesOf(ev))) if (o.participants) out.push(...peopleOf(o.participants));
+  for (const o of Object.values(overridesOf(ev))) {
+    if (!o || typeof o !== "object") continue;
+    if (o.participants) out.push(...peopleOf(o.participants));
+    for (const [path, val] of Object.entries(o)) {
+      if (/^participants\/[^/]+$/.test(path) && val && typeof val === "object") out.push(...peopleOf({ _: val }));
+    }
+  }
   return out;
 }
 
@@ -187,11 +200,12 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const live = (ev: JsEvent | null) => (ev && ev.status !== "cancelled" ? ev : null);
   const was = live(before);
   const is = live(after);
+  const personKey = (p: Person) => lower(p.email || p.calendarAddress || "");
   const guests = (participants: unknown): Map<string, Person> =>
     new Map(
       peopleOf(participants)
-        .filter((p) => p.attendee && p.agent !== "none" && lower(p.email) !== lower(organizer))
-        .map((p) => [lower(p.email), p]),
+        .filter((p) => p.attendee && p.agent !== "none" && (!p.email || lower(p.email) !== lower(organizer)))
+        .map((p) => [personKey(p), p]),
     );
   const wasGuests = guests(was?.participants);
   const isGuests = guests(is?.participants);
@@ -205,16 +219,20 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const asked: string[] = [];
   const cancelled: string[] = [];
   const changedDays = new Set<string>();
+  // A guest on one day only also needs changes to details inherited from the series.
+  const inherited = new Set(was && is ? ALL_TOLD.filter((k) => k !== "start" && k !== "duration" && told(was, k) !== told(is, k)) : []);
   for (const key of new Set([...Object.keys(wasDays), ...Object.keys(isDays)])) {
     const a = wasDays[key];
     const b = isDays[key];
     if (was && is) {
-      const patched = ALL_TOLD.filter((k) => (a && k in a) || (b && k in b));
+      const ownGuests = a?.participants || b?.participants;
+      const patched = ALL_TOLD.filter((k) => (a && k in a) || (b && k in b) || (ownGuests && k === "duration"));
       const read = (ev: JsEvent, o: Record<string, unknown> | undefined, k: string) =>
         k === "duration"
           ? String(length({ ...ev, ...o }, o?.start ?? key))
           : o && k in o ? told(o, k) : k === "start" ? JSON.stringify(key) : told(ev, k);
-      if (!isGone(a) && !isGone(b) && patched.some((k) => read(was, a, k) !== read(is, b, k))) changedDays.add(key);
+      const follows = ownGuests && [...inherited].some((k) => !(a && k in a) && !(b && k in b));
+      if (!isGone(a) && !isGone(b) && (follows || patched.some((k) => read(was, a, k) !== read(is, b, k)))) changedDays.add(key);
     }
     if ((a && a.participants) || (b && b.participants)) {
       const sets = {
@@ -236,17 +254,23 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const unreachable = new Set<string>();
   // Without an @ it is no mistyped address but another kind of name, as
   // calendar servers give rooms. Mistyped ones are refused when sending.
-  const hasAddress = (p: Person) => p.email.includes("@") || (unreachable.add(p.email), false);
+  const hasAddress = (p: Person) => p.email.includes("@") || (unreachable.add(p.email || p.calendarAddress || ""), false);
   const cancels = (p: Person) => {
     if (!hasAddress(p)) return false;
     if (reach.invited(p.email)) return true;
     untold.add(p.email);
     return false;
   };
-  const coming = new Set(isGuests.keys());
-  for (const s of own.values()) if (s.is !== isGuests) for (const email of s.is.keys()) coming.add(email);
+  const oursIn = (list: Map<string, Person>, email: string) => {
+    const p = list.get(email);
+    return !!p && reach.ours(p);
+  };
+  const coming = new Set<string>();
+  for (const [email, p] of isGuests) if (reach.ours(p)) coming.add(email);
+  for (const s of own.values()) if (s.is !== isGuests) for (const [email, p] of s.is) if (reach.ours(p)) coming.add(email);
   for (const [email, p] of everyone) {
-    if (!reach.ours(isGuests.get(email) ?? p) || (!coming.has(email) && !cancels(p))) everyone.delete(email);
+    const wasOurs = oursIn(wasGuests, email) || [...own.values()].some((s) => oursIn(s.was, email));
+    if (!coming.has(email) && (!wasOurs || !cancels(p))) everyone.delete(email);
   }
   if (everyone.size > MAX_GUESTS) throw new JmapError("forbidden", `the event has more than ${MAX_GUESTS} guests`);
   if (everyone.size * own.size > MAX_PAIRS) throw new JmapError("forbidden", "the event has too many guests and changed days");
@@ -263,14 +287,15 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   };
   for (const [email, person] of everyone) {
     const p = isGuests.get(email) ?? person;
-    const wasIn = wasGuests.has(email);
-    const isIn = isGuests.has(email);
+    const wasIn = oursIn(wasGuests, email);
+    const isIn = oursIn(isGuests, email);
     if (!is) {
       // Off altogether, also for those who came on some days only.
-      add(p, { method: "CANCEL", keys: null, without: [], fresh: false, last: false });
+      const keys = wasIn ? null : [...own].filter(([, day]) => oursIn(day.was, email)).map(([key]) => key).sort();
+      if (!keys || keys.length) add(p, { method: "CANCEL", keys, without: [], fresh: false, last: false });
       continue;
     }
-    if (isIn && (!wasIn || changed)) {
+    if (isIn && (!wasIn || changed || wasGuests.get(email)?.role !== p.role)) {
       const without = [...own].filter(([key, s]) => !s.is.has(email) && !isGone(isDays[key])).map(([key]) => key).sort();
       add(p, { method: "REQUEST", keys: null, without, fresh: !wasIn, last: false });
       continue;
@@ -280,12 +305,12 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     const ask = wasIn && isIn ? [...asked] : [];
     const cancel = wasIn && isIn ? [...cancelled] : [];
     for (const [key, s] of own) {
-      const a = s.was.has(email) && !(wasIn && !isIn);
-      const b = s.is.has(email);
-      if (b && (!a || changedDays.has(key))) ask.push(key);
+      const a = oursIn(s.was, email) && !(wasIn && !isIn);
+      const b = oursIn(s.is, email);
+      if (b && (!a || changedDays.has(key) || s.was.get(email)?.role !== s.is.get(email)?.role)) ask.push(key);
       else if (a && !b) cancel.push(key);
     }
-    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => s.was.has(email)), last: wasIn && !isIn });
+    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => oursIn(s.was, email)), last: wasIn && !isIn });
     if (cancel.length) add(p, { method: "CANCEL", keys: cancel.sort(), without: [], fresh: false, last: false });
   }
   // Those who are to come hear of it first: when that can't be sent, nobody has
@@ -304,7 +329,7 @@ const ANSWER_LINES = new Set(["UID", "DTSTAMP", "SEQUENCE", "RECURRENCE-ID", "DT
 // event, and SENT-BY, which would name another sender.
 const NOT_TOLD = (name: string) => name.startsWith("SCHEDULE-") || name.startsWith("X-") || name === "SENT-BY";
 
-const addressOf = (p: ParsedLine) => lower(p.value.replace(/^mailto:/i, ""));
+const addressOf = (p: ParsedLine) => lower(schedulingEmail(p) ?? p.value.replace(/^mailto:/i, ""));
 
 /** Turns VEVENTs into a message: only the lines in `lines`, and of the attendees only `attendees`. */
 function calendarData(
@@ -355,7 +380,7 @@ const sha = (...parts: unknown[]) => crypto.createHash("sha256").update(JSON.str
 
 /** Everything an event tells its people, written the same way each time. */
 function digest(ev: JsEvent): string {
-  const people = (list: unknown) => peopleOf(list).map((p) => [lower(p.email), p.name, p.owner, p.attendee, p.status]).sort();
+  const people = (list: unknown) => peopleOf(list).map((p) => [lower(p.email), p.name, p.owner, p.attendee, p.role, p.status]).sort();
   const days = Object.entries(overridesOf(ev)).sort(([a], [b]) => (a < b ? -1 : 1));
   return sha(
     seriesTold(ev), ev.recurrenceId ?? null, people(ev.participants),
@@ -428,7 +453,7 @@ export function messagesToGuests(before: StoredEvent | null, after: StoredEvent 
     // after some of them were told has to make the same messages.
     const isNews = d.fresh || !to.some((p) => reach.invited(p.email));
     const kind = d.method === "CANCEL" ? "cancellation" : isNews ? "invitation" : "update";
-    const off = d.method === "CANCEL" && !d.keys ? to.map((p) => p.email).filter((email) => !staying.has(lower(email))) : [];
+    const off = d.method === "CANCEL" && (over || !d.keys) ? to.map((p) => p.email).filter((email) => !staying.has(lower(email))) : [];
     return make({ method: d.method, from: organizer, to, kind, sequence, ends, courtesy: after === null, off, build }, [digests.get(src), d.keys, d.without]);
   });
   return { messages, ...others };
@@ -446,11 +471,13 @@ const isComing = (s: string) => s === "accepted" || s === "tentative";
 export function messagesToOrganizer(before: StoredEvent | null, after: StoredEvent | null, mine: (email: string) => boolean, reach: Reach): ItipMessage[] {
   const src = after ?? before!;
   const organizer = organizerOf(src.event);
-  if (!organizer || src.event.status === "cancelled" || !reach.ours(organizer)) return [];
+  if (!organizer || organizer.agent === "none" || src.event.status === "cancelled" || !reach.ours(organizer)) return [];
   const out: ItipMessage[] = [];
   const make = messageMaker(src.event.uid, before);
   const says = digest(src.event);
-  const own = new Map(everybody(src.event).filter((p) => p.attendee && mine(p.email)).map((p) => [lower(p.email), p]));
+  // A removed date may be the only one with the user's address.
+  const people = [before, after].flatMap((copy) => (copy ? everybody(copy.event) : []));
+  const own = new Map(people.filter((p) => p.attendee && mine(p.email)).map((p) => [lower(p.email), p]));
   for (const [email, me] of own) {
     const statusIn = (participants: unknown) => peopleOf(participants).find((p) => p.attendee && lower(p.email) === email)?.status ?? "needs-action";
     const dayStatus = (ev: JsEvent, key: string): string => {
@@ -463,6 +490,8 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
     const all = isAnswer(isAll) && isAll !== wasAll ? isAll : null;
     const days = new Map<string, { answer: Answer; gone: boolean }>();
     for (const key of new Set([...Object.keys(before ? overridesOf(before.event) : {}), ...Object.keys(after ? overridesOf(after.event) : {})])) {
+      const dayOrg = organizerOf(overridesOf(src.event)[key] ?? {}) ?? (before ? organizerOf(overridesOf(before.event)[key] ?? {}) : null);
+      if (dayOrg && (dayOrg.agent === "none" || !reach.ours(dayOrg))) continue;
       const a = before ? dayStatus(before.event, key) : "needs-action";
       const b = after ? dayStatus(after.event, key) : "gone";
       // Left out by the organizer before the copy was stored: nothing to answer.
@@ -490,7 +519,7 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
             return [k, { ...kept, start: kept.start ?? k, participants: saying(kept.participants ?? src.event.participants) }];
           }));
         }
-        const tree = await componentsInSlices(await eventToIcalInSlices(ev, src.ics, { keepSequence: true }));
+        const tree = await componentsInSlices(await eventToIcalInSlices(ev, courtesy && before ? before.ics : src.ics, { keepSequence: true }));
         return {
           ics: calendarData("REPLY", tree, pick(tree, ev, keys), ANSWER_LINES, { attendees: new Set([email]), add: ["REQUEST-STATUS:2.0;Success"] }),
           about: keys ? occurrence(ev, keys[0]!) : ev,

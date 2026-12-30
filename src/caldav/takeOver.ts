@@ -8,10 +8,10 @@
 import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
-import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, schedulingEmail, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 
 export const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
-export const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
+export const addressOf = (p: ParsedLine) => (schedulingEmail(p) ?? p.value.replace(/^mailto:/i, "")).toLowerCase();
 
 /** RFC 5545 §3.3.8: an INTEGER goes no higher. */
 export const MAX_SEQUENCE = 2 ** 31 - 1;
@@ -216,7 +216,13 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
     if (removed.has(key)) continue;
     const before = byKey.get(key);
     const base = before ?? master;
-    if (!base || !(takesMaster || isNewer(v, base))) continue;
+    if (!base) continue;
+    // A series update can be newer than the master but older than a stored day.
+    if (takesMaster && before && isNewer(before, v)) {
+      out.set(key, before);
+      continue;
+    }
+    if (!takesMaster && !isNewer(v, base)) continue;
     yield;
     const usual = before ? whenOf(before) : whenOfSlot(master!, key);
     out.set(key, merge(v, base, mine, whenOf(v) !== usual));
@@ -238,6 +244,10 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
       yield;
       if (days.has(key)) {
         out.set(key, following(key, v));
+        continue;
+      }
+      if (!takenOut.has(key) && isNewer(v, newMaster)) {
+        out.set(key, v);
         continue;
       }
       // The new version has no such day. One the organizer had changed is a
@@ -363,6 +373,9 @@ function* withDays(series: Component, newMaster: Component, days: Map<string, bo
   const { slots } = yield* daysOfSeries(newMaster, new Set([...days.keys(), ...out.keys()]));
   for (const [key, v] of out) if (!days.has(key) && !slots.has(key) && isCancelled(v)) out.delete(key);
   const extra = new Set([...days.keys()].filter((key) => !slots.has(key)));
+  for (const [key, v] of out) {
+    if (!slots.has(key) && !isCancelled(v) && isNewer(v, newMaster)) extra.add(key);
+  }
   const props: ParsedLine[] = [];
   for (const p of series.props) {
     if (p.name === KEPT || p.name === KEPT_EXCLUDED) continue;

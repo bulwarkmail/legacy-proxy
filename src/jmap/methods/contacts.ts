@@ -150,8 +150,9 @@ function bookState(b: AddressBookInfo): string {
 const CARD_FORM = 2;
 
 function combinedState(books: AddressBookInfo[]): string {
+  if (books.some((b) => b.ctag === null)) return `U${crypto.randomUUID()}`;
   const h = crypto.createHash("sha1").update(`${CARD_FORM}\0`);
-  for (const b of books) h.update(b.href + "\0" + (b.ctag ?? "") + "\0");
+  for (const b of books) h.update(b.href + "\0" + b.ctag + "\0");
   return h.digest("base64url").slice(0, 16);
 }
 
@@ -419,7 +420,7 @@ interface SetResponse<Created> {
   oldState: string;
   newState: string;
   created: Record<string, Created> | null;
-  updated: Record<string, null> | null;
+  updated: Record<string, Record<string, unknown> | null> | null;
   destroyed: string[] | null;
   notCreated: Record<string, SetError> | null;
   notUpdated: Record<string, SetError> | null;
@@ -441,6 +442,35 @@ function unstored(card: Record<string, unknown>): SetError | null {
   return props.length ? setError("invalidProperties", `the address book can't store: ${props.join(", ")}`, props) : null;
 }
 
+/** Properties whose entry keys are numbered from the vCard's lines and shift when an earlier entry is removed. */
+const REKEYED_PROPS = new Set([
+  "nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries",
+  "media", "cryptoKeys", "calendars", "schedulingAddresses", "directories", "onlineServices", "preferredLanguages", "personalInfo", "speakToAs",
+]);
+
+/** Properties whose keys changed on re-read after serialising, to return in ContactCard/set `updated`. */
+function rekeyedProps(
+  cleaned: Record<string, unknown>,
+  draft: Record<string, unknown>,
+  saved: JsContact | undefined,
+): Record<string, unknown> | null {
+  const touched = [...new Set(Object.keys(cleaned).map((k) => k.split("/")[0]!).filter((k) => REKEYED_PROPS.has(k)))];
+  if (!touched.length || !saved) return null;
+  const savedRec = saved as unknown as Record<string, unknown>;
+  const keysOf = (v: unknown, prop: string): string[] => {
+    const map = prop === "speakToAs" ? (v as { pronouns?: unknown } | null)?.pronouns : v;
+    if (!map || typeof map !== "object") return [];
+    return Object.entries(map as Record<string, unknown>).filter(([, x]) => x != null).map(([k]) => k);
+  };
+  const diff: Record<string, unknown> = {};
+  for (const prop of touched) {
+    const a = keysOf(draft[prop], prop);
+    const b = keysOf(savedRec[prop], prop);
+    if (a.length !== b.length || a.some((k, i) => k !== b[i])) diff[prop] = savedRec[prop] ?? null;
+  }
+  return Object.keys(diff).length ? diff : null;
+}
+
 /** Fields the server owns or that this backend cannot change post-creation. */
 const CARD_IMMUTABLE = new Set(["id", "addressBookIds", "uid"]);
 
@@ -455,6 +485,20 @@ function stripAtType(o: unknown): void {
   const r = o as Record<string, unknown>;
   delete r["@type"];
   for (const v of Object.values(r)) stripAtType(v);
+}
+
+/** Hex MD5 digest when an ETag is a 32-hex hash (as SabreDAV / Nextcloud / Baikal emit). */
+function etagMd5Hex(etag: string | null): string | null {
+  if (!etag) return null;
+  const bare = etag.trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
+  return /^[0-9a-f]{32}$/i.test(bare) ? bare.toLowerCase() : null;
+}
+
+function matchesEtagMd5(data: string, etag: string | null): boolean {
+  const hex = etagMd5Hex(etag);
+  if (!hex) return false;
+  const md5 = (s: string) => crypto.createHash("md5").update(s, "utf8").digest("hex");
+  return md5(data) === hex || md5(`${data}\r\n`) === hex || md5(`${data}\n`) === hex;
 }
 
 /** Pick the (single) address book a card should live in. */
@@ -487,7 +531,7 @@ export async function contactCardSet(
 ): Promise<SetResponse<{ id: string; uid?: string }>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  let books = await client.listAddressBooks();
+  let books = await client.listAddressBooks(true);
   const oldState = combinedState(books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
 
@@ -537,16 +581,17 @@ export async function contactCardSet(
       settleAddresses(input, null);
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
       const card: JsContact = { ...(input as Partial<JsContact>), uid };
-      const vcard = serializeVCard(card);
+      const v3Only = picked.book.supportedVersions?.includes("3.0") && !picked.book.supportedVersions.includes("4.0");
+      const vcard = serializeVCard(card, v3Only ? { version: "3.0" } : {});
       // Only unreserved characters in the file name so the href the server
       // echoes back in PROPFIND matches what we stored in the id.
-      const resourceHref = `${picked.book.href}${crypto.randomUUID()}.vcf`;
+      const resourceHref = `${withoutTrailingSlashes(picked.book.href)}/${crypto.randomUUID()}.vcf`;
       await client.putResource(resourceHref, vcard);
       const id = cardId(picked.book.href, resourceHref);
       (out.created ??= {})[tempId] = { id, ...(input["uid"] === uid ? {} : { uid }) };
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "ContactCard/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -565,7 +610,27 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = updateDenied;
         continue;
       }
-      const [existing] = await client.multiGet(book.href, [parts.resourceHref]);
+      const supportsV4 = book.supportedVersions?.includes("4.0") === true;
+      const supportsV3 = book.supportedVersions?.includes("3.0") === true;
+      let [existing] = await client.fetchCards(book.href, [parts.resourceHref]);
+      if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref, supportsV4 ? "4.0" : undefined);
+      if (
+        existing?.data &&
+        supportsV4 &&
+        supportsV3 &&
+        !matchesEtagMd5(existing.data, existing.etag) &&
+        (/^PRODID:[^\r\n]*Sabre VObject/im.test(existing.data) || etagMd5Hex(existing.etag) !== null)
+      ) {
+        const [raw] = await client.fetchCards(book.href, [parts.resourceHref], { raw: true });
+        const rawEtag = raw?.etag ?? existing.etag;
+        if (
+          raw?.data &&
+          /^VERSION:[ \t]*3\.0\b/im.test(raw.data) &&
+          (matchesEtagMd5(raw.data, rawEtag) || !/^PRODID:[^\r\n]*Sabre VObject/im.test(raw.data))
+        ) {
+          existing = raw.etag ? raw : { ...raw, etag: existing.etag };
+        }
+      }
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
@@ -610,11 +675,11 @@ export async function contactCardSet(
         continue;
       }
       const vcard = serializeVCard(draft as unknown as JsContact, { preserveFrom: existing.data });
-      await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag });
-      (out.updated ??= {})[id] = null;
+      await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag, overwrite: true });
+      (out.updated ??= {})[id] = rekeyedProps(cleaned, draft, parseVCards(vcard)[0]);
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "ContactCard/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 
@@ -640,9 +705,17 @@ export async function contactCardSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    books = await client.listAddressBooks();
-    out.newState = combinedState(books);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      books = await client.listAddressBooks(true);
+      out.newState = combinedState(books);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
   }
   return out;
 }
@@ -731,7 +804,7 @@ export async function addressBookSet(
 ): Promise<SetResponse<Omit<AddressBookJson, "name">>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  let books = await client.listAddressBooks();
+  let books = await client.listAddressBooks(true);
   const oldState = combinedState(books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
   // CardDAV has no way to change which address book is the default.
@@ -777,7 +850,7 @@ export async function addressBookSet(
       books = [...books, info];
     } catch (e) {
       log.warn({ err: (e as Error).message, tempId }, "AddressBook/set create failed");
-      (out.notCreated ??= {})[tempId] = errorFor(e, "invalidProperties");
+      (out.notCreated ??= {})[tempId] = errorFor(e);
     }
   }
 
@@ -812,7 +885,7 @@ export async function addressBookSet(
       (out.updated ??= {})[id] = null;
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "AddressBook/set update failed");
-      (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");
+      (out.notUpdated ??= {})[id] = errorFor(e);
     }
   }
 
@@ -825,7 +898,7 @@ export async function addressBookSet(
         continue;
       }
       if (!args.onDestroyRemoveContents) {
-        const contents = await client.listResources(book.href);
+        const contents = await client.listResources(book.href, true);
         if (contents.length > 0) {
           (out.notDestroyed ??= {})[id] = setError("addressBookHasContents");
           continue;
@@ -839,9 +912,17 @@ export async function addressBookSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    books = await client.listAddressBooks();
-    out.newState = combinedState(books);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      books = await client.listAddressBooks(true);
+      out.newState = combinedState(books);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
   }
   return out;
 }
@@ -880,7 +961,7 @@ export async function addressBookChanges(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  const books = await client.listAddressBooks();
+  const books = await client.listAddressBooks(true);
   const cur = combinedState(books);
   if (args.sinceState !== cur) throw new JmapError("cannotCalculateChanges");
   return {
@@ -907,7 +988,7 @@ export async function contactCardQueryChanges(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  const books = await client.listAddressBooks();
+  const books = await client.listAddressBooks(true);
   const cur = combinedState(books);
   if (args.sinceQueryState !== cur) throw new JmapError("cannotCalculateChanges");
   return {

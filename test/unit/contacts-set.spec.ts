@@ -6,9 +6,12 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  addressBookChanges,
   addressBookGet,
   addressBookSet,
+  contactCardChanges,
   contactCardGet,
+  contactCardQueryChanges,
   contactCardSet,
   contactCardQuery,
   applyPatch,
@@ -1113,5 +1116,387 @@ describe("applyPatch", () => {
 
   it("rejects empty path segments", () => {
     expect(() => applyPatch({}, { "a//b": 1 })).toThrow(/bad path/);
+  });
+});
+
+it("keeps entry ids stable on replace and reports re-keyed maps on remove", async () => {
+  const logo = "https://example.test/logo";
+  const cardText = ALICE.replace(
+    "END:VCARD",
+    `LOGO:${logo}\r\nIMPP:xmpp:one@example.test\r\nIMPP:xmpp:two@example.test\r\nEND:VCARD`,
+  );
+  dav.addBook("default", "Default", [["alice.vcf", cardText]]);
+  const [id] = (await ids()).cardIds;
+  const replace = await contactCardSet(
+    {
+      accountId: "7",
+      update: { [id!]: { "media/m1/uri": "https://example.test/new", "onlineServices/os1/uri": "xmpp:changed@example.test" } },
+    },
+    ctx,
+  );
+  expect(replace.updated).toEqual({ [id!]: null });
+  const remove = await contactCardSet(
+    { accountId: "7", update: { [id!]: { "media/m1": null, "onlineServices/os1": null } } },
+    ctx,
+  );
+  expect(remove.updated?.[id!]).toMatchObject({
+    media: { m1: { kind: "logo", uri: logo } },
+    onlineServices: { os1: { uri: "xmpp:two@example.test" } },
+  });
+  const [card] = (await contactCardGet({ accountId: "7", ids: [id!] }, ctx)).list;
+  expect(card!.media).toEqual({ m1: expect.objectContaining({ kind: "logo", uri: logo }) });
+  expect(card!.onlineServices).toEqual({ os1: expect.objectContaining({ uri: "xmpp:two@example.test" }) });
+});
+
+it("creates contacts inside a book listed without a trailing slash", async () => {
+  const path = dav.addBook("personal", "Personal");
+  dav.books.set(path.slice(0, -1), dav.books.get(path)!);
+  dav.books.delete(path);
+  const created = await contactCardSet({ accountId: "7", create: { a: { name: { full: "Ana" } } } }, ctx);
+  expect(created.notCreated).toBeNull();
+  expect(dav.calls.find((c) => c.method === "PUT")!.path.startsWith(path)).toBe(true);
+});
+
+it.each(['"fresh"', null])("updates a card missing its multiget etag using GET body and etag %s", async (tag) => {
+  const path = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const resource = dav.books.get(path)!.resources.get(path + "alice.vcf")!;
+  resource.etag = "";
+  const [id] = (await ids()).cardIds;
+  const handle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    if (method === "GET") {
+      resource.etag = tag ?? "";
+      resource.data = ALICE.replace("keep me", "latest");
+      return new Response(resource.data, { headers: tag ? { etag: tag } : {} });
+    }
+    return handle(method, url, headers, body);
+  };
+  const result = await contactCardSet({ accountId: "7", update: { [id!]: { "name/full": "Ana" } } }, ctx);
+  expect(result.notUpdated).toBeNull();
+  const put = dav.calls.find((c) => c.method === "PUT")!;
+  expect(put.headers["if-none-match"]).toBeUndefined();
+  expect(put.headers["if-match"]).toBe(tag ?? undefined);
+  expect(dav.books.get(path)!.resources.get(path + "alice.vcf")!.data).toContain("X-CUSTOM-THING:latest");
+});
+
+it("rejects custom labels on phone and email entries that serializeVCard cannot store", async () => {
+  dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const [id] = (await ids()).cardIds;
+  const created = await contactCardSet(
+    { accountId: "7", create: { c: { name: { full: "Bob" }, phones: { p1: { number: "+49 30 1", label: "Direct" } } } } },
+    ctx,
+  );
+  const updated = await contactCardSet(
+    { accountId: "7", update: { [id!]: { "emails/e1/label": "Billing" } } },
+    ctx,
+  );
+  expect(created.notCreated?.c).toMatchObject({ type: "invalidProperties", properties: ["phones"] });
+  expect(updated.notUpdated?.[id!]).toMatchObject({ type: "invalidProperties", properties: ["emails"] });
+  expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+});
+
+it("sees remote CardDAV changes immediately in /changes, ifInState, and ContactCard/set updates", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const first = await contactCardGet({ accountId: "7", ids: null }, ctx);
+  const id = first.list[0]!.id;
+  // Another device edits Alice on the server right away (within the 15s list cache TTL).
+  const card = dav.books.get(href)!.resources.get(href + "alice.vcf")!;
+  card.data = card.data.replace("X-CUSTOM-THING:keep me", "X-CUSTOM-THING:remote edit");
+  card.etag = dav.nextEtag();
+
+  await expect(addressBookChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(contactCardChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(contactCardQueryChanges({ accountId: "7", sinceQueryState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(
+    contactCardSet({ accountId: "7", ifInState: first.state, update: { [id]: { "name/full": "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+
+  // Without ifInState, updating Alice must fetch the server's latest body and etag rather than cached data.
+  const updated = await contactCardSet({ accountId: "7", update: { [id]: { "name/full": "Local" } } }, ctx);
+  expect(updated.notUpdated).toBeNull();
+  expect(dav.books.get(href)!.resources.get(href + "alice.vcf")!.data).toContain("X-CUSTOM-THING:remote edit");
+});
+
+it("ignores the address book itself when PROPFIND lists it without resourcetype and with an alternate href", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && decodeURIComponent(new URL(url).pathname) === href && headers["depth"] === "1") {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">` +
+          `<D:response><D:href>http://carddav.test${href.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"book"</D:getetag></D:prop></D:propstat></D:response>` +
+          `<D:response><D:href>${href}alice.vcf</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>"e1"</D:getetag></D:prop></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    return res;
+  };
+  const q = await contactCardQuery({ accountId: "7" }, ctx);
+  expect(q.ids).toEqual([Buffer.from(`${href}\n${href}alice.vcf`, "utf8").toString("base64url")]);
+});
+
+it("preserves vCard 4 and vCard 3 cards on converting servers and creates vCard 3 in 3-only books", async () => {
+  const dualHref = dav.addBook("dual", "Dual", [
+    [
+      "v4.vcf",
+      [
+        "BEGIN:VCARD", "VERSION:4.0", "UID:u-v4", "FN:Acme V4", "KIND:org",
+        "ANNIVERSARY:--0621", "NOTE:old", "X-CUSTOM-V4:keep", "END:VCARD", "",
+      ].join("\r\n"),
+    ],
+    [
+      "v3.vcf",
+      [
+        "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Apple Inc.//macOS//EN", "UID:u-v3",
+        "FN:Apple V3", "X-ABShowAs:COMPANY", "PHOTO;ENCODING=b;TYPE=PNG:QUJD", "NOTE:old", "END:VCARD", "",
+      ].join("\r\n"),
+    ],
+  ]);
+  const v3OnlyHref = dav.addBook("v3only", "V3 Only");
+
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const path = decodeURIComponent(new URL(url).pathname);
+    if (method === "PUT" && path.startsWith(v3OnlyHref) && /VERSION:4\.0/i.test(body)) {
+      return new Response("vCard 3.0 only", { status: 415 });
+    }
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && path === HOME) {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">` +
+          `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${dualHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Dual</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard" version="3.0"/><C:address-data-type content-type="text/vcard" version="4.0"/></C:supported-address-data>` +
+          `<CS:getctag>"d1"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${v3OnlyHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>V3 Only</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard" version="3.0"/></C:supported-address-data>` +
+          `<CS:getctag>"v3"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    if (method === "REPORT" && path === dualHref) {
+      const wantsV4 = /<[^>]*address-data\b[^>]*version=["']4\.0["']/i.test(body);
+      const book = dav.books.get(dualHref)!;
+      const hrefs = Array.from(body.matchAll(/<D:href>([^<]+)<\/D:href>/g)).map((m) => m[1]!);
+      let out = "";
+      for (const h of hrefs) {
+        const r = book.resources.get(h);
+        if (!r) continue;
+        let data = r.data;
+        const isV4 = /VERSION:4\.0/i.test(data);
+        // Simulate SabreDAV/Baikal on-the-fly conversion when requested version differs from stored version.
+        if (!wantsV4 && isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-v4", "FN:Acme V4",
+            "X-ABSHOWAS:COMPANY", "X-ANNIVERSARY;X-APPLE-OMIT-YEAR=1604:1604-06-21", "NOTE:old", "X-CUSTOM-V4:keep", "END:VCARD", "",
+          ].join("\r\n");
+        } else if (wantsV4 && !isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-v3", "FN:Apple V3",
+            "KIND:ORG", "PHOTO;VALUE=URI:data:image/png;base64\\,QUJD", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        }
+        out += `<D:response><D:href>${h}</D:href><D:propstat><D:prop><D:getetag>${r.etag}</D:getetag><C:address-data>${data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      }
+      return new Response(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${out}</D:multistatus>`, { status: 207 });
+    }
+    return res;
+  };
+
+  const v4Id = Buffer.from(`${dualHref}\n${dualHref}v4.vcf`, "utf8").toString("base64url");
+  const v3Id = Buffer.from(`${dualHref}\n${dualHref}v3.vcf`, "utf8").toString("base64url");
+  const v3BookId = Buffer.from(v3OnlyHref, "utf8").toString("base64url");
+
+  // 1. Reading v4 from converting server preserves vCard 4 anniversary and kind.
+  const got = await contactCardGet({ accountId: "7", ids: [v4Id] }, ctx);
+  expect(got.list[0]).toMatchObject({ kind: "org", anniversaries: { w1: { kind: "wedding", date: { month: 6, day: 21 } } } });
+
+  // 2. Editing a note on the v4 card keeps VERSION:4.0, ANNIVERSARY:--0621 and X-CUSTOM-V4.
+  const u4 = await contactCardSet({ accountId: "7", update: { [v4Id]: { notes: { n1: { note: "new4" } } } } }, ctx);
+  expect(u4.notUpdated).toBeNull();
+  const storedV4 = dav.books.get(dualHref)!.resources.get(`${dualHref}v4.vcf`)!.data;
+  expect(storedV4).toContain("VERSION:4.0");
+  expect(storedV4).toContain("ANNIVERSARY:--0621");
+  expect(storedV4).toContain("X-CUSTOM-V4:keep");
+
+  // 3. Editing a note on the stored v3 card in the same dual book keeps VERSION:3.0 and Apple v3 properties.
+  const u3 = await contactCardSet({ accountId: "7", update: { [v3Id]: { notes: { n1: { note: "new3" } } } } }, ctx);
+  expect(u3.notUpdated).toBeNull();
+  const storedV3 = dav.books.get(dualHref)!.resources.get(`${dualHref}v3.vcf`)!.data;
+  expect(storedV3).toContain("VERSION:3.0");
+  expect(storedV3).toContain("X-ABShowAs:COMPANY");
+  expect(storedV3).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+
+  // 4. Creating a new contact in a vCard 3.0-only book writes VERSION:3.0 and succeeds.
+  const created = await contactCardSet(
+    {
+      accountId: "7",
+      create: {
+        c1: {
+          addressBookIds: { [v3BookId]: true },
+          kind: "group",
+          name: { full: "Team" },
+          members: { "urn:uuid:m1": true },
+          media: { m1: { kind: "photo", uri: "data:image/png;base64,QUJD" } },
+        },
+      },
+    },
+    ctx,
+  );
+  expect(created.notCreated).toBeNull();
+  const createdVcf = Array.from(dav.books.get(v3OnlyHref)!.resources.values())[0]!.data;
+  expect(createdVcf).toContain("VERSION:3.0");
+  expect(createdVcf).toContain("X-ADDRESSBOOKSERVER-KIND:group");
+  expect(createdVcf).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+});
+
+it("keeps Sabre-created vCard 3.0 and 4.0 cards intact when ETag is an MD5 hash and content-type carries parameters", async () => {
+  const md5 = (s: string) => `"${createHash("md5").update(s, "utf8").digest("hex")}"`;
+  const v3Stored = [
+    "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v3",
+    "FN:Nextcloud V3", "X-ABShowAs:COMPANY", "PHOTO;ENCODING=b;TYPE=PNG:QUJD", "NOTE:old", "END:VCARD", "",
+  ].join("\r\n");
+  const v4Stored = [
+    "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v4",
+    "FN:Nextcloud V4", "KIND:org", "ANNIVERSARY:--0621", "NOTE:old", "END:VCARD", "",
+  ].join("\r\n");
+  const dualHref = dav.addBook("sabre-dual", "Sabre Dual", [
+    ["v3.vcf", v3Stored],
+    ["v4.vcf", v4Stored],
+  ]);
+  const book = dav.books.get(dualHref)!;
+  book.resources.get(`${dualHref}v3.vcf`)!.etag = md5(v3Stored);
+  book.resources.get(`${dualHref}v4.vcf`)!.etag = md5(v4Stored);
+
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const path = decodeURIComponent(new URL(url).pathname);
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && path === HOME) {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">` +
+          `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${dualHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Sabre Dual</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard; charset=utf-8" version="3.0"/><C:address-data-type content-type="text/vcard; charset=utf-8" version="4.0"/></C:supported-address-data>` +
+          `<CS:getctag>"s1"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    if (method === "REPORT" && path === dualHref) {
+      const wantsV4 = /<[^>]*address-data\b[^>]*version=["']4\.0["']/i.test(body);
+      const hrefs = Array.from(body.matchAll(/<D:href>([^<]+)<\/D:href>/g)).map((m) => m[1]!);
+      let out = "";
+      for (const h of hrefs) {
+        const r = book.resources.get(h);
+        if (!r) continue;
+        let data = r.data;
+        const isV4 = /VERSION:4\.0/i.test(data);
+        if (!wantsV4 && isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v4", "FN:Nextcloud V4",
+            "X-ABSHOWAS:COMPANY", "X-ANNIVERSARY;X-APPLE-OMIT-YEAR=1604:1604-06-21", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        } else if (wantsV4 && !isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v3", "FN:Nextcloud V3",
+            "KIND:ORG", "PHOTO;VALUE=URI:data:image/png;base64\\,QUJD", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        }
+        out += `<D:response><D:href>${h}</D:href><D:propstat><D:prop><D:getetag>${r.etag}</D:getetag><C:address-data>${data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      }
+      return new Response(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${out}</D:multistatus>`, { status: 207 });
+    }
+    return res;
+  };
+
+  const v3Id = Buffer.from(`${dualHref}\n${dualHref}v3.vcf`, "utf8").toString("base64url");
+  const v4Id = Buffer.from(`${dualHref}\n${dualHref}v4.vcf`, "utf8").toString("base64url");
+
+  const u3 = await contactCardSet({ accountId: "7", update: { [v3Id]: { notes: { n1: { note: "new3" } } } } }, ctx);
+  expect(u3.notUpdated).toBeNull();
+  const afterV3 = book.resources.get(`${dualHref}v3.vcf`)!.data;
+  expect(afterV3).toContain("VERSION:3.0");
+  expect(afterV3).toContain("X-ABShowAs:COMPANY");
+  expect(afterV3).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+
+  const reportsBefore = dav.calls.filter((c) => c.method === "REPORT").length;
+  const u4 = await contactCardSet({ accountId: "7", update: { [v4Id]: { notes: { n1: { note: "new4" } } } } }, ctx);
+  expect(u4.notUpdated).toBeNull();
+  const afterV4 = book.resources.get(`${dualHref}v4.vcf`)!.data;
+  expect(afterV4).toContain("VERSION:4.0");
+  expect(afterV4).toContain("ANNIVERSARY:--0621");
+  // Exact MD5 ETag match proves v4 body is unconverted: only one REPORT needed.
+  expect(dav.calls.filter((c) => c.method === "REPORT").length).toBe(reportsBefore + 1);
+});
+
+it("reports re-keyed emails when a client sends existing keys in swapped order", async () => {
+  const twoEmails = ALICE.replace("EMAIL;TYPE=work:alice@example.test", "EMAIL:first@example.test\r\nEMAIL:second@example.test");
+  dav.addBook("personal", "Personal", [["alice.vcf", twoEmails]]);
+  const [id] = (await ids()).cardIds;
+  const res = await contactCardSet(
+    {
+      accountId: "7",
+      update: {
+        [id!]: {
+          emails: {
+            e2: { address: "second@example.test" },
+            e1: { address: "first@example.test" },
+          },
+        },
+      },
+    },
+    ctx,
+  );
+  expect(res.notUpdated).toBeNull();
+  expect(res.updated?.[id!]).toMatchObject({
+    emails: {
+      e1: { address: "second@example.test" },
+      e2: { address: "first@example.test" },
+    },
+  });
+});
+
+it("reports serverFail and refreshes newState after a dropped ContactCard/set write", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const [id] = (await ids()).cardIds;
+  const realHandle = dav.handle.bind(dav);
+  let dropCreate = true;
+  let dropUpdate = true;
+  dav.handle = (method, url, headers, body) => {
+    const res = realHandle(method, url, headers, body);
+    if (method === "PUT" && dropCreate && !url.endsWith("alice.vcf")) {
+      dropCreate = false;
+      throw new TypeError("fetch failed");
+    }
+    if (method === "PUT" && dropUpdate && url.endsWith("alice.vcf")) {
+      dropUpdate = false;
+      throw new TypeError("fetch failed");
+    }
+    return res;
+  };
+  const created = await contactCardSet({ accountId: "7", create: { c: { name: { full: "Bob" } } } }, ctx);
+  expect(created.notCreated?.c?.type).toBe("serverFail");
+  expect(created.newState).not.toBe(created.oldState);
+
+  const updated = await contactCardSet({ accountId: "7", update: { [id!]: { "name/full": "Alice Two" } } }, ctx);
+  expect(updated.notUpdated?.[id!]?.type).toBe("serverFail");
+  expect(updated.newState).not.toBe(updated.oldState);
+  expect(dav.books.get(href)!.resources.size).toBe(2);
+});
+
+it("reports cannotCalculateChanges when a CardDAV server omits ctag, sync-token and card etags", async () => {
+  const href = dav.addBook("untagged", "Untagged", [["alice.vcf", ALICE]]);
+  dav.books.get(href)!.bare = true;
+  dav.books.get(href)!.resources.get(`${href}alice.vcf`)!.etag = "";
+  const first = await addressBookGet({ accountId: "7", ids: null }, ctx);
+  await expect(contactCardChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+  await expect(addressBookChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
   });
 });

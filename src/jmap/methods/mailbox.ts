@@ -6,6 +6,7 @@ import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
 import { changesFromLog } from "./_shared.js";
+import { folderThreadCounts } from "./threads.js";
 import { accountTurns } from "../../sieve/turns.js";
 import { log } from "../../util/log.js";
 import {
@@ -58,6 +59,7 @@ interface ListCacheEntry {
   refreshedAt: number;
 }
 const listCache = new Map<number, ListCacheEntry>();
+const countedMailboxes = new WeakSet<MailboxJson>();
 const LIST_CACHE_HARD_TTL_MS = 30_000;
 const LIST_CACHE_STALE_MS = 30 * 60_000;
 const listRefresh = new Map<number, Promise<void>>();
@@ -188,9 +190,8 @@ function withoutDeleted<T extends { path: string; delimiter?: string; flags?: It
 
 /**
  * `matchEmailState` also refreshes when the Email state moved since the last
- * LIST: a flag changed on another device moves only that, and a caller that
- * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
- * not judge by statuses from before the change.
+ * LIST: a caller that relies on the folders' HIGHESTMODSEQ (the
+ * account-wide Email/query) must not judge by statuses from before the change.
  *
  * A list past the short TTL but younger than 30 minutes, whose mailbox and
  * email states still match, is returned immediately. The recount runs on the
@@ -226,14 +227,18 @@ export async function listMailboxes(
   const own = ownChanges.get(account.id) ?? new Map<string, number>();
   ownChanges.delete(account.id);
   const list = withoutDeleted(
-    await client
-      .list({
+    await (async () => {
+      // Servers such as Dovecot answer LIST-STATUS for the currently selected
+      // mailbox from the session's cached view until NOOP syncs external changes.
+      const selectedPath = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.path : "";
+      if (selectedPath && typeof client.noop === "function") await client.noop();
+      return client.list({
         statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
-      })
-      .catch((e: unknown) => {
-        for (const [path, added] of own) noteOwnChange(account.id, path, added);
-        throw e;
-      }),
+      });
+    })().catch((e: unknown) => {
+      for (const [path, added] of own) noteOwnChange(account.id, path, added);
+      throw e;
+    }),
   );
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
@@ -267,17 +272,36 @@ export async function listMailboxes(
   );
   // A server that couldn't count a folder this time says nothing about its mail: the last counts stay.
   const known = new Map(
-    (store.prep(`SELECT name, total, unread FROM mailbox WHERE account_id = ?`).all(account.id) as {
+    (store.prep(`SELECT name, total, unread, noselect FROM mailbox WHERE account_id = ?`).all(account.id) as {
       name: string;
       total: number;
       unread: number;
+      noselect: number;
     }[]).map((r) => [r.name, r]),
   );
   const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
   // Another program's doing, which no client heard of yet.
-  const mailMoved = removedElsewhere.delete(account.id) || (!!statusBefore && list.some((it) => {
+  const livePaths = new Set(list.map((it) => it.path));
+  const hasInbox = list.some((it) => it.path.toUpperCase() === "INBOX");
+  const lostMail =
+    hasInbox &&
+    [...known].some(
+      ([name, row]) =>
+        !livePaths.has(name) && (row.total > 0 || (row.noselect !== 1 && !!statusBefore && !statusBefore.has(name))),
+    );
+  const mailMoved = removedElsewhere.delete(account.id) || lostMail || (!!statusBefore && list.some((it) => {
     const [was, now, row] = [statusBefore.get(it.path), statusByPath.get(it.path), known.get(it.path)];
-    if (!was || !now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
+    if (!was) {
+      // A folder without STATUS may be populated even when we had no count to display.
+      const total = it.status?.messages;
+      const unseen = it.status?.unseen;
+      return (
+        ((total !== undefined && total !== (row?.total ?? 0)) ||
+          (unseen !== undefined && unseen !== (row?.unread ?? 0))) &&
+        !own.has(it.path)
+      );
+    }
+    if (!now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
     if (now.uidValidity !== was.uidValidity || now.uidNext - was.uidNext > (own.get(it.path) ?? 0)) return true;
     // On Gmail a change in one label shows in the others that have the message.
     if (account.kind === "gmail" && own.size > 0) return false;
@@ -322,7 +346,6 @@ export async function listMailboxes(
   // the DB accumulates ghosts from external deletes (or our own mailboxDelete
   // calls) — and the duplicate-name guard would then reject legitimate
   // recreations of a name.
-  const livePaths = new Set(list.map((it) => it.path));
   const stale = store
     .prep(`SELECT id, name FROM mailbox WHERE account_id = ?`)
     .all(account.id) as Array<{ id: number; name: string }>;
@@ -333,7 +356,7 @@ export async function listMailboxes(
   // Every mailbox has an INBOX (RFC 3501 §5.1). A list without one is a server
   // that had a bad moment, and says nothing about folders being gone: their
   // rows carry the order the user gave them.
-  if (list.some((it) => it.path.toUpperCase() === "INBOX")) delTxn(stale);
+  if (hasInbox) delTxn(stale);
   else log.warn({ accountId: account.id, folders: list.length }, "the mail server listed no INBOX; keeping the folders known before");
 
   const projected = projectMailboxes(account, store);
@@ -390,7 +413,7 @@ function projectMailboxes(account: AccountRow, store: Store): MailboxJson[] {
       mayRemoveItems: r.noselect !== 1,
       maySetSeen: r.noselect !== 1,
       maySetKeywords: r.noselect !== 1,
-      mayCreateChild: true,
+      mayCreateChild: r.delim !== "",
       mayRename: r.role == null,
       mayDelete: r.role == null,
       maySubmit: r.noselect !== 1,
@@ -451,6 +474,8 @@ export async function refreshMailboxCounts(
       if (!row) continue;
       noteOwnChange(account.id, row.name);
       const isOurs = ownRemovals.delete(`${account.id}|${row.name}`);
+      const selectedPath = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.path : "";
+      if (selectedPath === row.name && typeof client.noop === "function") await client.noop();
       const st = await client.status(row.name, { messages: true, unseen: true });
       if (st === false) {
         invalidateListCache(account.id);
@@ -468,6 +493,7 @@ export async function refreshMailboxCounts(
           mb.unreadEmails = unread;
           mb.totalThreads = total;
           mb.unreadThreads = unread;
+          countedMailboxes.delete(mb);
         }
       }
     }
@@ -498,6 +524,24 @@ export async function mailboxGet(
   const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   const list = args.ids ? all.filter((m) => args.ids!.includes(m.id)) : all;
   const notFound = args.ids ? args.ids.filter((id) => !all.some((m) => m.id === id)) : [];
+  const wantsThreads =
+    args.properties == null ||
+    args.properties.includes("totalThreads") ||
+    args.properties.includes("unreadThreads");
+  if (wantsThreads) {
+    for (const mb of list) {
+      if (!mb.myRights.mayReadItems || mb.totalEmails <= 1 || countedMailboxes.has(mb)) continue;
+      const idx = decodeMailboxId(mb.id).mailboxIdx;
+      const row = ctx.store
+        .prep(`SELECT name FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(idx, ctx.account.id) as { name: string } | undefined;
+      if (!row) continue;
+      const counts = await folderThreadCounts(ctx, idx, row.name, mb.totalEmails, mb.unreadEmails);
+      mb.totalThreads = counts.totalThreads;
+      mb.unreadThreads = counts.unreadThreads;
+      countedMailboxes.add(mb);
+    }
+  }
   // RFC 8620 §5.1: if `properties` is given, return only those properties (id
   // is always returned). null/undefined means all properties.
   const projected = args.properties
@@ -630,8 +674,14 @@ export async function mailboxQueryChanges(
   }
   const entries = ctx.store.entriesSince(ctx.account.id, "mailbox", sinceNumeric, currentNumeric);
   if (!entries) throw new JmapError("cannotCalculateChanges", "out-of-window");
+  if (entries.some((e) => e.action === "updated")) {
+    throw new JmapError("cannotCalculateChanges", "mailboxes were updated since this state");
+  }
 
   const fresh = await mailboxQuery(args, ctx);
+  if (fresh.position !== 0 || fresh.ids.length !== fresh.total) {
+    throw new JmapError("cannotCalculateChanges", "Only part of the query result is available");
+  }
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
   const added: { id: string; index: number }[] = [];
@@ -647,6 +697,7 @@ export async function mailboxQueryChanges(
       added.push({ id: e.id, index });
     }
   }
+  added.sort((a, b) => a.index - b.index);
   return {
     accountId: args.accountId,
     oldQueryState: args.sinceQueryState,
@@ -799,7 +850,12 @@ function checkedLeaf(value: unknown, delim: string): string {
   if (!name) {
     throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
   }
-  if (name.includes(delim)) {
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    throw new JmapError("invalidProperties", "a folder name cannot contain control characters", {
+      properties: ["name"],
+    });
+  }
+  if (delim && name.includes(delim)) {
     throw new JmapError("invalidProperties", `a folder name can't contain "${delim}" on this mail server`, {
       properties: ["name"],
     });
@@ -818,6 +874,12 @@ async function subscribe(client: ImapFlow, path: string, want: boolean): Promise
 
 /** The folder at `path` and the ones below it that are subscribed. */
 function subscribedFrom(store: Store, accountId: number, path: string, delim: string): string[] {
+  if (!delim) {
+    const rows = store
+      .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND name = ?`)
+      .all(accountId, path) as { name: string }[];
+    return rows.map((r) => r.name);
+  }
   const below = path + delim;
   const rows = store
     .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND (name = ? OR substr(name, 1, length(?)) = ?)`)
@@ -870,14 +932,19 @@ async function applyMailboxCreate(
     if (!parent) {
       throw new JmapError("invalidProperties", "unknown parentId", { properties: ["parentId"] });
     }
-    delim = parent.delim || "/";
+    if (parent.delim === "") {
+      throw new JmapError("invalidProperties", "this mail server does not support nested folders", {
+        properties: ["parentId"],
+      });
+    }
+    delim = parent.delim ?? "/";
     parentPath = parent.name;
   } else {
     // Use any existing mailbox's delimiter as the personal-namespace separator.
     const any = ctx.store
       .prep(`SELECT delim FROM mailbox WHERE account_id = ? LIMIT 1`)
-      .get(ctx.account.id) as { delim: string } | undefined;
-    if (any?.delim) delim = any.delim;
+      .get(ctx.account.id) as { delim: string | null } | undefined;
+    if (any && any.delim !== null) delim = any.delim;
   }
   let fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
 
@@ -948,7 +1015,7 @@ async function applyMailboxUpdate(
   if (!row) throw notFound();
 
   // Where a name or parentId change takes the folder.
-  const delim = row.delim || "/";
+  const delim = row.delim ?? "/";
   const renameName = patch.name == null ? undefined : checkedLeaf(patch.name, delim);
   // The parent it is shown under is no move, also where that isn't its place on the server (listMailboxes).
   const shownParent = row.parent_id ? encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: row.parent_id }) : null;
@@ -964,11 +1031,21 @@ async function applyMailboxUpdate(
         if (!parent) {
           throw new JmapError("invalidProperties", "unknown parentId", { properties: ["parentId"] });
         }
+        if (parent.delim === "") {
+          throw new JmapError("invalidProperties", "this mail server does not support nested folders", {
+            properties: ["parentId"],
+          });
+        }
+        if (parent.id === row.id || (delim && parent.name.startsWith(row.name + delim))) {
+          throw new JmapError("invalidProperties", "a folder cannot be moved into itself or one of its subfolders", {
+            properties: ["parentId"],
+          });
+        }
         nextParentPath = parent.name;
       }
     } else {
       // keep current parent
-      const cut = row.name.lastIndexOf(delim);
+      const cut = delim ? row.name.lastIndexOf(delim) : -1;
       nextParentPath = cut >= 0 ? row.name.slice(0, cut) : "";
     }
     nextPath = joinPath(nextParentPath, nextLeaf, delim);
@@ -976,6 +1053,16 @@ async function applyMailboxUpdate(
   // As myRights.mayRename says.
   if (nextPath !== row.name && row.role !== null) {
     throw new JmapError("forbidden", `the ${row.role} folder can't be renamed or moved`);
+  }
+  if (nextPath !== row.name) {
+    const existing = ctx.store
+      .prep(`SELECT id FROM mailbox WHERE account_id = ? AND name = ? AND id <> ?`)
+      .get(ctx.account.id, nextPath, row.id) as { id: number } | undefined;
+    if (existing) {
+      throw new JmapError("alreadyExists", `mailbox "${nextPath}" already exists`, {
+        existingId: encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: existing.id }),
+      });
+    }
   }
 
   // Subscription change (cheap, do it first so a later RENAME can fail without
@@ -1049,27 +1136,30 @@ async function applyMailboxDestroy(
   // §2.5: refuse if the mailbox has child mailboxes — `onDestroyRemoveEmails`
   // covers messages, not the descendant tree. By path, as a system folder can
   // show elsewhere than below its parent.
-  const below = row.name + (row.delim || "/");
-  const child = ctx.store
-    .prep(`SELECT id FROM mailbox WHERE account_id = ? AND substr(name, 1, length(?)) = ? LIMIT 1`)
-    .get(ctx.account.id, below, below) as { id: number } | undefined;
-  if (child) {
-    throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
+  const delim = row.delim ?? "/";
+  if (delim) {
+    const below = row.name + delim;
+    const child = ctx.store
+      .prep(`SELECT id FROM mailbox WHERE account_id = ? AND substr(name, 1, length(?)) = ? LIMIT 1`)
+      .get(ctx.account.id, below, below) as { id: number } | undefined;
+    if (child) {
+      throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
+    }
   }
   // Counted now, not taken from the list, which may not know. A folder that
   // only holds others has no mail and can't be asked.
-  if (!removeEmails && row.noselect !== 1) {
-    let messages: number | undefined;
+  let messages: number | undefined;
+  if (row.noselect !== 1) {
     try {
       const st = await ctx.client.status(row.name, { messages: true });
       if (st) messages = st.messages;
     } catch {
       // Unknown, as when STATUS answers no.
     }
-    if (messages === undefined) {
+    if (!removeEmails && messages === undefined) {
       throw new JmapError("serverFail", "the mail server didn't say whether the folder is empty, so it was not deleted; try again");
     }
-    if (messages > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
+    if (!removeEmails && (messages ?? 0) > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
   }
   await folderWrite(ctx.account.id, async () => {
     try {
@@ -1077,6 +1167,7 @@ async function applyMailboxDestroy(
     } catch (e) {
       throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
     }
+    if (removeEmails && row.noselect !== 1 && messages !== 0) ctx.store.bumpState(ctx.account.id, "email");
     if (row.subscribed === 1) await subscribe(ctx.client, row.name, false);
     // Its parent can be deleted by the same call.
     ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);

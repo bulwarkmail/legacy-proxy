@@ -66,6 +66,7 @@ const usual = {
 export const servers = { ...usual };
 export const files = new Map<string, { data: string; etag: string }>();
 export const puts: Record<string, string>[] = [];
+export const deletes: Record<string, string>[] = [];
 export const mails: { from: string; to: string[]; raw: string }[] = [];
 /** Connections the mail server took. */
 export const connections = { n: 0 };
@@ -124,6 +125,7 @@ async function dav(url: string, init: RequestInit): Promise<Response> {
       files.set(pathname, { data: body, etag: `"${++etag}"` });
       return new Response(null, { status: 201 });
     case "DELETE":
+      deletes.push(headers);
       return new Response(null, { status: files.delete(pathname) ? 204 : 404 });
   }
   return new Response("", { status: 404 });
@@ -198,7 +200,7 @@ export function useInvitationHarness(): void {
     files.clear();
     store.db.exec("DELETE FROM invitation_mail; DELETE FROM invited_guest; DELETE FROM identity_extra");
     connections.n = 0;
-    puts.length = mails.length = filed.length = 0;
+    puts.length = deletes.length = mails.length = filed.length = 0;
     vi.stubGlobal("fetch", dav);
   });
   afterEach(() => vi.unstubAllGlobals());

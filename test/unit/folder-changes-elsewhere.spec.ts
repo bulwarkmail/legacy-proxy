@@ -3,8 +3,9 @@
 // has to move the states, or no client asks. What the proxy did is no news.
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { emailCopy, emailSet } from "../../src/jmap/methods/email.js";
-import { listMailboxes, mailboxGet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { emailCopy, emailQuery, emailSet } from "../../src/jmap/methods/email.js";
+import { listMailboxes, mailboxGet, mailboxSet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { buildThreadIndex } from "../../src/jmap/methods/threads.js";
 import { fileInSent } from "../../src/jmap/methods/scheduling.js";
 import { fakeFolders } from "./fake-folders.js";
 
@@ -75,6 +76,39 @@ describe("a LIST", () => {
     expect(first.list.find((m) => m.name === "Lists")!.totalEmails).toBe(2);
     expect((await mailboxGet({ accountId: f.accountId, ids: null }, f.ctx)).state).toBe(first.state);
     expect(n).toBe(1);
+  });
+
+  it("moves both states when a populated folder appears or disappears", async () => {
+    const f = setup();
+    await f.list();
+    f.folders.New = { uidValidity: 500, next: 2, messages: [...f.folders.Lists!.messages] };
+    expect(await f.list()).toEqual(BOTH);
+    delete f.folders.New;
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
+  });
+
+  it("moves Email when Mailbox/set removes mail with the folder", async () => {
+    const f = setup();
+    await f.list();
+    const before = f.ctx.store.getState(f.account.id, "email");
+    const id = Object.keys(f.in("Lists"))[0]!;
+    Object.assign(f.ctx.client, { mailboxDelete: async () => delete f.folders.Lists, mailboxUnsubscribe: async () => true });
+    const res = await mailboxSet({ accountId: f.accountId, destroy: [id], onDestroyRemoveEmails: true }, f.ctx);
+    expect(res.destroyed).toEqual([id]);
+    expect(f.ctx.store.getState(f.account.id, "email")).toBeGreaterThan(before);
+  });
+
+  it("searches and scans selectable folders without STATUS and notices when counts return", async () => {
+    const f = setup();
+    const list = f.ctx.client.list;
+    f.ctx.client.list = async () => (await list()).map((row) => (row.path === "Lists" ? { ...row, status: undefined } : row));
+    await f.list();
+    expect((await emailQuery({ accountId: f.accountId }, f.ctx)).ids).toEqual([f.id]);
+    expect((await buildThreadIndex(f.ctx)).byEmail.has(f.id)).toBe(true);
+    f.ctx.client.list = list;
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
   });
 
   it("moves the Mailbox state alone for a folder that came or went", async () => {
@@ -187,5 +221,31 @@ describe("a LIST", () => {
       f.deleteElsewhere("Trash", 1);
       expect(await f.list()).toEqual(moved);
     }
+  });
+
+  it("syncs the currently selected folder with NOOP before listing statuses", async () => {
+    const f = setup();
+    f.add("INBOX");
+    f.folders.INBOX!.unseen = 1;
+    // Open INBOX so the connection holds it selected, as Dovecot keeps it across pooled requests.
+    const lock = await f.ctx.client.getMailboxLock("INBOX");
+    lock.release();
+    await f.list();
+
+    // Like Dovecot, LIST-STATUS on the selected folder returns the pre-NOOP snapshot until NOOP runs.
+    let synced = false;
+    const origNoop = f.ctx.client.noop.bind(f.ctx.client);
+    f.ctx.client.noop = async () => {
+      synced = true;
+      return origNoop();
+    };
+    const origList = f.ctx.client.list.bind(f.ctx.client);
+    f.ctx.client.list = async () =>
+      (await origList()).map((row) =>
+        row.path === "INBOX" && row.status && !synced ? { ...row, status: { ...row.status, unseen: 1 } } : row,
+      );
+
+    f.folders.INBOX!.unseen = 0;
+    expect(await f.list()).toEqual(BOTH);
   });
 });

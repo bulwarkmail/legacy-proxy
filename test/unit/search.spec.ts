@@ -40,6 +40,30 @@ describe("Email/query filter compiler", () => {
       }),
     ).toEqual({ from: "alice@example.com", flagged: true });
   });
+  it.each(["OR", "NOT"] as const)("refuses %s when a branch needs a local predicate", (operator) => {
+    const conditions = [{ from: "alice", hasAttachment: true }, { subject: "invoice" }];
+    expect(() => compileFilter({ operator, conditions })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions }, { dialect: "gmail" })).not.toThrow();
+    const thread = { from: "alice", noneInThreadHaveKeyword: "$seen" };
+    expect(() => compileFilter({ operator, conditions: [thread, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ someInThreadHaveKeyword: "$flagged" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ allInThreadHaveKeyword: "$seen" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ inMailbox: "m1" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ inMailboxOtherThan: ["m1"] }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+  });
+  it("leaves top-level thread keyword filters to Email/query's post-filter", () => {
+    expect(compileFilter({ someInThreadHaveKeyword: "$flagged" })).toEqual({});
+    expect(compileFilter({ allInThreadHaveKeyword: "$seen" })).toEqual({});
+    expect(compileFilter({ noneInThreadHaveKeyword: "$draft" })).toEqual({});
+  });
+  it("pads IMAP date bounds by two days and rejects before/after inside OR or NOT", () => {
+    const compiled = compileFilter({ after: "2026-12-01T10:00:00Z", before: "2026-12-01T13:00:00Z" });
+    expect((compiled.since as Date).toISOString()).toBe("2026-11-29T10:00:00.000Z");
+    expect((compiled.before as Date).toISOString()).toBe("2026-12-03T13:00:00.000Z");
+    expect(() => compileFilter({ operator: "OR", conditions: [{ before: "2026-12-01T13:00:00Z" }, { subject: "a" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator: "NOT", conditions: [{ after: "2026-12-01T10:00:00Z" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ before: "not-a-date" })).toThrow(expect.objectContaining({ type: "invalidArguments" }));
+  });
   it("compiles OR", () => {
     const r = compileFilter({
       operator: "OR",

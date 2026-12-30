@@ -34,7 +34,7 @@ export function sessionState(
   sieve: SieveServerCapabilities | null = null,
 ): string {
   // Contacts and calendars come and go when the server's settings change.
-  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}-${installation.slice(0, 8)}`;
+  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}${provider?.sieve ? "v" : ""}-${installation.slice(0, 8)}`;
   if (!provider?.sieve || !sieve) return `s${account.id}${services}`;
   const digest = crypto.createHash("sha256").update(JSON.stringify(sieve)).digest("base64url").slice(0, 8);
   return `s${account.id}${services}.${digest}`;
@@ -58,13 +58,14 @@ export function buildSession(
 ) {
   const accountId = String(account.id);
   const scripts = provider?.sieve ? sieve : null;
+  const vacation = !!provider?.sieve && (!scripts || scripts.extensions.some((x) => x.toLowerCase() === "vacation"));
   const hasContacts = provider?.carddav != null;
   const hasCalendars = provider?.caldav != null;
 
   const accountCaps: Record<string, unknown> = {
     [MAIL_CAPABILITY]: mailCapabilityProps(),
     [SUBMISSION_CAPABILITY]: submissionCapabilityProps(),
-    [VACATION_CAPABILITY]: {},
+    ...(vacation ? { [VACATION_CAPABILITY]: {} } : {}),
     [SIEVE_CAPABILITY]: {},
   };
   if (hasContacts) accountCaps[CONTACTS_CAPABILITY] = contactsCapabilityProps();
@@ -75,7 +76,7 @@ export function buildSession(
   const primaryAccounts: Record<string, string> = {
     [MAIL_CAPABILITY]: accountId,
     [SUBMISSION_CAPABILITY]: accountId,
-    [VACATION_CAPABILITY]: accountId,
+    ...(vacation ? { [VACATION_CAPABILITY]: accountId } : {}),
     [SIEVE_CAPABILITY]: accountId,
   };
   if (hasContacts) primaryAccounts[CONTACTS_CAPABILITY] = accountId;
@@ -90,7 +91,7 @@ export function buildSession(
     [CORE_CAPABILITY]: coreCapabilityProps(cfg),
     [MAIL_CAPABILITY]: mailCapabilityProps(),
     [SUBMISSION_CAPABILITY]: submissionCapabilityProps(),
-    [VACATION_CAPABILITY]: {},
+    ...(vacation ? { [VACATION_CAPABILITY]: {} } : {}),
     [SIEVE_CAPABILITY]: {},
     [INSTALLATION_CAPABILITY]: { id: installation },
   };

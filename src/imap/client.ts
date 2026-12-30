@@ -113,6 +113,37 @@ export function isFolderOf(client: ImapFlow, uidvalidity: number): boolean {
   return uidvalidity === 0 || live === undefined || Number(live) === uidvalidity;
 }
 
+// Extensions RFC 9051 (IMAP4rev2) folds into the base protocol (Appendix E).
+const IMAP4REV2_FOLDED = new Set([
+  "ENABLE",
+  "ESEARCH",
+  "IDLE",
+  "LIST-EXTENDED",
+  "LIST-STATUS",
+  "LITERAL-",
+  "MOVE",
+  "NAMESPACE",
+  "SASL-IR",
+  "SEARCHRES",
+  "SPECIAL-USE",
+  "STATUS=SIZE",
+  "UIDPLUS",
+  "UNSELECT",
+]);
+
+/**
+ * Whether the open IMAP session supports an extension, either by its own
+ * capability token or because RFC 9051 (IMAP4rev2) folds it into the base
+ * protocol.
+ */
+export function hasImapCapability(client: ImapFlow, capability: string): boolean {
+  const caps = client.capabilities;
+  if (caps?.has(capability)) return true;
+  if (!IMAP4REV2_FOLDED.has(capability)) return false;
+  const enabled = (client as unknown as { enabled?: Set<string> }).enabled;
+  return enabled?.has("IMAP4REV2") === true || (caps?.has("IMAP4rev2") === true && !caps?.has("IMAP4rev1"));
+}
+
 // Response codes (RFC 5530) a server gives to a login it cannot serve right
 // now. imapflow flags every NO to LOGIN/AUTHENTICATE as an authentication
 // failure; these mean "try again later", not "wrong credentials". Stalwart

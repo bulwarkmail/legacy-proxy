@@ -12,7 +12,7 @@ const people = (ev: Record<string, unknown> | null | undefined) => (ev?.particip
 const overridesOf = (ev: JsEvent | null) => (ev?.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown> | null>;
 
 /** The one `role` of `roles`, in the order an ATTENDEE line's ROLE is chosen; undefined for a plain attendee. */
-function roleOf(roles: Roles | null | undefined): string | undefined {
+export function roleOf(roles: Roles | null | undefined): string | undefined {
   if (roles?.chair) return "chair";
   if (roles?.optional) return "optional";
   return roles?.informational && !roles.attendee ? "informational" : undefined;
@@ -74,18 +74,35 @@ export function takeEitherForm(ev: JsEvent, before: JsEvent | null): void {
   take(people(ev), people(before));
   for (const [key, o] of Object.entries(overridesOf(ev))) {
     if (!o) continue;
-    if (o.participants) take(people(o), { ...people(before), ...people(overridesOf(before)[key]) });
-    // One person's role on one day.
+    const prior = { ...people(before), ...people(overridesOf(before)[key]) };
+    if (o.participants) take(people(o), prior);
+    // One person or their role on one day, in patch-key form.
     for (const path of Object.keys(o)) {
+      const added = /^participants\/([^/]+)$/.exec(path)?.[1];
+      if (added !== undefined) {
+        if (o[path] && typeof o[path] === "object") take({ [added]: o[path] as Record<string, unknown> }, prior);
+        continue;
+      }
       const id = /^participants\/([^/]+)\/(?:role|isOwner)$/.exec(path)?.[1];
       if (id === undefined) continue;
-      if (path.endsWith("/role")) o[`participants/${id}/roles`] = rolesFor(o[path], !!(people(ev)[id]?.roles as Roles | undefined)?.owner);
+      const owner = !!((people(o)[id] ?? people(ev)[id])?.roles as Roles | undefined)?.owner;
+      if (path.endsWith("/role")) o[`participants/${id}/roles`] = rolesFor(o[path], owner);
       delete o[path];
     }
   }
 }
 
+const unescapeSegment = (s: string) => s.replaceAll("~1", "/").replaceAll("~0", "~");
+
+function isRolePath(path: string): boolean {
+  const parts = path.split("/").map(unescapeSegment);
+  return (
+    (parts.length >= 3 && parts[parts.length - 3] === "participants" && parts[parts.length - 1] === "role") ||
+    (parts.length === 3 && parts[0] === "recurrenceOverrides" && /^participants\/[^/]+\/role$/.test(parts[2]!))
+  );
+}
+
 /** A client that knows `role` only says "required again" by removing it. */
 export function sayingRequired(patch: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(patch).map(([path, value]) => [path, value === null && /(^|\/)participants\/[^/]+\/role$/.test(path) ? "required" : value]));
+  return Object.fromEntries(Object.entries(patch).map(([path, value]) => [path, value === null && isRolePath(path) ? "required" : value]));
 }

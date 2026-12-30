@@ -74,6 +74,15 @@ export interface BodyFetchOpts {
   needsFullHeaders?: boolean;
 }
 
+function truncateUtf8(text: string, maxBytes: number): { value: string; isTruncated: boolean } {
+  if (!Number.isFinite(maxBytes)) return { value: text, isTruncated: false };
+  const utf8 = Buffer.from(text, "utf8");
+  if (utf8.length <= maxBytes) return { value: text, isTruncated: false };
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (utf8[end]! & 0xc0) === 0x80) end--;
+  return { value: utf8.subarray(0, end).toString("utf8"), isTruncated: true };
+}
+
 function decodePartText(buf: Buffer, charset: string | null): string {
   const cs = (charset ?? "utf-8").toLowerCase();
   try {
@@ -416,7 +425,11 @@ async function fetchBodyValuesBatched(
   items: { uid: number; wanted: Map<string, EmailBodyPart> }[],
   opts: BodyFetchOpts,
 ): Promise<Map<number, JmapEmail["bodyValues"]>> {
-  const cap = opts.maxBodyValueBytes ?? 256_000;
+  // RFC 8621 §4.1.2: 0 means no truncation; default to 256 KB when omitted.
+  const cap =
+    opts.maxBodyValueBytes === 0
+      ? Infinity
+      : (opts.maxBodyValueBytes ?? 256_000);
   const out = new Map<number, JmapEmail["bodyValues"]>();
   const groups = new Map<string, { partIds: string[]; members: typeof items }>();
   for (const item of items) {
@@ -468,12 +481,11 @@ async function fetchBodyValuesBatched(
           continue;
         }
         const decoded = decodeTransferEncoding(raw, part.encoding);
-        const truncated = decoded.length > cap;
-        const slice = truncated ? decoded.subarray(0, cap) : decoded;
+        const { value, isTruncated } = truncateUtf8(decodePartText(decoded, part.charset), cap);
         values[partId] = {
-          value: decodePartText(slice, part.charset),
+          value,
           isEncodingProblem: false,
-          isTruncated: truncated,
+          isTruncated,
         };
       }
       out.set(m.uid, values);
@@ -679,10 +691,15 @@ export async function fetchEmailsBatch(
         const values = bodyValuesByUid.get(p.raw.uid) ?? {};
         let preview = "";
         const firstText = p.sel.textBody[0]?.partId;
-        if (firstText && values[firstText]) preview = buildPreview(values[firstText].value, false);
-        if (!preview) {
+        const textVal = firstText ? values[firstText] : undefined;
+        const textBlocked = !!textVal && (textVal.isTruncated || textVal.isEncodingProblem);
+        if (textVal && !textBlocked) preview = buildPreview(textVal.value, false);
+        if (!preview && !textBlocked) {
           const firstHtml = p.sel.htmlBody[0]?.partId;
-          if (firstHtml && values[firstHtml]) preview = buildPreview(values[firstHtml].value, true);
+          const htmlVal = firstHtml ? values[firstHtml] : undefined;
+          if (htmlVal && !htmlVal.isTruncated && !htmlVal.isEncodingProblem) {
+            preview = buildPreview(htmlVal.value, true);
+          }
         }
         if (preview) previewByUid.set(p.raw.uid, preview);
       }

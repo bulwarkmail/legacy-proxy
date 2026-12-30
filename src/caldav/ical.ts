@@ -3,7 +3,7 @@
 // overrides) becomes one JSCalendar Event. Recurrences are passed through as
 // rules, not expanded - the client expands them itself.
 
-import { escapeValue, fold, parseLine, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
+import { escapeValue, fold, parseLine, sortedJson, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { applyPatch } from "../jmap/methods/dav.js";
 import { occurrencesAmong } from "./recurrence.js";
@@ -173,9 +173,8 @@ function* vevents(ics: string): Steps<Component[]> {
   return (yield* parseComponents(ics)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
 }
 
-// What an override VEVENT can change for its occurrence. Anything it differs
-// in has to be in the patch: an override that came back as an empty patch is
-// written as RDATE, and its own VEVENT is gone. SEQUENCE is left out: every
+// What an override VEVENT can change for its occurrence. Even an empty patch
+// may have a stored component with its own attachments. SEQUENCE is left out: every
 // VEVENT of a resource is written with the master's, which an update raises
 // to at least the highest stored.
 const OVERRIDE_KEYS = [
@@ -396,13 +395,19 @@ export function commentOn(p: ParsedLine): string | null {
   return p.params[COMMENT]?.join(",").replace(/\^([n'^])/g, (_, c: string) => CARETS[c]!) || null;
 }
 
+/** A calendar address can be a URI without a mailbox (RFC 7986 §6.2). */
+export function schedulingEmail(line: ParsedLine): string | null {
+  return /^mailto:/i.test(line.value) ? line.value.slice(7) : line.params.EMAIL?.[0] ?? null;
+}
+
 function* participants(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, Record<string, unknown>> = {};
   let n = 0;
   for (const p of v.props) {
     if (p.name !== "ORGANIZER" && p.name !== "ATTENDEE") continue;
     if (n % EVERY === EVERY - 1) yield;
-    const email = p.value.replace(/^mailto:/i, "");
+    const address = p.value.replace(/^mailto:/i, "");
+    const email = schedulingEmail(p);
     const roles: Record<string, boolean> = {};
     if (p.name === "ORGANIZER") roles.owner = true;
     else {
@@ -416,14 +421,19 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
     const sentBy = p.params["SENT-BY"]?.[0]?.replace(/^mailto:/i, "");
     const agent = p.params["SCHEDULE-AGENT"]?.[0]?.toLowerCase();
     n++;
-    const pid = participantId(email);
+    const pid = participantId(address);
     const seen = out[pid];
     if (seen) {
       // The ATTENDEE line carries the answer; the ORGANIZER line only says who owns it.
       Object.assign(seen.roles as Record<string, boolean>, roles);
+      if (!seen.email && email) seen.email = email;
       if (p.name === "ATTENDEE") {
         seen.participationStatus = p.params.PARTSTAT?.[0]?.toLowerCase() ?? "needs-action";
         if (p.params.RSVP?.[0]?.toUpperCase() === "TRUE") seen.expectReply = true;
+        if (kind) seen.kind = kind;
+        const comment = commentOn(p);
+        if (comment) seen.participationComment = comment;
+        if (agent && !seen.scheduleAgent) seen.scheduleAgent = agent;
       }
       continue;
     }
@@ -431,7 +441,7 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
       "@type": "Participant",
       name: p.params.CN?.[0] ?? null,
       email,
-      calendarAddress: `mailto:${email}`,
+      calendarAddress: p.value,
       roles,
       participationStatus: p.params.PARTSTAT?.[0]?.toLowerCase() ?? (p.name === "ORGANIZER" ? "accepted" : "needs-action"),
       ...(kind ? { kind } : {}),
@@ -470,12 +480,15 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
   // What the guest wrote with the answer goes with it. At the same SEQUENCE
   // the note stays: nothing else tells an older answer from the next one.
   const isReset = name === "ATTENDEE" && stat === "NEEDS-ACTION" && (original?.params.PARTSTAT?.[0]?.toUpperCase() ?? stat) !== stat;
+  const uri = p.calendarAddress === addr && /^[a-z][a-z0-9+.-]*:/i.test(addr);
   if (p.name) params.push(["CN", String(p.name)]);
+  if (uri && typeof p.email === "string" && p.email) params.push(["EMAIL", p.email]);
   for (const [k, vs] of Object.entries(original?.params ?? {})) {
+    if (uri && k === "EMAIL") continue;
     if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isReset && (k === COMMENT || (k === ANSWERED && newVersion !== null)))) params.push([k, vs.map(quoteParam).join(","), true]);
   }
   if (isReset && newVersion !== null && p.scheduleAgent === "client") params.push([ANSWERED, `${newVersion}/${compactUtc(Date.now())}${ASKED}`]);
-  const kind = typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
+  const kind = name === "ATTENDEE" && typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
   if (kind) params.push(["CUTYPE", kind]);
   if (typeof p.sentBy === "string" && p.sentBy) params.push(["SENT-BY", `mailto:${p.sentBy.replace(/^mailto:/i, "")}`]);
   if (typeof p.scheduleAgent === "string" && p.scheduleAgent) params.push(["SCHEDULE-AGENT", p.scheduleAgent.toUpperCase()]);
@@ -486,7 +499,7 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
     if (p.expectReply === true) params.push(["RSVP", "TRUE"]);
     params.push(["PARTSTAT", stat]);
   }
-  return `${name}${params.map(([k, v, wire]) => `;${k}=${wire ? v : quoteParam(v)}`).join("")}:mailto:${addr}`;
+  return `${name}${params.map(([k, v, wire]) => `;${k}=${wire ? v : quoteParam(v)}`).join("")}:${original?.value ?? (uri ? addr : "mailto:" + addr)}`;
 }
 
 /** A VEVENT's VALARMs that have a TRIGGER; alert "aN" is the Nth of them. */
@@ -819,9 +832,13 @@ export function utcToLocal(ms: number, tz: string): string {
 /** Instant at which the wall clock in `tz` reads `local`. */
 export function localToUtc(local: string, tz: string): number {
   const naive = Date.parse(local + "Z");
+  if (Number.isNaN(naive)) return NaN;
   const offsetAt = (t: number) => wallClock(t, tz) - t;
-  // Second pass settles instants near a DST switch.
-  return naive - offsetAt(naive - offsetAt(naive));
+  // RFC 5545 §3.3.5 uses the earlier offset in both a fold and a gap.
+  const early = naive - offsetAt(naive - 86_400_000);
+  if (wallClock(early, tz) === naive) return early;
+  const late = naive - offsetAt(naive + 86_400_000);
+  return wallClock(late, tz) === naive ? late : early;
 }
 
 function isoUtc(ms: number): string {
@@ -834,19 +851,12 @@ function utcStamp(p: ParsedLine | undefined): string | null {
 }
 
 function durationBetween(start: IcalDate, end: IcalDate, allDay: boolean): string {
-  const seconds = (utcMs(end) - utcMs(start)) / 1000;
-  const d = formatDuration(seconds, allDay);
-  // Across a clock change days on the calendar and 24 hours are not the same:
-  // the length is given in hours then.
-  return allDay || endMs(start.local, start.tz ?? "Etc/UTC", d) === utcMs(end) ? d : formatDuration(seconds, false, false);
-}
-
-function formatDuration(seconds: number, allDay: boolean, inDays = true): string {
-  const s = Math.max(0, Math.round(seconds));
-  if (allDay || (inDays && s > 0 && s % 86400 === 0)) return `P${Math.max(1, Math.round(s / 86400))}D`;
-  const d = inDays ? Math.floor(s / 86400) : 0, h = Math.floor((s - d * 86400) / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  // DTEND specifies the same elapsed time for every timed occurrence, even across DST.
+  const s = Math.max(0, Math.round((utcMs(end) - utcMs(start)) / 1000));
+  if (allDay) return `P${Math.max(1, Math.round(s / 86400))}D`;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   const time = `${h ? `${h}H` : ""}${m ? `${m}M` : ""}${r ? `${r}S` : ""}`;
-  return `P${d ? `${d}D` : ""}${time ? `T${time}` : d ? "" : "T0S"}`;
+  return `PT${time || "0S"}`;
 }
 
 /**
@@ -1015,26 +1025,51 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     : origVevents.find((c) => ridOf(c) === instance) ?? origVevents[0];
   const extra = masterOrig ? yield* keptLines(masterOrig, ev) : [];
 
-  // An added occurrence comes back as an override with an empty patch; one the
-  // original had as RDATE may carry changes too. Both need their RDATE, or the
-  // occurrence (and any RECURRENCE-ID written for it) is gone. RDATE on a slot
-  // the rule produces as well is counted once (RFC 5545 §3.8.5.3), so writing
-  // it for an untouched rule occurrence is harmless.
+  // The stored override VEVENTs by occurrence key, for what the mapping
+  // doesn't model (X- properties, attachments, parameters on its attendees).
+  const origOverrides = new Map<string, Component>();
+  for (const c of instance === null ? origVevents : []) {
+    if (++n % EVERY === 0) yield;
+    const d = parseDate(prop(c, "RECURRENCE-ID"));
+    if (d) origOverrides.set(inZone(d, tz), c);
+  }
+
+  // An added occurrence comes back as an override with an empty patch, or as a
+  // changed override whose key the recurrence rule doesn't produce (e.g. an
+  // imported RDATE with its own details). Both need their RDATE, or the
+  // occurrence (and any RECURRENCE-ID written for it) is gone.
   const originalRdates = new Set(masterOrig && instance === null ? yield* rdateKeys(masterOrig, tz) : []);
-  const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (Object.keys(o).length === 0 || originalRdates.has(k));
+  const startStr = typeof ev.start === "string" ? ev.start.slice(0, 19) : null;
+  const ruleObj = ev.recurrenceRule && typeof ev.recurrenceRule === "object" ? (ev.recurrenceRule as Record<string, unknown>) : null;
+  const nonExcluded = Object.entries(overrides).filter(([, o]) => !o.excluded).map(([k]) => k);
+  const unexpandedRule = !!ruleObj && ["byHour", "byMinute", "bySecond", "byWeekNo", "byYearDay"].some((k) => ruleObj[k] != null);
+  const ruleSlots =
+    !unexpandedRule && ruleObj && startStr && nonExcluded.length
+      ? yield* occurrencesAmong(ruleObj, startStr, nonExcluded)
+      : new Set<string>(startStr && nonExcluded.includes(startStr) ? [startStr] : []);
+  const isRdate = (k: string, o: Record<string, unknown>) =>
+    !o.excluded &&
+    (originalRdates.has(k) ||
+      (!origOverrides.has(k) &&
+        (!Object.keys(o).length || (!unexpandedRule ? !ruleSlots.has(k) : !original && !ruleSlots.has(k)))));
+  // An unknown VTIMEZONE TZID reads as floating; keep it on dates that stay floating.
+  const masterCustomTz = !tz && !allDay ? customZone(masterOrig) : null;
   const rdates: string[] = [];
   const exdates: string[] = [];
   for (const [k, o] of Object.entries(overrides)) {
     if (++n % EVERY === 0) yield;
-    if (o.excluded) exdates.push(dateLine("EXDATE", k, tz, allDay));
-    if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay));
+    if (o.excluded) exdates.push(dateLine("EXDATE", k, tz, allDay, masterCustomTz));
+    if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay, masterCustomTz));
   }
   const origParts = participantLines(masterOrig);
-  const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, tz, allDay)}`] : [];
-  const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay);
+  // An unknown VTIMEZONE TZID still takes a UTC UNTIL, read without conversion.
+  const ruleZone = tz ?? (masterCustomTz ? "Etc/UTC" : null);
+  const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, ruleZone, allDay)}`] : [];
+  const instanceCustomTz = !instanceTz && !allDay ? customZone(masterOrig, "RECURRENCE-ID") ?? masterCustomTz : null;
+  const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay, instanceCustomTz);
   const stampOf = (c: Component | undefined) => (c && opts.keepStamp ? utcStamp(prop(c, "DTSTAMP")) : null);
   const masterStamp = stampOf(masterOrig) ?? (opts.keepStamp && typeof ev.updated === "string" ? ev.updated : null);
-  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig, masterOrig, masterStamp);
+  yield* vevent(lines, ev, tz, allDay, [...rule, ...rdates, ...exdates, ...extra], instanceLine, origParts, masterOrig, masterOrig, masterStamp, masterOrig, masterCustomTz);
   if (instance !== null) {
     for (const c of origVevents) {
       if (c !== masterOrig && prop(c, "RECURRENCE-ID")) lines.add(rawComponent(c));
@@ -1042,18 +1077,10 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     }
   }
 
-  // The stored override VEVENTs by occurrence key, for what the mapping
-  // doesn't model (X- properties, parameters on its attendees).
-  const origOverrides = new Map<string, Component>();
-  for (const c of instance === null ? origVevents : []) {
-    if (++n % EVERY === 0) yield;
-    const d = parseDate(prop(c, "RECURRENCE-ID"));
-    if (d) origOverrides.set(inZone(d, tz), c);
-  }
   const base: JsEvent = { ...ev, start: null, recurrenceRule: null, recurrenceOverrides: null };
   for (const [key, patch] of Object.entries(overrides)) {
     if (++n % EVERY === 0) yield;
-    if (patch.excluded || Object.keys(patch).length === 0) continue;
+    if (patch.excluded || (!Object.keys(patch).length && !origOverrides.has(key))) continue;
     yield;
     const o = copyOf(base);
     applyPatch(o, patch);
@@ -1067,9 +1094,11 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     if (opts.keepSequence && ownSeq) o.sequence = Number(ownSeq.value) || 0;
     const ownExtra = own ? yield* keptLines(own, o) : [];
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
-    // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
-    const alarmSource = own && "alerts" in patch ? own : masterOrig;
-    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig);
+    // Equal triggers can still have different recipients or sounds on this day.
+    const alarmSource = own && ("alerts" in patch || sortedJson(yield* alerts(own)) === sortedJson(o.alerts)) ? own : masterOrig;
+    const ownCustomTz = !oTz && o.showWithoutTime !== true ? customZone(own) ?? (own ? null : masterCustomTz) : null;
+    const ridCustomTz = !tz && !allDay ? customZone(own, "RECURRENCE-ID") ?? masterCustomTz : null;
+    yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay, ridCustomTz), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig, ownCustomTz);
   }
   lines.push("END:VCALENDAR");
   // Each entry is one content line. A line break in a value that skipped
@@ -1096,14 +1125,27 @@ function* vevent(
   stamp: string | null = null,
   /** What `e` was until now: `stored`, for a new day the series. */
   was: Component | undefined = stored,
+  customTz: string | null = null,
 ): Steps<void> {
   const start = String(e.start ?? "");
   // UID is TEXT (RFC 5545 §3.8.4.7) and read back unescaped, so it is written escaped.
   out.push("BEGIN:VEVENT", `UID:${escapeValue(String(e.uid ?? ""))}`, `DTSTAMP:${compactUtc((stamp && Date.parse(stamp)) || Date.now())}`);
   let n = 0;
   if (recurrenceId) out.push(recurrenceId);
-  out.push(dateLine("DTSTART", start, tz, allDay));
-  out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay));
+  const endCustomTz = !tz && !allDay ? customZone(stored, "DTEND") ?? customTz : null;
+  out.push(dateLine("DTSTART", start, tz, allDay, customTz));
+  const duration = stored && prop(stored, "DURATION");
+  const span = String(e.duration ?? (allDay ? "P1D" : "PT0S"));
+  const { days, seconds } = parseDuration(span);
+  if (allDay) {
+    const wholeDays = Math.max(1, days + Math.floor(seconds / 86400));
+    if (duration && duration.value === span && days > 0 && seconds === 0) out.push(rawLine(duration));
+    else out.push(dateLine("DTEND", addDuration(`${start.slice(0, 10)}T00:00:00`, `P${wholeDays}D`, null, true), null, true));
+  } else if (days > 0 || (days === 0 && seconds > 0)) {
+    if (duration && duration.value === span) out.push(rawLine(duration));
+    else if (e.recurrenceRule && days) out.push(`DURATION:${span}`);
+    else out.push(dateLine("DTEND", addDuration(start, span, tz, false), tz, false, endCustomTz));
+  }
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;
   for (const [name, value] of [["SUMMARY", e.title], ["DESCRIPTION", e.description], ["LOCATION", location]] as const) {
@@ -1126,13 +1168,25 @@ function* vevent(
   for (const p of Object.values((e.participants ?? {}) as Record<string, Record<string, unknown>>)) {
     if (++n % EVERY === 0) yield;
     const send = (p.sendTo as Record<string, string> | undefined)?.imip;
-    const addr = String(p.email ?? send ?? p.calendarAddress ?? "").replace(/^mailto:/i, "");
+    const uri = typeof p.calendarAddress === "string" && /^[a-z][a-z0-9+.-]*:/i.test(p.calendarAddress) && !/^mailto:/i.test(p.calendarAddress)
+      ? p.calendarAddress : null;
+    const addr = uri ?? String(p.email ?? send ?? p.calendarAddress ?? "").replace(/^mailto:/i, "");
     if (!addr) continue;
     const roles = (p.roles ?? {}) as Record<string, boolean>;
     const orig = (n: string) => originalParticipants?.get(`${n} ${addr.toLowerCase()}`);
-    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER"), newVersion));
-    if (!roles.owner || roles.attendee || roles.chair || roles.optional) {
-      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE"), newVersion));
+    const organizer = orig("ORGANIZER");
+    const attendee = orig("ATTENDEE");
+    // Both lines share one JSCalendar participant, but can have separate names and delegates.
+    const old = organizer && attendee && was
+      ? (yield* participants(was))?.[participantId(addr)] as Record<string, unknown> | undefined : undefined;
+    const person = (line?: ParsedLine) => !line || !old ? p : {
+      ...p,
+      name: old.name === p.name ? line.params.CN?.[0] : p.name,
+      sentBy: old.sentBy === p.sentBy ? line.params["SENT-BY"]?.[0]?.replace(/^mailto:/i, "") : p.sentBy,
+    };
+    if (roles.owner) out.push(participantLine("ORGANIZER", addr, person(organizer), organizer, newVersion));
+    if (!roles.owner || roles.attendee || roles.chair || roles.optional || roles.informational) {
+      out.push(participantLine("ATTENDEE", addr, person(attendee), attendee, newVersion));
     }
   }
 
@@ -1152,7 +1206,7 @@ function rruleString(r: Record<string, unknown>, tz: string | null, allDay: bool
   if (r.count) parts.push(`COUNT=${r.count}`);
   if (typeof r.until === "string") {
     const until = r.until.slice(0, 19);
-    parts.push(`UNTIL=${allDay ? until.slice(0, 10).replace(/-/g, "") : compactUtc(localToUtc(until, tz ?? "Etc/UTC"))}`);
+    parts.push(`UNTIL=${allDay ? until.slice(0, 10).replace(/-/g, "") : tz ? compactUtc(localToUtc(until, tz)) : until.replace(/[-:]/g, "")}`);
   }
   const days = r.byDay as Array<{ day: string; nthOfPeriod?: number }> | null | undefined;
   if (days?.length) parts.push(`BYDAY=${days.map((d) => `${d.nthOfPeriod ?? ""}${d.day.toUpperCase()}`).join(",")}`);
@@ -1168,11 +1222,19 @@ function rruleString(r: Record<string, unknown>, tz: string | null, allDay: bool
   return parts.join(";");
 }
 
-function dateLine(name: string, local: string, tz: string | null, allDay: boolean): string {
+/** An unknown TZID stored on `c`'s `propName`, null when it is a known zone, UTC or floating. */
+function customZone(c: Component | undefined, propName = "DTSTART"): string | null {
+  const line = c && prop(c, propName);
+  const tzid = line?.params.TZID?.[0];
+  return tzid && !zoneOf(line.params) ? tzid : null;
+}
+
+function dateLine(name: string, local: string, tz: string | null, allDay: boolean, customTz?: string | null): string {
   const compact = local.slice(0, 19).replace(/[-:]/g, "");
   if (allDay) return `${name};VALUE=DATE:${compact.slice(0, 8)}`;
   if (tz && isUtc(tz)) return `${name}:${compact}Z`;
-  return tz ? `${name};TZID=${tz}:${compact}` : `${name}:${compact}`;
+  const zone = tz ?? customTz;
+  return zone ? `${name};TZID=${quoteParam(zone)}:${compact}` : `${name}:${compact}`;
 }
 
 function addDuration(local: string, duration: string, tz: string | null, allDay: boolean): string {

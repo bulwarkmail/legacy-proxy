@@ -472,7 +472,7 @@ function entriesOf(prop: string, value: unknown): Array<[string, unknown]> | nul
 }
 
 /** JSON with the keys in order: the same for any two values that are deeply equal. */
-function sortedJson(v: unknown): string {
+export function sortedJson(v: unknown): string {
   return JSON.stringify(v, (_k, x: unknown) =>
     x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x,
   );
@@ -491,17 +491,28 @@ const STORED_PROPS = new Set([
   // About the card itself: written anew each time, or without a use here.
   "updated", "prodId", "created", "version",
 ]);
+// Managed map properties whose entries serializeVCard doesn't write a custom label for.
+const UNLABELLED_MAPS = new Set(["nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries"]);
 
 /** The properties of a card that serializeVCard has no way to write. */
 export function unstoredProps(card: Record<string, unknown>): string[] {
   return Object.entries(card)
     .filter(([prop, value]) => {
-      if (value == null || STORED_PROPS.has(prop)) return false;
+      if (value == null) return false;
+      if (UNLABELLED_MAPS.has(prop)) {
+        return typeof value === "object" && Object.values(value).some((e) => e && typeof e === "object" && (e as { label?: unknown }).label != null && (e as { label?: unknown }).label !== "");
+      }
+      if (STORED_PROPS.has(prop)) return false;
       if (!Object.hasOwn(EXTRAS, prop)) return typeof value !== "object" || Object.keys(value).length > 0;
       const entries = entriesOf(prop, value);
       return !entries || EXTRAS[prop]!.write(entries) === null;
     })
     .map(([prop]) => prop);
+}
+
+/** Apple Contacts marks company cards with X-ABShowAs:COMPANY instead of KIND:org. */
+function isAppleCompany(p: ParsedLine): boolean {
+  return p.name === "X-ABSHOWAS" && unescapeValue(p.value).trim().toUpperCase() === "COMPANY";
 }
 
 function toJsContact(props: ParsedLine[]): JsContact {
@@ -590,9 +601,9 @@ function toJsContact(props: ParsedLine[]): JsContact {
       }
       case "ORG": {
         const id = `o${++orgIdxByCount.i}`;
-        const parts = splitValue(p.value, ";").map(unescapeValue).filter(Boolean);
-        if (parts.length === 0) break;
-        const [name, ...units] = parts;
+        const [name = "", ...rest] = splitValue(p.value, ";").map(unescapeValue);
+        const units = rest.filter(Boolean);
+        if (!name && units.length === 0) break;
         c.organizations = c.organizations ?? {};
         c.organizations[id] = {
           ...(name ? { name } : {}),
@@ -714,7 +725,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
     const seed = (c.name?.full ?? "") + "|" + (c.emails ? Object.values(c.emails)[0]?.address ?? "" : "");
     c.uid = `urn:vcard:${hashString(seed)}`;
   }
-  c.kind = c.kind ?? "individual";
+  c.kind = c.kind ?? (props.some(isAppleCompany) ? "org" : "individual");
   return c;
 }
 
@@ -768,6 +779,8 @@ export interface SerializeOpts {
   preserveFrom?: string;
   /** Override REV (defaults to now). Tests pass a fixed value. */
   rev?: string;
+  /** Target vCard version when there is no stored card to preserve from. */
+  version?: "3.0" | "4.0";
 }
 
 interface Line {
@@ -943,7 +956,7 @@ const GROUP_LABEL = /^[^.;:]+\.X-AB(?:LABEL|ADR)[;:]/i;
  * removed entry that says the same: a client may use ids of its own.
  */
 export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
-  const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
+  const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1] ?? opts.version;
   const v3 = version === "3.0";
   const sameVersion = v3 || version === "4.0";
   const lines: string[] = ["BEGIN:VCARD", `VERSION:${v3 ? "3.0" : "4.0"}`, `PRODID:${escapeValue(PRODID)}`];
@@ -951,11 +964,23 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   const stored = opts.preserveFrom ? storedLines(opts.preserveFrom, v3) : [];
   const labelled = new Set(stored.map((s) => groupOf(s.raw).toLowerCase()));
   const byKey = new Map(stored.map((s) => [s.key, s]));
+  // FN shows the last variant; N shows the last one with any of the 5 standard name components.
+  const shown = stored.filter((s) => s.key === "N" && splitValue(parseLine(s.raw, true)!.value, ";").slice(0, 5).some(Boolean)).at(-1);
+  if (shown) byKey.set("N", shown);
   const managed = managedLines(c, v3);
   const present = new Set(managed.map((l) => l.key));
   const removed = lastFirst([...byKey.values()].filter((s) => !present.has(s.key)).map((s) => [s.text, s]));
+  if (sameVersion && !present.has("N")) {
+    for (const alt of stored) if (alt.key === "N" && alt !== shown) lines.push(alt.raw);
+  }
   for (const { key, text } of managed) {
     const own = byKey.get(key) ?? removed.get(text)?.pop();
+    if (own && sameVersion && (key === "FN" || key === "N")) {
+      const old = parseLine(own.raw, true)!;
+      const rewritten = own.text === text ? own.raw : own.raw.slice(0, own.raw.length - old.value.length) + text.slice(text.indexOf(":") + 1);
+      for (const s of stored) if (s.key === key) lines.push(s === own ? rewritten : s.raw);
+      continue;
+    }
     lines.push(own && sameVersion && own.text === text ? own.raw : (own ? groupOf(own.raw) : "") + text);
   }
 
@@ -981,6 +1006,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     const byId = new Map(all.map((a) => [a.id, a]));
     const added = lastFirst(all.filter((a) => !storedIds.has(a.id)).map((a) => [a.says, a.e]));
     for (const { raw, line } of old) {
+      if (!line && c.kind !== "org" && isAppleCompany(parseLine(raw, true)!)) continue;
       if (line?.entries.length) {
         labelled.add(groupOf(raw).toLowerCase());
         if (line.prop === "keywords" && !sameKeywords) continue;
@@ -991,6 +1017,13 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
           return entries.has(own.e) && own.says === saying(line.prop, o) ? own.e : undefined;
         });
         if (kept.some((e) => !e)) {
+          if (line.prop !== "keywords" && line.entries.length === 1) {
+            const item = byId.get(idOf(line.prop, line.entries[0]![0]));
+            if (item && entries.delete(item.e)) {
+              for (const l of EXTRAS[line.prop]!.write([item.e]) ?? []) lines.push(groupOf(raw) + lineText(l, v3));
+            }
+            continue;
+          }
           for (const [key] of line.entries) groups.set(idOf(line.prop, key), groupOf(raw));
           continue;
         }
@@ -1113,9 +1146,9 @@ function toVersion3({ name, params = {}, value }: OutLine): OutLine {
   const rest = { ...params, TYPE: types, PREF: first ? undefined : params["PREF"] };
   if (!Object.hasOwn(INLINE_PROPS, name) || !HAS_SCHEME.test(value)) return { name, params: rest, value };
   const comma = value.indexOf(",");
-  const mediaType = /^data:([^;,]*);base64$/i.exec(value.slice(0, Math.max(0, comma)))?.[1];
-  const data = value.slice(comma + 1);
-  if (mediaType === undefined || /[^A-Za-z0-9+/=]/.test(data)) return { name, params: { ...rest, VALUE: ["uri"] }, value };
+  const mediaType = /^data:([^;,]*)(?:;[^;,]*)*;base64$/i.exec(value.slice(0, Math.max(0, comma)))?.[1]?.trim();
+  const data = value.slice(comma + 1).replace(/[ \t\r\n]+/g, "");
+  if (mediaType === undefined || !data || /[^A-Za-z0-9+/=]/.test(data)) return { name, params: { ...rest, VALUE: ["uri"] }, value };
   return { name, params: { ENCODING: ["b"], ...rest, TYPE: [...fileType(name, mediaType), ...types] }, value: data };
 }
 

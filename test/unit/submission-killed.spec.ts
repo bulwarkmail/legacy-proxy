@@ -9,6 +9,7 @@ vi.mock("../../src/auth/storedLogin.js", async (importOriginal) => ({ ...(await 
 
 import type { ImapPool } from "../../src/imap/pool.js";
 import { emailSubmissionSet, finishSendingInTime } from "../../src/jmap/methods/submission.js";
+import { SIDE_RESPONSES } from "../../src/jmap/router.js";
 import { listMailboxes, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
 import { submit } from "../../src/smtp/submit.js";
 import { fakeFolders } from "./fake-folders.js";
@@ -50,6 +51,17 @@ const later = async (ms: number) => {
 const accepted = { accepted: ["b@x.test"], rejected: [], rejectedReplies: [], response: "250 ok" };
 
 describe("a proxy that ends while it sends", () => {
+  it("sends a conditional submission only once on overlapping and later retries", async () => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const ifInState = "sub-" + f.ctx.store.getState(f.account.id, "submission");
+    const [first, retry] = await Promise.allSettled([f.send({ ifInState }), f.send({ ifInState })]);
+    expect(first).toMatchObject({ status: "fulfilled", value: { notCreated: null } });
+    expect(retry).toMatchObject({ status: "rejected", reason: { type: "stateMismatch" } });
+    await expect(f.send({ ifInState })).rejects.toMatchObject({ type: "stateMismatch" });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("has written down what is left to do at each moment, and nothing afterwards", async () => {
     const f = setup();
     const patch = { mailboxIds: f.in("Sent"), "keywords/$draft": null };
@@ -145,8 +157,68 @@ describe("a proxy that ends while it sends", () => {
     expect((await f.send({ onSuccessDestroyEmail: ["#s"] })).notCreated).toHaveProperty("s");
   });
 
+  it("still reports an accepted mail when state bumps or folder count refreshes fail", async () => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const realBump = f.ctx.store.bumpState.bind(f.ctx.store);
+    const ifInState = "sub-" + f.ctx.store.getState(f.account.id, "submission");
+    let failDb = true;
+    f.ctx.store.bumpState = ((...a: Parameters<typeof realBump>) => {
+      if (failDb) throw new Error("database is locked");
+      return realBump(...a);
+    }) as typeof realBump;
+    f.ctx.client.status = async () => {
+      throw new Error("connection closed");
+    };
+
+    const res = await f.send({ ifInState, onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent") } } });
+    expect(res.created?.s?.emailId).toBe(f.draft);
+    expect(res.notCreated).toBeNull();
+    expect(f.where()).toEqual(["Sent"]);
+
+    // Once the database recovers, the deferred submission state bump runs so a stale retry is refused.
+    failDb = false;
+    await expect(f.send({ ifInState })).rejects.toMatchObject({ type: "stateMismatch" });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("stars a Gmail draft after sending and records the same action for recovery", async () => {
+    const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
+    const patch = { "keywords/$flagged": true };
+    let noted: unknown;
+    vi.mocked(submit).mockReset().mockImplementation(async () => {
+      noted = f.sending();
+      return accepted as never;
+    });
+    const res = await f.send({ onSuccessUpdateEmail: { "#s": patch } });
+    expect(res.notCreated).toBeNull();
+    expect(noted).toEqual([[false, patch]]);
+    expect(f.folders.Drafts!.messages[0]?.flags.has("\\Flagged")).toBe(true);
+  });
+
+  it("refuses a change Gmail cannot make to the automatically filed copy before sending", async () => {
+    const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const res = await f.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent"), "keywords/$flagged": true } } });
+    expect(res.notCreated?.s).toBeDefined();
+    expect(submit).not.toHaveBeenCalled();
+    expect(f.where()).toEqual(["Drafts"]);
+  });
+
+  it.each(["HOLDFOR", "holdUntil"])("does not send a delayed message immediately (%s)", async (parameter) => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const envelope = { mailFrom: { email: "u@x.test", parameters: { [parameter]: "3600" } }, rcptTo: [{ email: "b@x.test" }] };
+    const res = await f.send({ create: { s: { emailId: f.draft, envelope } } });
+    expect(res.notCreated?.s).toMatchObject({ type: "invalidProperties", properties: ["envelope"] });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it("deletes the draft on Gmail, which files the sent mail itself", async () => {
     const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
     let noted: unknown;
     vi.mocked(submit).mockReset().mockImplementation(async () => {
       noted = f.sending();
@@ -181,5 +253,60 @@ describe("a proxy that ends while it sends", () => {
     store.putSending(f.account.id, f.draft, true, { mailboxIds: f.in("Sent") }, Date.now() - 8 * 24 * 3_600_000);
     await f.start();
     expect([f.where(), f.sending().length]).toEqual([["Drafts"], 0]);
+  });
+
+  it("reports serverPartialFail when filing to Sent fails after copying without MOVE or losing the connection", async () => {
+    // Without MOVE: COPY to Sent succeeded and DELETE of Drafts was refused.
+    const f1 = setup("generic", ["UIDPLUS"]);
+    f1.server.refuseDelete = true;
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const res1 = await f1.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f1.in("Sent") } } });
+    expect(res1.created?.s?.emailId).toBe(f1.draft);
+    expect(f1.folders.Sent!.messages).toHaveLength(1);
+    const side1 = (res1 as unknown as { [SIDE_RESPONSES]?: [string, Record<string, unknown>, string][] })[SIDE_RESPONSES];
+    expect(side1?.[0]?.[1]?.notUpdated).toMatchObject({ [f1.draft]: { type: "serverPartialFail" } });
+
+    // With MOVE: connection drops mid-MOVE.
+    const f2 = setup("generic", ["MOVE", "UIDPLUS"]);
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    f2.ctx.client.messageMove = async () => {
+      Object.assign(f2.ctx.client, { usable: false });
+      return false;
+    };
+    const res2 = await f2.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f2.in("Sent") } } });
+    expect(res2.created?.s?.emailId).toBe(f2.draft);
+    const side2 = (res2 as unknown as { [SIDE_RESPONSES]?: [string, Record<string, unknown>, string][] })[SIDE_RESPONSES];
+    expect(side2?.[0]?.[1]?.notUpdated).toMatchObject({
+      [f2.draft]: { type: "serverPartialFail", description: expect.stringContaining("connection") },
+    });
+  });
+
+  it("retries recovery on a server without MOVE when filing fails before copying or only deletes", async () => {
+    // Case 1: transient SELECT error before COPY runs on a move to Sent.
+    const f1 = setup("generic", ["UIDPLUS"]);
+    f1.ctx.store.putSending(f1.account.id, f1.draft, true, { mailboxIds: f1.in("Sent") });
+    const origLock = f1.ctx.client.getMailboxLock.bind(f1.ctx.client);
+    let failLock = true;
+    f1.ctx.client.getMailboxLock = (async (...args: Parameters<typeof origLock>) => {
+      if (failLock) {
+        failLock = false;
+        throw new Error("temporary mailbox lock failure");
+      }
+      return origLock(...args);
+    }) as typeof origLock;
+    await f1.start();
+    expect(f1.sending()).toHaveLength(1);
+    await later(10_000);
+    expect([f1.where(), f1.sending().length]).toEqual([["Sent"], 0]);
+
+    // Case 2: onSuccessDestroyEmail ({ mailboxIds: {} }) never copies, so a refused delete retries.
+    const f2 = setup("generic", ["UIDPLUS"]);
+    f2.ctx.store.putSending(f2.account.id, f2.draft, true, { mailboxIds: {} });
+    f2.server.refuseDelete = true;
+    await f2.start();
+    expect(f2.sending()).toHaveLength(1);
+    f2.server.refuseDelete = false;
+    await later(10_000);
+    expect([f2.where(), f2.sending().length]).toEqual([[], 0]);
   });
 });

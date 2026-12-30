@@ -97,6 +97,30 @@ describe("body part selection (RFC 8621 §4.1.4)", () => {
     expect(sel.htmlBody).toEqual([]);
     expect(sel.attachments.map((p) => [p.partId, p.blobId, p.subParts])).toEqual([["2", "blob:2", null]]);
   });
+
+  it("numbers children of a root multipart from 1 when part ids are omitted", () => {
+    const parsed = structureToBodyParts(
+      {
+        type: "multipart/mixed",
+        childNodes: [
+          {
+            type: "multipart/alternative",
+            childNodes: [
+              { type: "text/plain", size: 10 },
+              { type: "text/html", size: 20 },
+            ],
+          },
+          { type: "application/pdf", size: 30 },
+        ],
+      },
+      (p) => (p ? `blob:${p}` : null),
+    );
+    const sel = selectBodies(parsed);
+    expect(parsed.partId).toBeNull();
+    expect(sel.textBody.map((p) => p.partId)).toEqual(["1.1"]);
+    expect(sel.htmlBody.map((p) => p.partId)).toEqual(["1.2"]);
+    expect(sel.attachments.map((p) => [p.partId, p.blobId])).toEqual([["2", "blob:2"]]);
+  });
 });
 
 describe("part size after transfer decoding (RFC 8621 §4.1.4)", () => {

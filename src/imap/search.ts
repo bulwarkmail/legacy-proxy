@@ -20,6 +20,9 @@ export interface FilterCondition {
   after?: string;
   minSize?: number;
   maxSize?: number;
+  allInThreadHaveKeyword?: string;
+  someInThreadHaveKeyword?: string;
+  noneInThreadHaveKeyword?: string;
   hasKeyword?: string;
   notKeyword?: string;
   hasAttachment?: boolean;
@@ -48,8 +51,37 @@ export interface CompileOpts {
   dialect?: "gmail" | "generic";
 }
 
+const DAY_MS = 86_400_000;
+const DATE_PAD_MS = 2 * DAY_MS;
+const MIN_IMAP_DATE_MS = Date.parse("1900-01-01T00:00:00Z");
+const MAX_IMAP_DATE_MS = Date.parse("9999-12-31T23:59:59Z");
+
+function checkedDate(value: unknown, property: string): number {
+  if (typeof value !== "string") throw invalidArguments(`${property} must be a UTCDate string`);
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw invalidArguments(`${property} is not a valid date`);
+  return ms;
+}
+
+function needsLocal(f: Filter, opts: CompileOpts): boolean {
+  if ("operator" in f) return f.conditions.some((c) => needsLocal(c, opts));
+  return (
+    (opts.dialect !== "gmail" && f.hasAttachment != null) ||
+    f.allInThreadHaveKeyword != null ||
+    f.someInThreadHaveKeyword != null ||
+    f.noneInThreadHaveKeyword != null ||
+    f.inMailbox != null ||
+    f.inMailboxOtherThan != null ||
+    f.before != null ||
+    f.after != null
+  );
+}
+
 export function compileFilter(filter: Filter, opts: CompileOpts = {}): ImapSearch {
   if ("operator" in filter) {
+    if (filter.operator !== "AND" && needsLocal(filter, opts)) {
+      throw new UnsupportedFilter("Cannot apply attachment, mailbox, or thread conditions inside OR or NOT");
+    }
     if (filter.operator === "AND") {
       return mergeAnd(filter.conditions.map((c) => compileFilter(c, opts)));
     }
@@ -100,8 +132,17 @@ function mergeAnd(parts: ImapSearch[]): ImapSearch {
 function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
   const out: ImapSearch = {};
   const gmail = opts.dialect === "gmail";
-  if (c.before) out.before = new Date(c.before);
-  if (c.after) out.since = new Date(c.after);
+  // IMAP BEFORE/SINCE compare calendar dates without time-of-day or timezone.
+  // Pad the IMAP pre-filter by two days so no timezone offset drops a match,
+  // and let Email/query apply the exact UTCDate comparison on INTERNALDATE.
+  if (c.before != null) {
+    const ms = checkedDate(c.before, "before");
+    if (ms + DATE_PAD_MS <= MAX_IMAP_DATE_MS) out.before = new Date(ms + DATE_PAD_MS);
+  }
+  if (c.after != null) {
+    const ms = checkedDate(c.after, "after");
+    if (ms - DATE_PAD_MS >= MIN_IMAP_DATE_MS) out.since = new Date(ms - DATE_PAD_MS);
+  }
   if (c.minSize != null) {
     // LARGER 0 and below hold for every message, and imapflow leaves out a 0.
     const minSize = checkedSize(c.minSize, "minSize");

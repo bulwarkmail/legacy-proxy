@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { simpleParser } from "mailparser";
 import MimeNode from "nodemailer/lib/mime-node/index.js";
 import { buildRfc822, headerProperties, headerValues, MissingBlobError, parseAddressList } from "../../src/mapping/buildMime.js";
+import { emailSet } from "../../src/jmap/methods/email.js";
 import type { JmapError } from "../../src/jmap/errors.js";
+import { fakeFolders } from "./fake-folders.js";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 const blobs: Record<string, { body: Buffer; ctype: string }> = {
@@ -33,6 +35,52 @@ describe("buildRfc822 attachments (RFC 8621 §4.6)", () => {
     const mail = await simpleParser(mime);
     expect(mail.attachments.map((a) => a.filename)).toEqual([arrives]);
     expect(mail.bcc).toBeUndefined();
+  });
+
+  it("keeps a body from a blob and an attachment from bodyValues", async () => {
+    const mime = await buildRfc822({
+      textBody: [{ blobId: "Ubody" }],
+      attachments: [{ partId: "notes", name: "notes.txt", type: "text/plain" }],
+      bodyValues: { notes: { value: "keep this" } },
+    }, "example.org", () => ({ body: Buffer.from("body text"), ctype: "text/plain" }));
+    const mail = await simpleParser(mime);
+    expect(mail.text?.trim()).toBe("body text");
+    expect(mail.attachments[0]?.content.toString()).toBe("keep this");
+  });
+
+  it("preloads textBody and htmlBody blobs in Email/set create", async () => {
+    const f = fakeFolders(["Drafts"]);
+    let stored = Buffer.alloc(0);
+    const append = f.ctx.client.append.bind(f.ctx.client);
+    f.ctx.client.append = async (dest, raw, ...rest) => {
+      stored = raw as Buffer;
+      return append(dest, raw, ...rest);
+    };
+    f.ctx.store.putUpload({ id: "Utxt", accountId: f.ctx.account.id, ctype: "text/plain", body: Buffer.from("plain blob") });
+    f.ctx.store.putUpload({ id: "Uhtm", accountId: f.ctx.account.id, ctype: "text/html", body: Buffer.from("<p>html blob</p>") });
+    const res = await emailSet({
+      accountId: f.accountId,
+      create: {
+        d: {
+          mailboxIds: f.in("Drafts"),
+          textBody: [{ blobId: "Utxt" }],
+          htmlBody: [{ blobId: "Uhtm" }],
+          attachments: [{ partId: "notes", name: "notes.txt", type: "text/plain" }],
+          bodyValues: { notes: { value: "keep this" } },
+        },
+      },
+    }, f.ctx);
+    expect(res.notCreated).toBeNull();
+    const mail = await simpleParser(stored);
+    expect(mail.text?.trim()).toBe("plain blob");
+    expect(mail.html).toContain("<p>html blob</p>");
+    expect(mail.attachments[0]?.content.toString()).toBe("keep this");
+  });
+
+  it("refuses an unresolved body part", async () => {
+    await expect(buildRfc822({ htmlBody: [{ blobId: "gone" }] }, "example.org")).rejects.toBeInstanceOf(MissingBlobError);
+    await expect(buildRfc822({ textBody: [{ partId: "gone" }] }, "example.org")).rejects.toMatchObject({ type: "invalidProperties" });
+    await expect(buildRfc822({ attachments: [{ name: "empty.txt", type: "text/plain" }] }, "example.org")).rejects.toMatchObject({ type: "invalidProperties" });
   });
 
   it("puts inline images in multipart/related and files in multipart/mixed", async () => {

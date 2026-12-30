@@ -390,3 +390,15 @@ describe("a series", () => {
     });
   });
 });
+
+it("uses the time of a repeated acceptance to reject a delayed decline", async () => {
+  keep("m1", calendar(null, meeting()));
+  await answer({ stamp: "20261202T090000Z" });
+  const first = stored("m1");
+  const latest = { stamp: "20261202T110000Z" };
+  await answer(latest, { onlyCheck: true });
+  expect(stored("m1")).toBe(first);
+  await answer(latest);
+  expect(await outcome({ status: "DECLINED", stamp: "20261202T100000Z" })).toBe("olderAnswer");
+  expect(statuses()[0]).toBe("accepted");
+});
