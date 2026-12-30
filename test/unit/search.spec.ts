@@ -53,6 +53,14 @@ describe("Email/query filter compiler", () => {
     expect(() => compileFilter({ someInThreadHaveKeyword: "$flagged" })).toThrow(UnsupportedFilter);
     expect(() => compileFilter({ allInThreadHaveKeyword: "$seen" })).toThrow(UnsupportedFilter);
   });
+  it("pads IMAP date bounds by two days and rejects before/after inside OR or NOT", () => {
+    const compiled = compileFilter({ after: "2026-12-01T10:00:00Z", before: "2026-12-01T13:00:00Z" });
+    expect((compiled.since as Date).toISOString()).toBe("2026-11-29T10:00:00.000Z");
+    expect((compiled.before as Date).toISOString()).toBe("2026-12-03T13:00:00.000Z");
+    expect(() => compileFilter({ operator: "OR", conditions: [{ before: "2026-12-01T13:00:00Z" }, { subject: "a" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator: "NOT", conditions: [{ after: "2026-12-01T10:00:00Z" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ before: "not-a-date" })).toThrow(expect.objectContaining({ type: "invalidArguments" }));
+  });
   it("compiles OR", () => {
     const r = compileFilter({
       operator: "OR",

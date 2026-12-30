@@ -316,6 +316,27 @@ function findNoneInThreadHaveKeyword(filter: Filter): string | null {
   return (filter as { noneInThreadHaveKeyword?: string }).noneInThreadHaveKeyword ?? null;
 }
 
+function findDateBounds(filter: Filter): { after: number | null; before: number | null } {
+  let after: number | null = null;
+  let before: number | null = null;
+  const walk = (f: Filter): void => {
+    if ("operator" in f) {
+      if (f.operator === "AND") for (const c of f.conditions) walk(c);
+      return;
+    }
+    if (f.after != null) {
+      const ms = Date.parse(f.after);
+      if (Number.isFinite(ms)) after = after === null ? ms : Math.max(after, ms);
+    }
+    if (f.before != null) {
+      const ms = Date.parse(f.before);
+      if (Number.isFinite(ms)) before = before === null ? ms : Math.min(before, ms);
+    }
+  };
+  walk(filter);
+  return { after, before };
+}
+
 // Top-level inMailboxOtherThan; only AND trees recurse. RFC 8621 §4.4.4 lets a
 // client say "anywhere except in these folders" — which only makes sense in the
 // account-wide path, since the single-mailbox path already pins one folder.
@@ -429,6 +450,11 @@ export async function emailQuery(
     : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
 
   let orderedIds: IdList = full.ids;
+
+  const { after, before } = findDateBounds(filter);
+  if (after !== null || before !== null) {
+    orderedIds = await postFilterByReceivedAt(ctx, orderedIds.slice(), after, before);
+  }
 
   const wantsHasAttachment = findHasAttachment(filter);
   // Gmail text search already compiles hasAttachment into X-GM-RAW. Fetching
@@ -636,6 +662,84 @@ async function fetchSortMetadata(
 
 function pickFirstAddr(addrs: { address?: string }[] | undefined): string | undefined {
   return addrs?.[0]?.address ?? undefined;
+}
+
+// Post-filter emailIds by exact INTERNALDATE (RFC 8621 §4.4.1: `after` is
+// inclusive, `before` is exclusive). Uses cached timestamps when exact (> 1;
+// 0 is unknown and 1 is dateOrder's pre-1970 clamp) and fetches only the rest.
+async function postFilterByReceivedAt(
+  ctx: MailCtx,
+  ids: string[],
+  after: number | null,
+  before: number | null,
+): Promise<string[]> {
+  if (ids.length === 0) return ids;
+  if (after !== null && before !== null && after >= before) return [];
+  const matches = (ms: number) => (after === null || ms >= after) && (before === null || ms < before);
+  const groups = new Map<number, string[]>();
+  for (const id of ids) {
+    let parts;
+    try { parts = decodeEmailId(id); } catch { continue; }
+    if (parts.accountIdx !== ctx.account.id) continue;
+    const arr = groups.get(parts.mailboxIdx) ?? [];
+    arr.push(id);
+    groups.set(parts.mailboxIdx, arr);
+  }
+  const keep = new Set<string>();
+  for (const [mailboxIdx, gids] of groups) {
+    const row = ctx.store
+      .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
+      .get(mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
+    if (!row) continue;
+    const uidByEid = new Map<number, string>();
+    let uidvalidity = 0;
+    for (const id of gids) {
+      try {
+        const parts = decodeEmailId(id);
+        uidByEid.set(parts.uid, id);
+        uidvalidity = parts.uidvalidity;
+      } catch { /* skip */ }
+    }
+    if (uidByEid.size === 0) continue;
+
+    const cachedRows = ctx.store.getEmailCacheRows(
+      ctx.account.id, mailboxIdx, uidvalidity, [...uidByEid.keys()],
+    );
+    const missingUids: number[] = [];
+    for (const [uid, eid] of uidByEid) {
+      const cached = cachedRows.get(uid);
+      if (cached && cached.internaldate > 1) {
+        if (matches(cached.internaldate)) keep.add(eid);
+        continue;
+      }
+      missingUids.push(uid);
+    }
+    if (missingUids.length === 0) continue;
+    await readFolder(
+      ctx,
+      row.name,
+      async (client) => {
+        const upserts: EmailCacheUpsert[] = [];
+        for await (const msg of fetchByUid(client, missingUids, { uid: true, internalDate: true })) {
+          const uid = Number(msg.uid);
+          const eid = uidByEid.get(uid);
+          const ms = dateMs(msg.internalDate);
+          if (!eid || ms === null) continue;
+          if (matches(ms)) keep.add(eid);
+          upserts.push({
+            accountId: ctx.account.id,
+            mailboxId: mailboxIdx,
+            uidvalidity,
+            uid,
+            internaldate: Math.max(1, ms),
+          });
+        }
+        ctx.store.upsertEmailCacheRows(upserts);
+      },
+      ctx.client,
+    );
+  }
+  return ids.filter((id) => keep.has(id));
 }
 
 // Post-filter emailIds by their bodyStructure-derived hasAttachment flag.
