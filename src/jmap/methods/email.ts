@@ -4,7 +4,7 @@ import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
 import { buildPreview, dateMs, fetchEmailsBatch, isoDate, THREAD_HEADER_FIELDS, type JmapEmail } from "../../imap/fetcher.js";
-import { isFolderOf, withMailbox } from "../../imap/client.js";
+import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
@@ -1735,7 +1735,7 @@ async function applyEmailUpdatesBatched(
       // the delete was refused the copies are there, and a retry would add more.
       // A connection lost during a move leaves open whether it was done.
       const lost = ctx.client.usable === false;
-      const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
+      const copied = destMbox !== null && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
       if (forAll || copied || flagsWritten || ops.length === 1) {
         for (const op of ops) failed(op, err, copied);
         if (copied) {
@@ -1865,7 +1865,7 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx, wrote?: () =
       if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving, wrote);
     }
     if (destMbox) {
-      if (!ctx.client.capabilities.has("UIDPLUS")) {
+      if (!hasImapCapability(ctx.client, "UIDPLUS")) {
         trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
       }
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
@@ -2066,7 +2066,7 @@ interface CreatedEmailResult {
  * UIDPLUS, so only messages arriving after this fence are inspected.
  */
 async function beforeStore(ctx: MailCtx, folder: MailboxLookup) {
-  if (ctx.client.capabilities?.has("UIDPLUS")) return null;
+  if (hasImapCapability(ctx.client, "UIDPLUS")) return null;
   const s = await ctx.client.status(folder.name, { uidNext: true, uidValidity: true }).catch(() => null);
   if (!s || !s.uidNext || !s.uidValidity) return null;
   return { first: s.uidNext, validity: Number(s.uidValidity) };

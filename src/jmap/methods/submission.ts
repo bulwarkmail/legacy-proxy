@@ -5,7 +5,7 @@ import type { AccountRow, Store } from "../../state/store.js";
 import type { AppConfig } from "../../util/config.js";
 import { decodeEmailId } from "../../mapping/ids.js";
 import { currentEmailId } from "../movedEmails.js";
-import { isFolderOf, withMailbox } from "../../imap/client.js";
+import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js";
 import { storedLogin } from "../../auth/storedLogin.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { checkEnvelope, envelopeAddress, refuseMailFrom, refuseRecipients, submit, type SubmitResult } from "../../smtp/submit.js";
@@ -423,7 +423,7 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
     try {
       await pool.withConnection(account, "interactive", async (client) => {
         // Without MOVE a move is a copy and then a delete: each try after a refused delete would add a copy.
-        mayCopy = !client.capabilities.has("MOVE");
+        mayCopy = !hasImapCapability(client, "MOVE");
         const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store });
         await refreshMailboxCounts(client, account, store, touched);
       });

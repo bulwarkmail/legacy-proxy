@@ -97,3 +97,38 @@ it("keeps the connection-lost warning when flags changed before a dropped move",
     description: expect.stringContaining("connection"),
   });
 });
+
+it("treats MOVE and UIDPLUS as present on an IMAP4rev2 session", async () => {
+  const f = fakeFolders(["INBOX", "Archive"], ["IMAP4rev2"]);
+  Object.assign(f.ctx.client, { enabled: new Set(["IMAP4REV2"]) });
+  const [first, second] = [f.add("INBOX"), f.add("INBOX")];
+  const move = f.ctx.client.messageMove.bind(f.ctx.client);
+  let statusCalls = 0;
+  const origStatus = f.ctx.client.status.bind(f.ctx.client);
+  f.ctx.client.status = (async (...args: Parameters<typeof origStatus>) => {
+    statusCalls++;
+    return origStatus(...args);
+  }) as typeof origStatus;
+  f.ctx.client.messageMove = async (range, dest, options) => {
+    const uids = range as number[];
+    // Fail the batch atomically, succeed per-message: only attempted when MOVE is recognized.
+    if (uids.length > 1) return false;
+    return move(range, dest, options);
+  };
+
+  const res = await emailSet(
+    {
+      accountId: f.accountId,
+      update: {
+        [first]: { mailboxIds: f.in("Archive") },
+        [second]: { mailboxIds: f.in("Archive") },
+      },
+    },
+    f.ctx,
+  );
+  expect(res.updated).toEqual({ [first]: null, [second]: null });
+  expect(res.notUpdated).toBeNull();
+  // UIDPLUS is folded into IMAP4rev2, so runUpdate does not run traceBeforeMove STATUS.
+  // refreshMailboxCounts still calls STATUS on INBOX and Archive (2 calls), not a 3rd pre-move STATUS.
+  expect(statusCalls).toBe(2);
+});
