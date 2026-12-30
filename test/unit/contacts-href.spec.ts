@@ -306,3 +306,17 @@ describe("the CardDAV client stays on the configured origin", () => {
     expect(JSON.stringify(res)).not.toContain("Upstream Reason Phrase");
   });
 });
+
+it("returns the requested card id when multiget encodes the href differently", async () => {
+  const requested = id(BOOK, `${BOOK}a@b.vcf`);
+  stubFetch((method, url, body) =>
+    method === "REPORT"
+      ? ms(ok(`${DAV_ORIGIN}${BOOK}a%40b.vcf`, `<D:getetag>"e1"</D:getetag><C:address-data>${VCARD}</C:address-data>`))
+      : dav(method, url, body),
+  );
+  const get = () => contactCardGet({ accountId: "7", ids: [requested] }, ctx);
+  for (const result of await Promise.all([get(), get()])) {
+    expect(result.list.map((c) => c.id)).toEqual([requested]);
+    expect(result.notFound).toEqual([]);
+  }
+});

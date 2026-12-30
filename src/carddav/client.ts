@@ -588,14 +588,30 @@ export class CardDavClient {
       const half = hrefsToFetch.length >> 1;
       return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];
     }
-    const responses = splitResponses(xml);
-    for (const r of responses) {
-      const href = extractHref(r);
+    // A server can encode a segment differently or answer with an absolute
+    // URL. The cache and readers waiting on this batch use the requested href.
+    const key = (path: string) => JSON.stringify(path.split("/").map(decodeSegment));
+    const requested = new Map<string, Set<string>>();
+    for (const href of hrefsToFetch) {
+      const path = this.localPath(href);
+      if (!path) continue;
+      const id = key(path);
+      requested.set(id, (requested.get(id) ?? new Set()).add(href));
+    }
+    for (const r of splitResponses(xml)) {
+      const raw = extractHref(r);
+      const path = raw && this.localPath(raw);
+      if (!path) continue;
+      const id = key(path);
+      const hrefs = requested.get(id);
       const data = textOf(r, "address-data");
-      if (!href || !data) continue;
+      if (!hrefs || !data) continue;
+      requested.delete(id);
       const etag = textOf(r, "getetag");
-      if (etag) rememberVCard(this.vcardKey(href, etag), data);
-      out.push({ href, etag, data });
+      for (const href of hrefs) {
+        if (etag) rememberVCard(this.vcardKey(href, etag), data);
+        out.push({ href, etag, data });
+      }
     }
     return out;
   }
