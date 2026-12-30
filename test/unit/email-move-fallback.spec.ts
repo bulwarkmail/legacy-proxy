@@ -15,6 +15,7 @@ it.each([1, 2])("copies %i messages once when the delete is refused, and lets cl
     f.ctx,
   );
   expect(Object.keys(res.notUpdated ?? {}).sort()).toEqual([...ids].sort());
+  expect(res.notUpdated?.[ids[0]!]?.type).toBe("serverPartialFail");
   expect(f.folders.Archive!.messages).toHaveLength(count);
   expect(res.newState).not.toBe(res.oldState);
 });
@@ -32,7 +33,7 @@ it("lets clients look again when the connection was lost during a move, and does
     { accountId: f.accountId, update: Object.fromEntries(ids.map((id) => [id, { mailboxIds: f.in("Archive") }])) },
     f.ctx,
   );
-  expect(res.notUpdated?.[ids[0]!]).toMatchObject({ type: "serverFail", description: expect.stringContaining("connection") });
+  expect(res.notUpdated?.[ids[0]!]).toMatchObject({ type: "serverPartialFail", description: expect.stringContaining("connection") });
   expect(res.newState).not.toBe(res.oldState);
   expect(moves).toBe(1);
 });
@@ -203,4 +204,42 @@ it("splits oversized non-contiguous delete batches into bounded IMAP UID sets", 
     expect(typeof r).toBe("string");
     expect((r as string).length).toBeLessThanOrEqual(4000);
   }
+});
+
+it("reports serverPartialFail and advances state when the connection drops during a flag edit or empty-mailbox delete", async () => {
+  // Flag edit drops mid-STORE after the server may have applied the change.
+  const f1 = fakeFolders(["INBOX"]);
+  const id1 = f1.add("INBOX");
+  const before1 = (await emailSet({ accountId: f1.accountId, update: {} }, f1.ctx)).newState;
+  f1.ctx.client.messageFlagsAdd = async () => {
+    f1.folders.INBOX!.messages[0]!.flags.add("\\Seen");
+    Object.assign(f1.ctx.client, { usable: false });
+    return false;
+  };
+  const res1 = await emailSet({ accountId: f1.accountId, update: { [id1]: { "keywords/$seen": true } } }, f1.ctx);
+  expect(res1.notUpdated?.[id1]).toMatchObject({ type: "serverPartialFail", description: expect.stringContaining("connection") });
+  expect(res1.newState).not.toBe(before1);
+  await expect(emailChanges({ accountId: f1.accountId, sinceState: before1 }, f1.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+
+  // Delete via mailboxIds: {} drops mid-EXPUNGE: must advance state and clear cache.
+  const f2 = fakeFolders(["INBOX"]);
+  const id2 = f2.add("INBOX");
+  const mboxId = (f2.ctx.store.prep("SELECT id FROM mailbox WHERE name = 'INBOX'").get() as { id: number }).id;
+  f2.ctx.store.upsertEmailCacheRows([
+    { accountId: f2.ctx.account.id, mailboxId: mboxId, uidvalidity: 100, uid: 1, internaldate: 1000, size: 10 },
+  ]);
+  const before2 = (await emailSet({ accountId: f2.accountId, update: {} }, f2.ctx)).newState;
+  f2.ctx.client.messageDelete = async () => {
+    Object.assign(f2.ctx.client, { usable: false });
+    return false;
+  };
+  const res2 = await emailSet({ accountId: f2.accountId, update: { [id2]: { mailboxIds: {} } } }, f2.ctx);
+  expect(res2.notUpdated?.[id2]).toMatchObject({ type: "serverPartialFail", description: expect.stringContaining("connection") });
+  expect(res2.newState).not.toBe(before2);
+  expect(f2.ctx.store.getEmailCacheRows(f2.ctx.account.id, mboxId, 100, [1]).size).toBe(0);
+  await expect(emailChanges({ accountId: f2.accountId, sinceState: before2 }, f2.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
 });

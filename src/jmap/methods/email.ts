@@ -1665,7 +1665,15 @@ async function applyEmailUpdatesBatched(
         if (newMailboxIds.length === 0) {
           // Empty mailboxIds = removed from all mailboxes ⇒ destroy. Rare;
           // apply individually.
-          await applyEmailDestroy(id, ctx);
+          try {
+            await applyEmailDestroy(id, ctx);
+          } catch (e) {
+            if (e instanceof JmapError && e.type === "serverPartialFail") {
+              out.touchedMailboxes.add(srcMbox.id);
+              out.changes.incomplete = true;
+            }
+            throw e;
+          }
           out.updated[id] = null;
           out.changes.destroyed.push(currentId);
           out.touchedMailboxes.add(srcMbox.id);
@@ -1719,7 +1727,7 @@ async function applyEmailUpdatesBatched(
       onMove: () => { moveAttempted = true; },
     };
     const failed = (op: UpdateOp, err: unknown, copied = false) => {
-      if (flagsWritten) {
+      if (flagsWritten || copied) {
         out.touchedMailboxes.add(op.srcMbox.id);
         if (op.destMbox) out.touchedMailboxes.add(op.destMbox.id);
         out.changes.incomplete = true;
@@ -1758,7 +1766,12 @@ async function applyEmailUpdatesBatched(
       }
       // The batched command failed as a unit — retry each id individually so
       // per-id success/error reporting stays exact.
+      let connectionLost: JmapError | null = null;
       for (const op of ops) {
+        if (connectionLost !== null) {
+          out.notUpdated[op.id] = toSetError(connectionLost);
+          continue;
+        }
         flagsWritten = false;
         moveAttempted = false;
         try {
@@ -1770,7 +1783,17 @@ async function applyEmailUpdatesBatched(
           }
           done(op, result);
         } catch (e) {
-          failed(op, e, destMbox !== null && moveAttempted && ctx.client.usable === false);
+          const opPartial = e instanceof JmapError && e.type === "serverPartialFail";
+          const opCopied = destMbox !== null && moveAttempted && ctx.client.usable === false;
+          failed(op, e, opCopied);
+          if (opPartial) {
+            out.touchedMailboxes.add(srcMbox.id);
+            if (destMbox) out.touchedMailboxes.add(destMbox.id);
+            out.changes.incomplete = true;
+          }
+          if (ctx.client.usable === false) {
+            connectionLost = new JmapError("serverFail", "the connection to the mail server was lost");
+          }
         }
       }
     }
@@ -1858,6 +1881,12 @@ async function storeFlags(
       continue;
     }
     if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+    if (client.usable === false) {
+      throw new JmapError(
+        "serverPartialFail",
+        "the connection to the mail server was lost while changing flags; refresh the folder",
+      );
+    }
     throw new JmapError("serverFail", "the mail server refused to change the message's flags");
   }
 }
@@ -2381,11 +2410,18 @@ async function applyEmailDestroy(
   const parts = locateEmail(id, ctx);
   const mbox = lookupMailboxByIdx(ctx.store, ctx.account.id, parts.mailboxIdx);
   if (!mbox) throw notFound();
-  await withMailbox(ctx.client, mbox.name, async () => {
-    if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
-    await deleteMessages(ctx.client, [parts.uid]);
-    noteOwnRemoval(ctx.account.id, mbox.name);
-  });
+  try {
+    await withMailbox(ctx.client, mbox.name, async () => {
+      if (!isFolderOf(ctx.client, parts.uidvalidity)) throw notFound();
+      await deleteMessages(ctx.client, [parts.uid]);
+      noteOwnRemoval(ctx.account.id, mbox.name);
+    });
+  } catch (e) {
+    if (ctx.client.usable === false || (e instanceof JmapError && e.type === "serverPartialFail")) {
+      ctx.store.deleteEmailCacheUids(ctx.account.id, mbox.id, [parts.uid]);
+    }
+    throw e;
+  }
   ctx.store.deleteEmailCacheUids(ctx.account.id, mbox.id, [parts.uid]);
   return mbox.id;
 }
