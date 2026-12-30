@@ -926,3 +926,19 @@ it("does not exclude a server-scheduled occurrence when sending a client-schedul
   expect(ics).toContain("SUMMARY:Renamed");
   expect(ics).not.toContain("EXDATE");
 });
+
+it("tells a guest on one date when an inherited series field changes", async () => {
+  const day = "2027-01-11T10:00:00";
+  await create(meeting([BEN], {
+    recurrenceRule: { frequency: "weekly", count: 5 },
+    locations: { l: { name: "First" } },
+    recurrenceOverrides: { [day]: withGuests([BEN, CARA]) },
+  }));
+  mails.length = 0;
+  await update({ locations: { l: { name: "Second" } } });
+  const forCara = mails.filter((m) => m.to.includes(CARA));
+  expect(forCara).toHaveLength(1);
+  const { ics } = await read(forCara[0]!);
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("LOCATION:Second");
+});

@@ -208,16 +208,20 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const asked: string[] = [];
   const cancelled: string[] = [];
   const changedDays = new Set<string>();
+  // A guest on one day only also needs changes to details inherited from the series.
+  const inherited = new Set(was && is ? ALL_TOLD.filter((k) => k !== "start" && k !== "duration" && told(was, k) !== told(is, k)) : []);
   for (const key of new Set([...Object.keys(wasDays), ...Object.keys(isDays)])) {
     const a = wasDays[key];
     const b = isDays[key];
     if (was && is) {
-      const patched = ALL_TOLD.filter((k) => (a && k in a) || (b && k in b));
+      const ownGuests = a?.participants || b?.participants;
+      const patched = ALL_TOLD.filter((k) => (a && k in a) || (b && k in b) || (ownGuests && k === "duration"));
       const read = (ev: JsEvent, o: Record<string, unknown> | undefined, k: string) =>
         k === "duration"
           ? String(length({ ...ev, ...o }, o?.start ?? key))
           : o && k in o ? told(o, k) : k === "start" ? JSON.stringify(key) : told(ev, k);
-      if (!isGone(a) && !isGone(b) && patched.some((k) => read(was, a, k) !== read(is, b, k))) changedDays.add(key);
+      const follows = ownGuests && [...inherited].some((k) => !(a && k in a) && !(b && k in b));
+      if (!isGone(a) && !isGone(b) && (follows || patched.some((k) => read(was, a, k) !== read(is, b, k)))) changedDays.add(key);
     }
     if ((a && a.participants) || (b && b.participants)) {
       const sets = {
