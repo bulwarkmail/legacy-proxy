@@ -306,19 +306,27 @@ function findHasAttachment(filter: Filter): boolean | null {
   return (filter as { hasAttachment?: boolean }).hasAttachment ?? null;
 }
 
-// Top-level noneInThreadHaveKeyword (RFC 8621 §4.4.4): "include emails whose
-// thread contains no message bearing this keyword". We honor it as a post-
-// filter against the thread index, so the IMAP search side can ignore it.
-function findNoneInThreadHaveKeyword(filter: Filter): string | null {
-  if ("operator" in filter) {
-    if (filter.operator !== "AND") return null;
-    for (const c of filter.conditions) {
-      const m = findNoneInThreadHaveKeyword(c);
-      if (m) return m;
+interface ThreadKeywordFilters {
+  some: string[];
+  all: string[];
+  none: string[];
+}
+
+// Top-level *InThreadHaveKeyword (RFC 8621 §4.4.1). Honored as a post-filter
+// against the thread index so the IMAP search side can ignore them.
+function findThreadKeywordFilters(filter: Filter): ThreadKeywordFilters {
+  const out: ThreadKeywordFilters = { some: [], all: [], none: [] };
+  const walk = (f: Filter): void => {
+    if ("operator" in f) {
+      if (f.operator === "AND") for (const c of f.conditions) walk(c);
+      return;
     }
-    return null;
-  }
-  return (filter as { noneInThreadHaveKeyword?: string }).noneInThreadHaveKeyword ?? null;
+    if (f.someInThreadHaveKeyword != null) out.some.push(f.someInThreadHaveKeyword);
+    if (f.allInThreadHaveKeyword != null) out.all.push(f.allInThreadHaveKeyword);
+    if (f.noneInThreadHaveKeyword != null) out.none.push(f.noneInThreadHaveKeyword);
+  };
+  walk(filter);
+  return out;
 }
 
 function findDateBounds(filter: Filter): { after: number | null; before: number | null } {
@@ -468,30 +476,43 @@ export async function emailQuery(
     orderedIds = await postFilterByHasAttachment(ctx, orderedIds.slice(), wantsHasAttachment);
   }
 
-  const noneKw = findNoneInThreadHaveKeyword(filter);
-  if (noneKw) {
-    // Flags are mutable, so the index only carries them on request — this
-    // filter is the one consumer that needs them.
+  const threadKw = findThreadKeywordFilters(filter);
+  if (threadKw.some.length || threadKw.all.length || threadKw.none.length) {
+    // Flags are mutable, so the index only carries them on request — thread
+    // keyword filters are the consumer that needs them.
     const indexed = await buildThreadIndex(ctx, { withFlags: true });
-    let imapFlag: string;
-    try {
-      imapFlag = keywordToFlag(noneKw);
-    } catch {
-      imapFlag = noneKw;
-    }
-    const threadHasKeyword = new Map<string, boolean>();
-    for (const [tid, members] of indexed.members) {
-      let any = false;
-      for (const eid of members) {
-        const flags = indexed.flagsByEmail.get(eid);
-        if (flags && flags.has(imapFlag)) { any = true; break; }
+    const toFlag = (kw: string): string => {
+      try {
+        return keywordToFlag(kw);
+      } catch {
+        return kw;
       }
-      threadHasKeyword.set(tid, any);
+    };
+    const someFlags = threadKw.some.map(toFlag);
+    const allFlags = threadKw.all.map(toFlag);
+    const noneFlags = threadKw.none.map(toFlag);
+    const threadMatches = new Map<string, boolean>();
+    for (const [tid, members] of indexed.members) {
+      let ok = true;
+      for (const flag of someFlags) {
+        if (!members.some((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+      }
+      if (ok) {
+        for (const flag of allFlags) {
+          if (members.length === 0 || !members.every((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+        }
+      }
+      if (ok) {
+        for (const flag of noneFlags) {
+          if (members.some((eid) => indexed.flagsByEmail.get(eid)?.has(flag))) { ok = false; break; }
+        }
+      }
+      threadMatches.set(tid, ok);
     }
     orderedIds = orderedIds.slice().filter((id) => {
       const tid = indexed.byEmail.get(id);
-      if (!tid) return true; // unknown thread → don't drop
-      return !threadHasKeyword.get(tid);
+      if (!tid) return someFlags.length === 0 && allFlags.length === 0;
+      return threadMatches.get(tid) ?? false;
     });
   }
 

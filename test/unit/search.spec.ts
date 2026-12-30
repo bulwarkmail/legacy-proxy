@@ -46,12 +46,15 @@ describe("Email/query filter compiler", () => {
     expect(() => compileFilter({ operator, conditions }, { dialect: "gmail" })).not.toThrow();
     const thread = { from: "alice", noneInThreadHaveKeyword: "$seen" };
     expect(() => compileFilter({ operator, conditions: [thread, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ someInThreadHaveKeyword: "$flagged" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ allInThreadHaveKeyword: "$seen" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
     expect(() => compileFilter({ operator, conditions: [{ inMailbox: "m1" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
     expect(() => compileFilter({ operator, conditions: [{ inMailboxOtherThan: ["m1"] }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
   });
-  it("refuses unsupported thread keyword filters", () => {
-    expect(() => compileFilter({ someInThreadHaveKeyword: "$flagged" })).toThrow(UnsupportedFilter);
-    expect(() => compileFilter({ allInThreadHaveKeyword: "$seen" })).toThrow(UnsupportedFilter);
+  it("leaves top-level thread keyword filters to Email/query's post-filter", () => {
+    expect(compileFilter({ someInThreadHaveKeyword: "$flagged" })).toEqual({});
+    expect(compileFilter({ allInThreadHaveKeyword: "$seen" })).toEqual({});
+    expect(compileFilter({ noneInThreadHaveKeyword: "$draft" })).toEqual({});
   });
   it("pads IMAP date bounds by two days and rejects before/after inside OR or NOT", () => {
     const compiled = compileFilter({ after: "2026-12-01T10:00:00Z", before: "2026-12-01T13:00:00Z" });

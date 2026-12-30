@@ -67,6 +67,8 @@ function needsLocal(f: Filter, opts: CompileOpts): boolean {
   if ("operator" in f) return f.conditions.some((c) => needsLocal(c, opts));
   return (
     (opts.dialect !== "gmail" && f.hasAttachment != null) ||
+    f.allInThreadHaveKeyword != null ||
+    f.someInThreadHaveKeyword != null ||
     f.noneInThreadHaveKeyword != null ||
     f.inMailbox != null ||
     f.inMailboxOtherThan != null ||
@@ -128,9 +130,6 @@ function mergeAnd(parts: ImapSearch[]): ImapSearch {
 }
 
 function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
-  if (c.allInThreadHaveKeyword != null || c.someInThreadHaveKeyword != null) {
-    throw new UnsupportedFilter("allInThreadHaveKeyword and someInThreadHaveKeyword are not supported");
-  }
   const out: ImapSearch = {};
   const gmail = opts.dialect === "gmail";
   // IMAP BEFORE/SINCE compare calendar dates without time-of-day or timezone.
