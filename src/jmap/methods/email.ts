@@ -1047,7 +1047,7 @@ export async function emailGet(
   args: {
     accountId: string;
     ids: string[];
-    properties?: string[];
+    properties?: string[] | null;
     fetchTextBodyValues?: boolean;
     fetchHTMLBodyValues?: boolean;
     fetchAllBodyValues?: boolean;
@@ -1056,13 +1056,16 @@ export async function emailGet(
   ctx: MailCtx,
 ): Promise<{ accountId: string; state: string; list: Record<string, unknown>[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  if (args.properties != null && !Array.isArray(args.properties)) {
+    throw invalidArguments("properties must be an array or null");
+  }
   const list: JmapEmail[] = [];
   const notFound: string[] = [];
   // If the client picked an explicit property set, skip the preview FETCH
   // unless `preview` was requested. This is the common path for header-only
   // list views and saves one IMAP round trip per Email/get page.
   const wantsPreview =
-    args.properties === undefined || args.properties.includes("preview");
+    args.properties == null || args.properties.includes("preview");
   // Only `headers` and `header:*` projections need the complete header block;
   // everything else (references, threading) is covered by the threading-field
   // subset, which is a fraction of the bytes on modern messages.
@@ -1152,7 +1155,7 @@ export async function emailGet(
       else notFound.push(e.id);
     }
   }
-  const projected = list.map((e) => projectEmailForGet(e, args.properties));
+  const projected = list.map((e) => projectEmailForGet(e, args.properties ?? undefined));
   return {
     accountId: args.accountId,
     state: reportedEmailStateString(ctx),

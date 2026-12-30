@@ -27,6 +27,18 @@ function setup() {
 const none = { ids: [], properties: ["id"] };
 
 describe("the Email state in one request", () => {
+  it("returns the default fields when Email/get properties is null", async () => {
+    const { request, id, ctx } = setup();
+    const fetch = ctx.client.fetch.bind(ctx.client);
+    ctx.client.fetch = async function* (...args) {
+      for await (const msg of fetch(...args)) yield { ...msg, bodyStructure: { type: "text/plain", size: 0 } };
+    };
+    const call = request();
+    const result = await call("Email/get", { ids: [id], properties: null });
+    expect(result.list).toMatchObject([{ id, preview: "" }]);
+    expect(result).toEqual(await call("Email/get", { ids: [id] }));
+  });
+
   it("is the one from its beginning when something else moves it meanwhile", async () => {
     const { request, query, elsewhere } = setup();
     const call = request();
