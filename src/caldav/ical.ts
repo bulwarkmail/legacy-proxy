@@ -430,6 +430,10 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
       if (p.name === "ATTENDEE") {
         seen.participationStatus = p.params.PARTSTAT?.[0]?.toLowerCase() ?? "needs-action";
         if (p.params.RSVP?.[0]?.toUpperCase() === "TRUE") seen.expectReply = true;
+        if (kind) seen.kind = kind;
+        const comment = commentOn(p);
+        if (comment) seen.participationComment = comment;
+        if (agent && !seen.scheduleAgent) seen.scheduleAgent = agent;
       }
       continue;
     }
@@ -484,7 +488,7 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
     if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isReset && (k === COMMENT || (k === ANSWERED && newVersion !== null)))) params.push([k, vs.map(quoteParam).join(","), true]);
   }
   if (isReset && newVersion !== null && p.scheduleAgent === "client") params.push([ANSWERED, `${newVersion}/${compactUtc(Date.now())}${ASKED}`]);
-  const kind = typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
+  const kind = name === "ATTENDEE" && typeof p.kind === "string" && Object.hasOwn(KIND_TO_CUTYPE, p.kind) ? KIND_TO_CUTYPE[p.kind] : undefined;
   if (kind) params.push(["CUTYPE", kind]);
   if (typeof p.sentBy === "string" && p.sentBy) params.push(["SENT-BY", `mailto:${p.sentBy.replace(/^mailto:/i, "")}`]);
   if (typeof p.scheduleAgent === "string" && p.scheduleAgent) params.push(["SCHEDULE-AGENT", p.scheduleAgent.toUpperCase()]);
@@ -1160,9 +1164,19 @@ function* vevent(
     if (!addr) continue;
     const roles = (p.roles ?? {}) as Record<string, boolean>;
     const orig = (n: string) => originalParticipants?.get(`${n} ${addr.toLowerCase()}`);
-    if (roles.owner) out.push(participantLine("ORGANIZER", addr, p, orig("ORGANIZER"), newVersion));
-    if (!roles.owner || roles.attendee || roles.chair || roles.optional) {
-      out.push(participantLine("ATTENDEE", addr, p, orig("ATTENDEE"), newVersion));
+    const organizer = orig("ORGANIZER");
+    const attendee = orig("ATTENDEE");
+    // Both lines share one JSCalendar participant, but can have separate names and delegates.
+    const old = organizer && attendee && was
+      ? (yield* participants(was))?.[participantId(addr)] as Record<string, unknown> | undefined : undefined;
+    const person = (line?: ParsedLine) => !line || !old ? p : {
+      ...p,
+      name: old.name === p.name ? line.params.CN?.[0] : p.name,
+      sentBy: old.sentBy === p.sentBy ? line.params["SENT-BY"]?.[0]?.replace(/^mailto:/i, "") : p.sentBy,
+    };
+    if (roles.owner) out.push(participantLine("ORGANIZER", addr, person(organizer), organizer, newVersion));
+    if (!roles.owner || roles.attendee || roles.chair || roles.optional || roles.informational) {
+      out.push(participantLine("ATTENDEE", addr, person(attendee), attendee, newVersion));
     }
   }
 

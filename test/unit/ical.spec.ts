@@ -840,3 +840,18 @@ it("keeps non-mailto calendar URIs separate from scheduling email addresses", ()
   });
   expect(withEmptyCalAddr).toContain("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@example.org");
 });
+
+it("preserves separate organizer and attendee details for an organizer who also attends", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z",
+    "ORGANIZER;CN=Boss:mailto:b@example.org",
+    'ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;CN=Office;SENT-BY="mailto:pa@example.org":mailto:b@example.org',
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  expect(Object.values(ev.participants!)[0]).toMatchObject({ kind: "individual", roles: { owner: true, informational: true } });
+  const out = eventToIcal({ ...ev, title: "New" }, data).replace(/\r\n /g, "");
+  expect(out).toContain("ORGANIZER;CN=Boss:mailto:b@example.org");
+  expect(out).not.toMatch(/^ORGANIZER;.*CUTYPE=/m);
+  expect(out).toMatch(/ATTENDEE;CN=Office;.*SENT-BY="mailto:pa@example\.org".*ROLE=NON-PARTICIPANT.*:mailto:b@example\.org/);
+});
