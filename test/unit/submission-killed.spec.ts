@@ -206,6 +206,15 @@ describe("a proxy that ends while it sends", () => {
     expect(f.where()).toEqual(["Drafts"]);
   });
 
+  it.each(["HOLDFOR", "holdUntil"])("does not send a delayed message immediately (%s)", async (parameter) => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const envelope = { mailFrom: { email: "u@x.test", parameters: { [parameter]: "3600" } }, rcptTo: [{ email: "b@x.test" }] };
+    const res = await f.send({ create: { s: { emailId: f.draft, envelope } } });
+    expect(res.notCreated?.s).toMatchObject({ type: "invalidProperties", properties: ["envelope"] });
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it("deletes the draft on Gmail, which files the sent mail itself", async () => {
     const f = setup("gmail");
     await listMailboxes(f.ctx.client, f.account, f.ctx.store);

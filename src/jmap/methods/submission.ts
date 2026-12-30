@@ -224,6 +224,12 @@ async function resolveEnvelope(
     if (!mailFrom || typeof mailFrom !== "object" || typeof mailFrom.email !== "string") {
       throw invalidEnvelope("envelope.mailFrom must be an address with an email");
     }
+    if (mailFrom.parameters != null && (typeof mailFrom.parameters !== "object" || Array.isArray(mailFrom.parameters))) {
+      throw invalidEnvelope("envelope.mailFrom.parameters must be an object");
+    }
+    if (Object.keys(mailFrom.parameters ?? {}).some((k) => /^(holdfor|holduntil)$/i.test(k))) {
+      throw invalidEnvelope("Delayed sending is unavailable on this account");
+    }
     if (!Array.isArray(envelope.rcptTo)) throw invalidEnvelope("envelope.rcptTo must be a list of addresses");
     if (envelope.rcptTo.length === 0) throw new JmapError("noRecipients", "envelope.rcptTo is empty");
     return checkedEnvelope(
