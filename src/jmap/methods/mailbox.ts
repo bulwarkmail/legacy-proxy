@@ -6,6 +6,7 @@ import { decodeMailboxId, encodeMailboxId } from "../../mapping/ids.js";
 import { decodeCounterState, encodeCounterState } from "../../state/states.js";
 import { JmapError, accountNotFound, invalidArguments, notFound } from "../errors.js";
 import { changesFromLog } from "./_shared.js";
+import { folderThreadCounts } from "./threads.js";
 import { accountTurns } from "../../sieve/turns.js";
 import { log } from "../../util/log.js";
 import {
@@ -58,6 +59,7 @@ interface ListCacheEntry {
   refreshedAt: number;
 }
 const listCache = new Map<number, ListCacheEntry>();
+const countedMailboxes = new WeakSet<MailboxJson>();
 const LIST_CACHE_HARD_TTL_MS = 30_000;
 const LIST_CACHE_STALE_MS = 30 * 60_000;
 const listRefresh = new Map<number, Promise<void>>();
@@ -485,6 +487,7 @@ export async function refreshMailboxCounts(
           mb.unreadEmails = unread;
           mb.totalThreads = total;
           mb.unreadThreads = unread;
+          countedMailboxes.delete(mb);
         }
       }
     }
@@ -515,6 +518,24 @@ export async function mailboxGet(
   const all = await listMailboxes(ctx.client, ctx.account, ctx.store, { pool: ctx.pool });
   const list = args.ids ? all.filter((m) => args.ids!.includes(m.id)) : all;
   const notFound = args.ids ? args.ids.filter((id) => !all.some((m) => m.id === id)) : [];
+  const wantsThreads =
+    args.properties == null ||
+    args.properties.includes("totalThreads") ||
+    args.properties.includes("unreadThreads");
+  if (wantsThreads) {
+    for (const mb of list) {
+      if (!mb.myRights.mayReadItems || mb.totalEmails <= 1 || countedMailboxes.has(mb)) continue;
+      const idx = decodeMailboxId(mb.id).mailboxIdx;
+      const row = ctx.store
+        .prep(`SELECT name FROM mailbox WHERE id = ? AND account_id = ?`)
+        .get(idx, ctx.account.id) as { name: string } | undefined;
+      if (!row) continue;
+      const counts = await folderThreadCounts(ctx, idx, row.name, mb.totalEmails, mb.unreadEmails);
+      mb.totalThreads = counts.totalThreads;
+      mb.unreadThreads = counts.unreadThreads;
+      countedMailboxes.add(mb);
+    }
+  }
   // RFC 8620 §5.1: if `properties` is given, return only those properties (id
   // is always returned). null/undefined means all properties.
   const projected = args.properties

@@ -14,6 +14,7 @@ import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeEmailId } from "../../mapping/ids.js";
 import { decodeEmailState, encodeEmailState } from "../../state/states.js";
 import { accountNotFound, cannotCalculateChanges } from "../errors.js";
+import { withMailbox } from "../../imap/client.js";
 import { FolderReader } from "../../imap/readFolder.js";
 import { fetchByUid } from "../../imap/uids.js";
 import { listMailboxes, liveMailboxStatus, mailboxesListedAt, type LiveMailboxStatus } from "./mailbox.js";
@@ -566,6 +567,114 @@ export async function threadGet(
 export function getCachedThreadIndex(accountId: number): ThreadIndex | null {
   const c = indexCache.get(accountId);
   return c ? c.index : null;
+}
+
+const MAX_INLINE_THREAD_COUNT_MESSAGES = 500;
+
+/**
+ * Distinct conversation counts for one selectable folder. Reuses email_cache
+ * when the folder's scan is current, syncs small/incremental folders cheaply,
+ * and only runs UID SEARCH UNSEEN when unreadThreads cannot be deduced from
+ * (total, unread, totalThreads). Falls back to (total, unread) when the folder
+ * is a large unscanned mailbox or the client cannot open it.
+ */
+export async function folderThreadCounts(
+  ctx: { account: AccountRow; client: ImapFlow; store: Store },
+  mailboxId: number,
+  name: string,
+  total: number,
+  unread: number,
+): Promise<{ totalThreads: number; unreadThreads: number }> {
+  if (total <= 0) return { totalThreads: 0, unreadThreads: 0 };
+  if (total === 1) return { totalThreads: 1, unreadThreads: Math.min(1, Math.max(0, unread)) };
+  const live = liveMailboxStatus(ctx.account.id, name);
+  let scan = ctx.store.getMailboxScan(ctx.account.id, mailboxId);
+  const canOpen =
+    typeof ctx.client.getMailboxLock === "function" && typeof ctx.client.fetch === "function";
+  const current =
+    live !== undefined && scan !== undefined && sameAsLastScan(live, scan) && scan.messages === total;
+  const syncBudgetOk =
+    scan && live && scan.uidvalidity === live.uidValidity
+      ? Math.max(0, live.uidNext - scan.uidnext) <= MAX_INLINE_THREAD_COUNT_MESSAGES
+      : total <= MAX_INLINE_THREAD_COUNT_MESSAGES;
+
+  const readDistinct = (uidvalidity: number): { totalThreads: number; cachedRows: number } => {
+    const row = ctx.store
+      .prep(
+        `SELECT COUNT(DISTINCT thread_id) AS threads, COUNT(*) AS rows FROM email_cache
+         WHERE account_id = ? AND mailbox_id = ? AND uidvalidity = ? AND thread_id IS NOT NULL`,
+      )
+      .get(ctx.account.id, mailboxId, uidvalidity) as { threads: number; rows: number };
+    return { totalThreads: row.threads, cachedRows: row.rows };
+  };
+
+  const countUnreadFromUids = (uidvalidity: number, uids: number[], totalThreads: number): number => {
+    if (uids.length === 0) return 0;
+    const rows = ctx.store.getEmailCacheRows(ctx.account.id, mailboxId, uidvalidity, uids);
+    const seen = new Set<string>();
+    let unknown = 0;
+    for (const uid of uids) {
+      const tid = rows.get(uid)?.thread_id;
+      if (tid) seen.add(tid);
+      else unknown++;
+    }
+    return Math.min(totalThreads, seen.size + unknown);
+  };
+
+  const deduceUnread = (totalThreads: number): number | null => {
+    if (unread <= 0) return 0;
+    if (unread === 1) return 1;
+    if (unread >= total) return totalThreads;
+    if (totalThreads <= 1) return 1;
+    if (totalThreads >= total) return unread;
+    return null;
+  };
+
+  let unseenUids: number[] | null = null;
+  if (!current && canOpen && syncBudgetOk) {
+    try {
+      await withMailbox(ctx.client, name, async () => {
+        await syncMailboxScan(ctx.client, ctx.account, mailboxId, ctx.store);
+        scan = ctx.store.getMailboxScan(ctx.account.id, mailboxId);
+        if (!scan) return;
+        const { totalThreads, cachedRows } = readDistinct(scan.uidvalidity);
+        if (cachedRows === 0 || totalThreads === 0) return;
+        if (deduceUnread(Math.min(total, totalThreads)) === null && typeof ctx.client.search === "function") {
+          const found = await ctx.client.search({ unseen: true }, { uid: true });
+          if (Array.isArray(found)) unseenUids = found as number[];
+        }
+      });
+    } catch {
+      return { totalThreads: total, unreadThreads: unread };
+    }
+  }
+
+  scan = ctx.store.getMailboxScan(ctx.account.id, mailboxId);
+  if (!scan || (live && scan.uidvalidity !== live.uidValidity)) {
+    return { totalThreads: total, unreadThreads: unread };
+  }
+  const { totalThreads: distinct, cachedRows } = readDistinct(scan.uidvalidity);
+  if (cachedRows === 0 || distinct === 0) {
+    return { totalThreads: total, unreadThreads: unread };
+  }
+  const totalThreads = Math.min(total, distinct);
+  const deduced = deduceUnread(totalThreads);
+  if (deduced !== null) return { totalThreads, unreadThreads: deduced };
+
+  if (unseenUids === null && canOpen && typeof ctx.client.search === "function") {
+    try {
+      await withMailbox(ctx.client, name, async () => {
+        const found = await ctx.client.search({ unseen: true }, { uid: true });
+        if (Array.isArray(found)) unseenUids = found as number[];
+      });
+    } catch {
+      return { totalThreads, unreadThreads: Math.min(unread, totalThreads) };
+    }
+  }
+  if (unseenUids !== null) {
+    return { totalThreads, unreadThreads: countUnreadFromUids(scan.uidvalidity, unseenUids, totalThreads) };
+  }
+  return { totalThreads, unreadThreads: Math.min(unread, totalThreads) };
 }
 
 // Thread/changes is derived from the email-level change log: any email-level

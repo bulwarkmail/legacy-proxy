@@ -70,7 +70,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
   /** Makes the server refuse to delete, or to sort. */
   const server = { refuseDelete: false, refuseSort: false };
   const caps = new Map<string, boolean>(capabilities.map((c) => [c, true]));
-  let mailbox: { path: string; exists: number; uidValidity: bigint; permanentFlags?: Set<string>; readOnly?: boolean } = {
+  let mailbox: { path: string; exists: number; uidNext?: number; uidValidity: bigint; permanentFlags?: Set<string>; readOnly?: boolean } = {
     path: "",
     exists: 0,
     uidValidity: 0n,
@@ -117,6 +117,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       mailbox = {
         path: name,
         exists: f.messages.length,
+        uidNext: f.next,
         uidValidity: BigInt(f.uidValidity),
         permanentFlags: f.permanentFlags,
         readOnly: f.readOnly,
@@ -165,11 +166,13 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
         ...(path === "Trash" ? { specialUse: "\\Trash" } : {}),
         status: { path, messages: f.messages.length, unseen: f.unseen ?? 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity), ...(f.modseq ? { highestModseq: f.modseq } : {}) },
       })),
-    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean; source?: unknown } = {}) {
+    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean; source?: unknown; headers?: unknown } = {}) {
       if (query.internalDate && !query.envelope) calls.push(`DATES ${range}`);
       const last = Math.max(0, ...open().messages.map((m) => m.uid));
       for (const m of pick(range.replace("*", String(last)))) {
-        yield { uid: m.uid, source: m.source, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
+        const end = m.source.indexOf("\r\n\r\n");
+        const headers = query.headers ? (end >= 0 ? m.source.subarray(0, end + 2) : m.source) : undefined;
+        yield { uid: m.uid, source: m.source, headers, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
       }
     },
     fetchOne: async (range: string) => {
