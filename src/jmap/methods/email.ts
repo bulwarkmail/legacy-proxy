@@ -2559,7 +2559,7 @@ export async function emailCopy(
 
   for (const [cid, payload] of Object.entries(args.create ?? {})) {
     try {
-      const result = await applyEmailCopy(payload, ctx);
+      const result = await applyEmailCopy(payload, ctx, args.onSuccessDestroyOriginal === true);
       created[cid] = result;
       successfulOriginals.push(payload.id);
     } catch (e) {
@@ -2633,6 +2633,7 @@ export async function emailCopy(
 async function applyEmailCopy(
   payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> },
   ctx: MailCtx,
+  verifyDest = false,
 ): Promise<{ id: string; blobId: string; threadId: string; size: number }> {
   const srcParts = locateEmail(payload.id, ctx);
   const srcMbox = lookupMailboxByIdx(ctx.store, ctx.account.id, srcParts.mailboxIdx);
@@ -2684,13 +2685,18 @@ async function applyEmailCopy(
   });
   const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await identifyStore(ctx, target, fence, copied.raw);
 
-  // Apply keyword changes on the new copy if requested. As with a create or an
-  // import, a flag the folder doesn't keep is left out: the copy is made, and
-  // a client told that it failed would make another.
-  if (flags.length > 0) {
+  // Apply keyword changes on the new copy if requested, or verify the
+  // destination folder still has the same UIDVALIDITY before deleting the
+  // original. As with a create or an import, a flag the folder doesn't keep is
+  // left out: the copy is made, and a client told that it failed would make another.
+  if (flags.length > 0 || verifyDest) {
     await withMailbox(ctx.client, target.name, async () => {
-      await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
-    });
+      const box = ctx.client.mailbox;
+      if (!box || !uidvalidity || Number(box.uidValidity) !== uidvalidity) {
+        throw new Error("Copy destination changed");
+      }
+      if (flags.length > 0) await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
+    }).catch(() => reconcileStore(ctx));
   }
 
   const newId = encodeEmailId({

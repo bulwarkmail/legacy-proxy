@@ -76,3 +76,25 @@ it("preserves the original when only the delete condition is stale", async () =>
   expect(res[SIDE_RESPONSES]?.[0]).toMatchObject(["error", { type: "stateMismatch" }, ""]);
   expect(f.folders.INBOX!.messages).toHaveLength(1);
 });
+
+it.each([{}, { keywords: { $seen: true } }])("protects the original and a replacement folder after COPY %j", async (changes) => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX");
+  const copy = f.ctx.client.messageCopy.bind(f.ctx.client);
+  f.ctx.client.messageCopy = async (...args) => {
+    const res = await copy(...args);
+    f.folders.Archive = { uidValidity: 200, next: 1, messages: [] };
+    f.add("Archive");
+    return res;
+  };
+  const res = await emailCopy({
+    accountId: f.accountId,
+    fromAccountId: f.accountId,
+    onSuccessDestroyOriginal: true,
+    create: { c: { id, mailboxIds: f.in("Archive"), ...changes } },
+  }, f.ctx);
+  expect(res.notCreated?.c?.type).toBe("serverPartialFail");
+  expect(res.newState).not.toBe(res.oldState);
+  expect(f.folders.INBOX!.messages).toHaveLength(1);
+  expect(f.folders.Archive!.messages[0]!.flags.size).toBe(0);
+});
