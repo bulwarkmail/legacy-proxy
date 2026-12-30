@@ -173,3 +173,56 @@ it("reports serverPartialFail and advances state when the connection drops durin
   expect(copied.newState).not.toBe(copied.oldState);
   expect(f3.folders.INBOX!.messages).toHaveLength(1);
 });
+
+it("still identifies a non-UIDPLUS copy if the source is expunged right after COPY", async () => {
+  const f = fakeFolders(["INBOX", "Archive"], []);
+  const id = f.add("INBOX", "<vanish@example.org>");
+  const origCopy = f.ctx.client.messageCopy.bind(f.ctx.client);
+  f.ctx.client.messageCopy = async (...args) => {
+    const res = await origCopy(...args);
+    // Another client expunges the source message right after COPY finishes.
+    f.folders.INBOX!.messages = [];
+    return res;
+  };
+  const res = await emailCopy(
+    {
+      accountId: f.accountId,
+      fromAccountId: f.accountId,
+      create: { c: { id, mailboxIds: f.in("Archive") } },
+    },
+    f.ctx,
+  );
+  expect(res.created?.c?.id).toBe(f.emailId("Archive", 1));
+  expect(res.notCreated).toBeNull();
+});
+
+it("syncs an open destination folder with NOOP before taking a pre-store UIDNEXT fence", async () => {
+  const f = fakeFolders(["Drafts"], []);
+  f.add("Drafts", "<existing@example.org>");
+  // Open Drafts on the client so isOpen(client, "Drafts") is true.
+  const lock = await f.ctx.client.getMailboxLock("Drafts");
+  lock.release();
+
+  let nooped = false;
+  const origNoop = f.ctx.client.noop.bind(f.ctx.client);
+  f.ctx.client.noop = async () => {
+    nooped = true;
+    return origNoop();
+  };
+  let firstStatusSawNoop: boolean | null = null;
+  const origStatus = f.ctx.client.status.bind(f.ctx.client);
+  f.ctx.client.status = async (...args) => {
+    if (firstStatusSawNoop === null) firstStatusSawNoop = nooped;
+    return origStatus(...args);
+  };
+
+  f.ctx.store.putUpload({
+    id: "Uopen",
+    accountId: f.ctx.account.id,
+    ctype: "message/rfc822",
+    body: Buffer.from("From: a@example.org\r\nMessage-ID: <open@example.org>\r\n\r\nHello\r\n"),
+  });
+  const res = await emailImport({ accountId: f.accountId, emails: { i: { blobId: "Uopen", mailboxIds: f.in("Drafts") } } }, f.ctx);
+  expect(res.created?.i?.id).toBe(f.emailId("Drafts", 2));
+  expect(firstStatusSawNoop).toBe(true);
+});

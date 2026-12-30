@@ -2191,6 +2191,9 @@ interface CreatedEmailResult {
  */
 async function beforeStore(ctx: MailCtx, folder: MailboxLookup) {
   if (hasImapCapability(ctx.client, "UIDPLUS") || typeof ctx.client.status !== "function") return null;
+  if (isOpen(ctx.client, folder.name) && typeof ctx.client.noop === "function") {
+    await ctx.client.noop().catch(() => {});
+  }
   const s = await ctx.client.status(folder.name, { uidNext: true, uidValidity: true }).catch(() => null);
   if (!s || !s.uidNext || !s.uidValidity) return null;
   return { first: s.uidNext, validity: Number(s.uidValidity) };
@@ -2932,10 +2935,11 @@ async function emailCopyInTurn(
   ctx: MailCtx,
 ): Promise<EmailCopyResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   const oldState = reportedEmailStateString(ctx);
-  if (args.ifInState != null && args.ifInState !== accountEmailState(ctx.store, ctx.account.id)) {
+  const startEmailState = accountEmailState(ctx.store, ctx.account.id);
+  if (args.ifInState != null && args.ifInState !== startEmailState) {
     throw new JmapError("stateMismatch", "ifInState does not match current Email state");
   }
-  if (args.ifFromInState != null && args.ifFromInState !== accountEmailState(ctx.store, ctx.account.id)) {
+  if (args.ifFromInState != null && args.ifFromInState !== startEmailState) {
     throw new JmapError("stateMismatch", "ifFromInState does not match current Email state");
   }
 
@@ -2957,19 +2961,33 @@ async function emailCopyInTurn(
   const destroyed: string[] = [];
   const destroyedNow: string[] = [];
   const notDestroyed: Record<string, SetError> = {};
+  const notDestroyedNow: string[] = [];
+  let incompleteDestroy = false;
   const staleDelete =
     args.onSuccessDestroyOriginal === true &&
     args.destroyFromIfInState != null &&
-    args.destroyFromIfInState !== accountEmailState(ctx.store, ctx.account.id);
+    args.destroyFromIfInState !== startEmailState;
   if (args.onSuccessDestroyOriginal === true && !staleDelete) {
     for (const id of new Set(successfulOriginals)) {
+      let currentId: string | null = null;
       try {
-        const { currentId } = locateEmail(id, ctx);
+        ({ currentId } = locateEmail(id, ctx));
         await applyEmailDestroy(id, ctx);
         destroyed.push(id);
         destroyedNow.push(currentId);
       } catch (e) {
-        notDestroyed[id] = toSetError(e);
+        const err =
+          ctx.client.usable === false && !(e instanceof JmapError && e.type === "serverPartialFail")
+            ? new JmapError(
+                "serverPartialFail",
+                e instanceof Error
+                  ? e.message
+                  : "the connection to the mail server was lost while deleting the original; refresh the folder",
+              )
+            : e;
+        notDestroyed[id] = toSetError(err);
+        if (currentId) notDestroyedNow.push(currentId);
+        if (err instanceof JmapError && err.type === "serverPartialFail") incompleteDestroy = true;
       }
     }
   }
@@ -2977,11 +2995,16 @@ async function emailCopyInTurn(
   if (Object.keys(created).length > 0) {
     invalidateSearchCacheForAccount(ctx.account.id);
     const ids = Object.values(created).map((c) => c.id);
-    changeEmailState(ctx, () => ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }));
+    changeEmailState(ctx, () =>
+      incompleteDestroy
+        ? ctx.store.bumpState(ctx.account.id, "email")
+        : ctx.store.recordChanges(ctx.account.id, "email", { created: ids, destroyed: destroyedNow }),
+    );
     ctx.store.bumpState(ctx.account.id, "mailbox");
     const touched = mailboxIdxsOf([
       ...Object.values(created).map((c) => c.id),
       ...destroyedNow,
+      ...notDestroyedNow,
     ]);
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, touched).catch(() => {});
   }
@@ -3041,11 +3064,12 @@ async function applyEmailCopy(
   const target = lookupMailboxByEncodedId(ctx.store, ctx.account.id, targetIds[0]!);
 
   const keywords = payload.keywords ?? {};
-  const flags: string[] = [];
+  const activeKeywords: string[] = [];
   for (const kw of Object.keys(keywords)) {
     if (keywords[kw] !== true) continue;
     try {
-      flags.push(keywordToFlag(kw));
+      keywordToFlag(kw);
+      activeKeywords.push(kw);
     } catch (e) {
       throw new JmapError("invalidProperties", (e as Error).message, { properties: ["keywords"] });
     }
@@ -3057,9 +3081,18 @@ async function applyEmailCopy(
   let threadId: string | null = cached?.thread_id ?? null;
 
   const fence = await beforeStore(ctx, target);
+  const needsSource = !hasImapCapability(ctx.client, "UIDPLUS");
+  let preRaw: Buffer | null = null;
   const copied = await withMailbox<{ uid: number; uidvalidity: number } | { raw: Buffer }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
-    if (!threadId && typeof ctx.client.fetchOne === "function") {
+    if (needsSource && typeof ctx.client.fetchOne === "function") {
+      const src = await ctx.client.fetchOne(String(srcParts.uid), { uid: true, source: true }, { uid: true });
+      if (!src) throw notFound();
+      if (src.source) {
+        preRaw = src.source;
+        if (!threadId) threadId = computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(src.source)));
+      }
+    } else if (!threadId && typeof ctx.client.fetchOne === "function") {
       const meta = await ctx.client.fetchOne(
         String(srcParts.uid),
         { uid: true, headers: THREAD_HEADER_FIELDS, envelope: true },
@@ -3092,6 +3125,7 @@ async function applyEmailCopy(
     if (uid !== undefined && uid > 0 && res.uidValidity != null && Number(res.uidValidity) > 0) {
       return { uid, uidvalidity: Number(res.uidValidity) };
     }
+    if (preRaw) return { raw: preRaw };
     // A COPY of a UID the folder doesn't hold is answered with OK.
     const src = await ctx.client.fetchOne(String(srcParts.uid), { uid: true, source: true }, { uid: true })
       .catch(() => reconcileStore(ctx));
@@ -3111,7 +3145,7 @@ async function applyEmailCopy(
       if (!box || !uidvalidity || Number(box.uidValidity) !== uidvalidity) {
         throw new Error("Copy destination changed");
       }
-      if (payload.keywords != null) await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
+      if (payload.keywords != null) await storeFlags(ctx.client, "set", [newUid], activeKeywords, true);
     }).catch(() => reconcileStore(ctx));
   }
 
