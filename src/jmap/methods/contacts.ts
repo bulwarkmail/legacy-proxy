@@ -419,7 +419,7 @@ interface SetResponse<Created> {
   oldState: string;
   newState: string;
   created: Record<string, Created> | null;
-  updated: Record<string, null> | null;
+  updated: Record<string, Record<string, unknown> | null> | null;
   destroyed: string[] | null;
   notCreated: Record<string, SetError> | null;
   notUpdated: Record<string, SetError> | null;
@@ -439,6 +439,35 @@ function readOnlyBook(book: AddressBookInfo): SetError | null {
 function unstored(card: Record<string, unknown>): SetError | null {
   const props = unstoredProps(card);
   return props.length ? setError("invalidProperties", `the address book can't store: ${props.join(", ")}`, props) : null;
+}
+
+/** Properties whose entry keys are numbered from the vCard's lines and shift when an earlier entry is removed. */
+const REKEYED_PROPS = new Set([
+  "nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries",
+  "media", "cryptoKeys", "calendars", "schedulingAddresses", "directories", "onlineServices", "preferredLanguages", "personalInfo", "speakToAs",
+]);
+
+/** Properties whose keys changed on re-read after serialising, to return in ContactCard/set `updated`. */
+function rekeyedProps(
+  cleaned: Record<string, unknown>,
+  draft: Record<string, unknown>,
+  saved: JsContact | undefined,
+): Record<string, unknown> | null {
+  const touched = [...new Set(Object.keys(cleaned).map((k) => k.split("/")[0]!).filter((k) => REKEYED_PROPS.has(k)))];
+  if (!touched.length || !saved) return null;
+  const savedRec = saved as unknown as Record<string, unknown>;
+  const keysOf = (v: unknown, prop: string): string[] => {
+    const map = prop === "speakToAs" ? (v as { pronouns?: unknown } | null)?.pronouns : v;
+    if (!map || typeof map !== "object") return [];
+    return Object.entries(map as Record<string, unknown>).filter(([, x]) => x != null).map(([k]) => k).sort();
+  };
+  const diff: Record<string, unknown> = {};
+  for (const prop of touched) {
+    const a = keysOf(draft[prop], prop);
+    const b = keysOf(savedRec[prop], prop);
+    if (a.length !== b.length || a.some((k, i) => k !== b[i])) diff[prop] = savedRec[prop] ?? null;
+  }
+  return Object.keys(diff).length ? diff : null;
 }
 
 /** Fields the server owns or that this backend cannot change post-creation. */
@@ -611,7 +640,7 @@ export async function contactCardSet(
       }
       const vcard = serializeVCard(draft as unknown as JsContact, { preserveFrom: existing.data });
       await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag });
-      (out.updated ??= {})[id] = null;
+      (out.updated ??= {})[id] = rekeyedProps(cleaned, draft, parseVCards(vcard)[0]);
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "ContactCard/set update failed");
       (out.notUpdated ??= {})[id] = errorFor(e, "invalidProperties");

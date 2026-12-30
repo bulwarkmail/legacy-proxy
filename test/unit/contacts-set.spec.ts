@@ -1115,3 +1115,32 @@ describe("applyPatch", () => {
     expect(() => applyPatch({}, { "a//b": 1 })).toThrow(/bad path/);
   });
 });
+
+it("keeps entry ids stable on replace and reports re-keyed maps on remove", async () => {
+  const logo = "https://example.test/logo";
+  const cardText = ALICE.replace(
+    "END:VCARD",
+    `LOGO:${logo}\r\nIMPP:xmpp:one@example.test\r\nIMPP:xmpp:two@example.test\r\nEND:VCARD`,
+  );
+  dav.addBook("default", "Default", [["alice.vcf", cardText]]);
+  const [id] = (await ids()).cardIds;
+  const replace = await contactCardSet(
+    {
+      accountId: "7",
+      update: { [id!]: { "media/m1/uri": "https://example.test/new", "onlineServices/os1/uri": "xmpp:changed@example.test" } },
+    },
+    ctx,
+  );
+  expect(replace.updated).toEqual({ [id!]: null });
+  const remove = await contactCardSet(
+    { accountId: "7", update: { [id!]: { "media/m1": null, "onlineServices/os1": null } } },
+    ctx,
+  );
+  expect(remove.updated?.[id!]).toMatchObject({
+    media: { m1: { kind: "logo", uri: logo } },
+    onlineServices: { os1: { uri: "xmpp:two@example.test" } },
+  });
+  const [card] = (await contactCardGet({ accountId: "7", ids: [id!] }, ctx)).list;
+  expect(card!.media).toEqual({ m1: expect.objectContaining({ kind: "logo", uri: logo }) });
+  expect(card!.onlineServices).toEqual({ os1: expect.objectContaining({ uri: "xmpp:two@example.test" }) });
+});

@@ -991,6 +991,13 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
           return entries.has(own.e) && own.says === saying(line.prop, o) ? own.e : undefined;
         });
         if (kept.some((e) => !e)) {
+          if (line.prop !== "keywords" && line.entries.length === 1) {
+            const item = byId.get(idOf(line.prop, line.entries[0]![0]));
+            if (item && entries.delete(item.e)) {
+              for (const l of EXTRAS[line.prop]!.write([item.e]) ?? []) lines.push(groupOf(raw) + lineText(l, v3));
+            }
+            continue;
+          }
           for (const [key] of line.entries) groups.set(idOf(line.prop, key), groupOf(raw));
           continue;
         }
