@@ -4,7 +4,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 import { emailCopy, emailSet } from "../../src/jmap/methods/email.js";
-import { listMailboxes, mailboxGet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { listMailboxes, mailboxGet, mailboxSet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
 import { fileInSent } from "../../src/jmap/methods/scheduling.js";
 import { fakeFolders } from "./fake-folders.js";
 
@@ -75,6 +75,27 @@ describe("a LIST", () => {
     expect(first.list.find((m) => m.name === "Lists")!.totalEmails).toBe(2);
     expect((await mailboxGet({ accountId: f.accountId, ids: null }, f.ctx)).state).toBe(first.state);
     expect(n).toBe(1);
+  });
+
+  it("moves both states when a populated folder appears or disappears", async () => {
+    const f = setup();
+    await f.list();
+    f.folders.New = { uidValidity: 500, next: 2, messages: [...f.folders.Lists!.messages] };
+    expect(await f.list()).toEqual(BOTH);
+    delete f.folders.New;
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
+  });
+
+  it("moves Email when Mailbox/set removes mail with the folder", async () => {
+    const f = setup();
+    await f.list();
+    const before = f.ctx.store.getState(f.account.id, "email");
+    const id = Object.keys(f.in("Lists"))[0]!;
+    Object.assign(f.ctx.client, { mailboxDelete: async () => delete f.folders.Lists, mailboxUnsubscribe: async () => true });
+    const res = await mailboxSet({ accountId: f.accountId, destroy: [id], onDestroyRemoveEmails: true }, f.ctx);
+    expect(res.destroyed).toEqual([id]);
+    expect(f.ctx.store.getState(f.account.id, "email")).toBeGreaterThan(before);
   });
 
   it("moves the Mailbox state alone for a folder that came or went", async () => {

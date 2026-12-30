@@ -267,17 +267,27 @@ export async function listMailboxes(
   );
   // A server that couldn't count a folder this time says nothing about its mail: the last counts stay.
   const known = new Map(
-    (store.prep(`SELECT name, total, unread FROM mailbox WHERE account_id = ?`).all(account.id) as {
+    (store.prep(`SELECT name, total, unread, noselect FROM mailbox WHERE account_id = ?`).all(account.id) as {
       name: string;
       total: number;
       unread: number;
+      noselect: number;
     }[]).map((r) => [r.name, r]),
   );
   const setParent = store.prep(`UPDATE mailbox SET parent_id = ? WHERE id = ?`);
   // Another program's doing, which no client heard of yet.
-  const mailMoved = removedElsewhere.delete(account.id) || (!!statusBefore && list.some((it) => {
+  const livePaths = new Set(list.map((it) => it.path));
+  const hasInbox = list.some((it) => it.path.toUpperCase() === "INBOX");
+  const lostMail =
+    hasInbox &&
+    [...known].some(
+      ([name, row]) =>
+        !livePaths.has(name) && (row.total > 0 || (row.noselect !== 1 && !!statusBefore && !statusBefore.has(name))),
+    );
+  const mailMoved = removedElsewhere.delete(account.id) || lostMail || (!!statusBefore && list.some((it) => {
     const [was, now, row] = [statusBefore.get(it.path), statusByPath.get(it.path), known.get(it.path)];
-    if (!was || !now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
+    if (!was) return !row && (it.status?.messages ?? 0) > 0 && !own.has(it.path);
+    if (!now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
     if (now.uidValidity !== was.uidValidity || now.uidNext - was.uidNext > (own.get(it.path) ?? 0)) return true;
     // On Gmail a change in one label shows in the others that have the message.
     if (account.kind === "gmail" && own.size > 0) return false;
@@ -322,7 +332,6 @@ export async function listMailboxes(
   // the DB accumulates ghosts from external deletes (or our own mailboxDelete
   // calls) — and the duplicate-name guard would then reject legitimate
   // recreations of a name.
-  const livePaths = new Set(list.map((it) => it.path));
   const stale = store
     .prep(`SELECT id, name FROM mailbox WHERE account_id = ?`)
     .all(account.id) as Array<{ id: number; name: string }>;
@@ -333,7 +342,7 @@ export async function listMailboxes(
   // Every mailbox has an INBOX (RFC 3501 §5.1). A list without one is a server
   // that had a bad moment, and says nothing about folders being gone: their
   // rows carry the order the user gave them.
-  if (list.some((it) => it.path.toUpperCase() === "INBOX")) delTxn(stale);
+  if (hasInbox) delTxn(stale);
   else log.warn({ accountId: account.id, folders: list.length }, "the mail server listed no INBOX; keeping the folders known before");
 
   const projected = projectMailboxes(account, store);
@@ -1058,18 +1067,18 @@ async function applyMailboxDestroy(
   }
   // Counted now, not taken from the list, which may not know. A folder that
   // only holds others has no mail and can't be asked.
-  if (!removeEmails && row.noselect !== 1) {
-    let messages: number | undefined;
+  let messages: number | undefined;
+  if (row.noselect !== 1) {
     try {
       const st = await ctx.client.status(row.name, { messages: true });
       if (st) messages = st.messages;
     } catch {
       // Unknown, as when STATUS answers no.
     }
-    if (messages === undefined) {
+    if (!removeEmails && messages === undefined) {
       throw new JmapError("serverFail", "the mail server didn't say whether the folder is empty, so it was not deleted; try again");
     }
-    if (messages > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
+    if (!removeEmails && (messages ?? 0) > 0) throw new JmapError("mailboxHasEmail", "mailbox is not empty");
   }
   await folderWrite(ctx.account.id, async () => {
     try {
@@ -1077,6 +1086,7 @@ async function applyMailboxDestroy(
     } catch (e) {
       throw new JmapError("serverFail", `IMAP DELETE "${row.name}" failed: ${(e as Error).message}`);
     }
+    if (removeEmails && row.noselect !== 1 && messages !== 0) ctx.store.bumpState(ctx.account.id, "email");
     if (row.subscribed === 1) await subscribe(ctx.client, row.name, false);
     // Its parent can be deleted by the same call.
     ctx.store.prep(`DELETE FROM mailbox WHERE id = ? AND account_id = ?`).run(row.id, ctx.account.id);
