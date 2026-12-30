@@ -847,19 +847,12 @@ function utcStamp(p: ParsedLine | undefined): string | null {
 }
 
 function durationBetween(start: IcalDate, end: IcalDate, allDay: boolean): string {
-  const seconds = (utcMs(end) - utcMs(start)) / 1000;
-  const d = formatDuration(seconds, allDay);
-  // Across a clock change days on the calendar and 24 hours are not the same:
-  // the length is given in hours then.
-  return allDay || endMs(start.local, start.tz ?? "Etc/UTC", d) === utcMs(end) ? d : formatDuration(seconds, false, false);
-}
-
-function formatDuration(seconds: number, allDay: boolean, inDays = true): string {
-  const s = Math.max(0, Math.round(seconds));
-  if (allDay || (inDays && s > 0 && s % 86400 === 0)) return `P${Math.max(1, Math.round(s / 86400))}D`;
-  const d = inDays ? Math.floor(s / 86400) : 0, h = Math.floor((s - d * 86400) / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  // DTEND specifies the same elapsed time for every timed occurrence, even across DST.
+  const s = Math.max(0, Math.round((utcMs(end) - utcMs(start)) / 1000));
+  if (allDay) return `P${Math.max(1, Math.round(s / 86400))}D`;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   const time = `${h ? `${h}H` : ""}${m ? `${m}M` : ""}${r ? `${r}S` : ""}`;
-  return `P${d ? `${d}D` : ""}${time ? `T${time}` : d ? "" : "T0S"}`;
+  return `PT${time || "0S"}`;
 }
 
 /**
@@ -1135,7 +1128,11 @@ function* vevent(
   if (recurrenceId) out.push(recurrenceId);
   const endCustomTz = !tz && !allDay ? customZone(stored, "DTEND") ?? customTz : null;
   out.push(dateLine("DTSTART", start, tz, allDay, customTz));
-  out.push(dateLine("DTEND", addDuration(start, String(e.duration ?? (allDay ? "P1D" : "PT0S")), tz, allDay), tz, allDay, endCustomTz));
+  const duration = stored && prop(stored, "DURATION");
+  const span = String(e.duration ?? (allDay ? "P1D" : "PT0S"));
+  if (duration && duration.value === span) out.push(rawLine(duration));
+  else if (e.recurrenceRule && !allDay && parseDuration(span).days) out.push(`DURATION:${span}`);
+  else out.push(dateLine("DTEND", addDuration(start, span, tz, allDay), tz, allDay, endCustomTz));
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;
   for (const [name, value] of [["SUMMARY", e.title], ["DESCRIPTION", e.description], ["LOCATION", location]] as const) {

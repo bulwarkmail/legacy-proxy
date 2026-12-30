@@ -855,3 +855,14 @@ it("preserves separate organizer and attendee details for an organizer who also 
   expect(out).not.toMatch(/^ORGANIZER;.*CUTYPE=/m);
   expect(out).toMatch(/ATTENDEE;CN=Office;.*SENT-BY="mailto:pa@example\.org".*ROLE=NON-PARTICIPANT.*:mailto:b@example\.org/);
 });
+
+it("distinguishes a recurring nominal day from an exact 24 hours", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART;TZID=Europe/Berlin:20260321T100000",
+    "DURATION:P1D", "RRULE:FREQ=WEEKLY", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toContain("DURATION:P1D");
+  expect(out).not.toContain("DTEND");
+  expect(icalToEvent(data.replace("DURATION:P1D", "DTEND;TZID=Europe/Berlin:20260322T100000"), "e", "c")!.duration).toBe("PT24H");
+});
