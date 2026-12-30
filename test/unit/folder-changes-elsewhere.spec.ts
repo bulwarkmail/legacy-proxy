@@ -222,4 +222,30 @@ describe("a LIST", () => {
       expect(await f.list()).toEqual(moved);
     }
   });
+
+  it("syncs the currently selected folder with NOOP before listing statuses", async () => {
+    const f = setup();
+    f.add("INBOX");
+    f.folders.INBOX!.unseen = 1;
+    // Open INBOX so the connection holds it selected, as Dovecot keeps it across pooled requests.
+    const lock = await f.ctx.client.getMailboxLock("INBOX");
+    lock.release();
+    await f.list();
+
+    // Like Dovecot, LIST-STATUS on the selected folder returns the pre-NOOP snapshot until NOOP runs.
+    let synced = false;
+    const origNoop = f.ctx.client.noop.bind(f.ctx.client);
+    f.ctx.client.noop = async () => {
+      synced = true;
+      return origNoop();
+    };
+    const origList = f.ctx.client.list.bind(f.ctx.client);
+    f.ctx.client.list = async () =>
+      (await origList()).map((row) =>
+        row.path === "INBOX" && row.status && !synced ? { ...row, status: { ...row.status, unseen: 1 } } : row,
+      );
+
+    f.folders.INBOX!.unseen = 0;
+    expect(await f.list()).toEqual(BOTH);
+  });
 });

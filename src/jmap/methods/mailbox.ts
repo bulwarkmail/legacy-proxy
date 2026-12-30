@@ -227,14 +227,18 @@ export async function listMailboxes(
   const own = ownChanges.get(account.id) ?? new Map<string, number>();
   ownChanges.delete(account.id);
   const list = withoutDeleted(
-    await client
-      .list({
+    await (async () => {
+      // Servers such as Dovecot answer LIST-STATUS for the currently selected
+      // mailbox from the session's cached view until NOOP syncs external changes.
+      const selectedPath = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.path : "";
+      if (selectedPath && typeof client.noop === "function") await client.noop();
+      return client.list({
         statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
-      })
-      .catch((e: unknown) => {
-        for (const [path, added] of own) noteOwnChange(account.id, path, added);
-        throw e;
-      }),
+      });
+    })().catch((e: unknown) => {
+      for (const [path, added] of own) noteOwnChange(account.id, path, added);
+      throw e;
+    }),
   );
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
