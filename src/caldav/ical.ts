@@ -1137,10 +1137,14 @@ function* vevent(
   const duration = stored && prop(stored, "DURATION");
   const span = String(e.duration ?? (allDay ? "P1D" : "PT0S"));
   const { days, seconds } = parseDuration(span);
-  if (allDay || days > 0 || (days === 0 && seconds > 0)) {
+  if (allDay) {
+    const wholeDays = Math.max(1, days + Math.floor(seconds / 86400));
+    if (duration && duration.value === span && days > 0 && seconds === 0) out.push(rawLine(duration));
+    else out.push(dateLine("DTEND", addDuration(`${start.slice(0, 10)}T00:00:00`, `P${wholeDays}D`, null, true), null, true));
+  } else if (days > 0 || (days === 0 && seconds > 0)) {
     if (duration && duration.value === span) out.push(rawLine(duration));
-    else if (e.recurrenceRule && !allDay && days) out.push(`DURATION:${span}`);
-    else out.push(dateLine("DTEND", addDuration(start, span, tz, allDay), tz, allDay, endCustomTz));
+    else if (e.recurrenceRule && days) out.push(`DURATION:${span}`);
+    else out.push(dateLine("DTEND", addDuration(start, span, tz, false), tz, false, endCustomTz));
   }
   // A text the event still has is written as stored, with its LANGUAGE and ALTREP.
   const location = Object.values((e.locations ?? {}) as Record<string, { name?: string }>).find((l) => l?.name)?.name;

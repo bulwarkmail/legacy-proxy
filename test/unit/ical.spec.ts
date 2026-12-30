@@ -891,3 +891,18 @@ it("omits DTEND and DURATION for an instantaneous timed event", () => {
   const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
   expect(out).not.toMatch(/^(DTEND|DURATION)/m);
 });
+
+it("keeps all-day events at least one day long even with a sub-day duration", () => {
+  for (const [start, duration] of [["2027-01-04T09:00:00", "PT1H"], ["2027-01-04T23:30:00", "PT0S"], ["2027-01-04T00:00:00", "-PT1H"]]) {
+    const out = eventToIcal({ uid: "a", start, showWithoutTime: true, duration });
+    expect(out).toContain("DTSTART;VALUE=DATE:20270104");
+    expect(out).toContain("DTEND;VALUE=DATE:20270105");
+  }
+  const storedTimed = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270104T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR";
+  const toggled = eventToIcal({ ...icalToEvent(storedTimed, "e", "c")!, showWithoutTime: true, timeZone: null }, storedTimed);
+  expect(toggled).toContain("DTSTART;VALUE=DATE:20270104");
+  expect(toggled).toContain("DTEND;VALUE=DATE:20270105");
+  expect(toggled).not.toContain("DURATION:PT1H");
+  const multi = eventToIcal({ uid: "b", start: "2027-01-04T23:30:00", showWithoutTime: true, duration: "P2DT2H" });
+  expect(multi).toContain("DTEND;VALUE=DATE:20270106");
+});
