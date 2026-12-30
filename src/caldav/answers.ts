@@ -6,7 +6,7 @@
 import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
-import { ANSWERED, ASKED, COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { ANSWERED, ASKED, COMMENT, commentOn, daysOfSeries, occurrenceKey, prop, rawComponent, schedulingEmail, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 import { addressOf, dayOf, eventsOf, isCancelled, MAX_SEQUENCE, spanOf, takeOverLimits, repeats } from "./takeOver.js";
 
 const MAX_COMMENT = 2000;
@@ -76,7 +76,7 @@ export function* readAnswer(sent: Component[], sender: string, same: (a: string,
     const id = prop(event, "RECURRENCE-ID");
     if (!line || !STATUSES.has(status) || !/^\d{1,10}$/.test(sequence) || Number(sequence) > MAX_SEQUENCE || (id && (id.params.RANGE || occurrenceKey(event, null) === null))) return null;
     if (guest && !same(guest.email, addressOf(line))) return null;
-    guest ??= { email: line.value.replace(/^mailto:/i, ""), name: line.params.CN?.[0] || null };
+    guest ??= { email: schedulingEmail(line) ?? line.value.replace(/^mailto:/i, ""), name: line.params.CN?.[0] || null };
     says.push({ event, status, comment: commentIn(event, line), ...versionOf(event) });
   }
   return guest && { guest, says };
@@ -145,7 +145,7 @@ export function* takeAnswer(
   }
   const known = [...lines][0];
   const found = known ? known[0].props[known[1]]! : null;
-  const who = found ? { email: found.value.replace(/^mailto:/i, ""), name: found.params.CN?.[0] || guest.name } : guest;
+  const who = found ? { email: schedulingEmail(found) ?? found.value.replace(/^mailto:/i, ""), name: found.params.CN?.[0] || guest.name } : guest;
 
   // Each day the mail names, as the calendar knows it.
   const keyOf = (v: Component) => {

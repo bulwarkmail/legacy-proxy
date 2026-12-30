@@ -395,13 +395,19 @@ export function commentOn(p: ParsedLine): string | null {
   return p.params[COMMENT]?.join(",").replace(/\^([n'^])/g, (_, c: string) => CARETS[c]!) || null;
 }
 
+/** A calendar address can be a URI without a mailbox (RFC 7986 §6.2). */
+export function schedulingEmail(line: ParsedLine): string | null {
+  return /^mailto:/i.test(line.value) ? line.value.slice(7) : line.params.EMAIL?.[0] ?? null;
+}
+
 function* participants(v: Component): Steps<Record<string, unknown> | null> {
   const out: Record<string, Record<string, unknown>> = {};
   let n = 0;
   for (const p of v.props) {
     if (p.name !== "ORGANIZER" && p.name !== "ATTENDEE") continue;
     if (n % EVERY === EVERY - 1) yield;
-    const email = p.value.replace(/^mailto:/i, "");
+    const address = p.value.replace(/^mailto:/i, "");
+    const email = schedulingEmail(p);
     const roles: Record<string, boolean> = {};
     if (p.name === "ORGANIZER") roles.owner = true;
     else {
@@ -415,11 +421,12 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
     const sentBy = p.params["SENT-BY"]?.[0]?.replace(/^mailto:/i, "");
     const agent = p.params["SCHEDULE-AGENT"]?.[0]?.toLowerCase();
     n++;
-    const pid = participantId(email);
+    const pid = participantId(address);
     const seen = out[pid];
     if (seen) {
       // The ATTENDEE line carries the answer; the ORGANIZER line only says who owns it.
       Object.assign(seen.roles as Record<string, boolean>, roles);
+      if (!seen.email && email) seen.email = email;
       if (p.name === "ATTENDEE") {
         seen.participationStatus = p.params.PARTSTAT?.[0]?.toLowerCase() ?? "needs-action";
         if (p.params.RSVP?.[0]?.toUpperCase() === "TRUE") seen.expectReply = true;
@@ -430,7 +437,7 @@ function* participants(v: Component): Steps<Record<string, unknown> | null> {
       "@type": "Participant",
       name: p.params.CN?.[0] ?? null,
       email,
-      calendarAddress: `mailto:${email}`,
+      calendarAddress: p.value,
       roles,
       participationStatus: p.params.PARTSTAT?.[0]?.toLowerCase() ?? (p.name === "ORGANIZER" ? "accepted" : "needs-action"),
       ...(kind ? { kind } : {}),
@@ -469,8 +476,11 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
   // What the guest wrote with the answer goes with it. At the same SEQUENCE
   // the note stays: nothing else tells an older answer from the next one.
   const isReset = name === "ATTENDEE" && stat === "NEEDS-ACTION" && (original?.params.PARTSTAT?.[0]?.toUpperCase() ?? stat) !== stat;
+  const uri = p.calendarAddress === addr && /^[a-z][a-z0-9+.-]*:/i.test(addr);
   if (p.name) params.push(["CN", String(p.name)]);
+  if (uri && typeof p.email === "string" && p.email) params.push(["EMAIL", p.email]);
   for (const [k, vs] of Object.entries(original?.params ?? {})) {
+    if (uri && k === "EMAIL") continue;
     if (!MANAGED_PARTICIPANT_PARAMS.has(k) && !(isReset && (k === COMMENT || (k === ANSWERED && newVersion !== null)))) params.push([k, vs.map(quoteParam).join(","), true]);
   }
   if (isReset && newVersion !== null && p.scheduleAgent === "client") params.push([ANSWERED, `${newVersion}/${compactUtc(Date.now())}${ASKED}`]);
@@ -485,7 +495,7 @@ function participantLine(name: "ORGANIZER" | "ATTENDEE", addr: string, p: Record
     if (p.expectReply === true) params.push(["RSVP", "TRUE"]);
     params.push(["PARTSTAT", stat]);
   }
-  return `${name}${params.map(([k, v, wire]) => `;${k}=${wire ? v : quoteParam(v)}`).join("")}:mailto:${addr}`;
+  return `${name}${params.map(([k, v, wire]) => `;${k}=${wire ? v : quoteParam(v)}`).join("")}:${original?.value ?? (uri ? addr : "mailto:" + addr)}`;
 }
 
 /** A VEVENT's VALARMs that have a TRIGGER; alert "aN" is the Nth of them. */
@@ -1144,7 +1154,9 @@ function* vevent(
   for (const p of Object.values((e.participants ?? {}) as Record<string, Record<string, unknown>>)) {
     if (++n % EVERY === 0) yield;
     const send = (p.sendTo as Record<string, string> | undefined)?.imip;
-    const addr = String(p.email ?? send ?? p.calendarAddress ?? "").replace(/^mailto:/i, "");
+    const uri = typeof p.calendarAddress === "string" && /^[a-z][a-z0-9+.-]*:/i.test(p.calendarAddress) && !/^mailto:/i.test(p.calendarAddress)
+      ? p.calendarAddress : null;
+    const addr = uri ?? String(p.email ?? send ?? p.calendarAddress ?? "").replace(/^mailto:/i, "");
     if (!addr) continue;
     const roles = (p.roles ?? {}) as Record<string, boolean>;
     const orig = (n: string) => originalParticipants?.get(`${n} ${addr.toLowerCase()}`);

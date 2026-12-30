@@ -8,10 +8,10 @@
 import { fold, unescapeValue, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import type { Steps } from "../util/slices.js";
-import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
+import { dateKeys, daysOfSeries, lineOfSlot, occurrenceKey, prop, rawComponent, schedulingEmail, slotLines, startKey, versionOf, whenOf, whenOfSlot, zoneOfStart, type Component } from "./ical.js";
 
 export const eventsOf = (tree: Component[]) => tree.flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
-export const addressOf = (p: ParsedLine) => p.value.replace(/^mailto:/i, "").toLowerCase();
+export const addressOf = (p: ParsedLine) => (schedulingEmail(p) ?? p.value.replace(/^mailto:/i, "")).toLowerCase();
 
 /** RFC 5545 §3.3.8: an INTEGER goes no higher. */
 export const MAX_SEQUENCE = 2 ** 31 - 1;

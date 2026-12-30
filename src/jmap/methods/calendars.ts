@@ -917,13 +917,13 @@ class Scheduling {
     const announced = await this.announces(calHref);
     // See plan for who sends answers.
     const allOurs = announced === false && (this.sender !== "server" || guestCopy);
-    const stored = new Map(before ? everybody(before).map((p) => [p.email.toLowerCase(), p.agent]) : []);
+    const stored = new Map(before ? everybody(before).map((p) => [(p.email || p.calendarAddress || "").toLowerCase(), p.agent]) : []);
     const lists = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>)].map((e) => e.participants);
     for (const list of lists) {
       for (const p of Object.values((list ?? {}) as Record<string, Record<string, unknown>>)) {
         const roles = (p.roles ?? {}) as Record<string, boolean>;
         if (p.scheduleAgent === "none") continue;
-        const email = String(p.email ?? "").toLowerCase();
+        const email = String(p.email || p.calendarAddress || "").toLowerCase();
         const isNew = !stored.has(email);
         if (guestCopy ? !roles.owner : roles.owner) {
           if (announced !== null) delete p.scheduleAgent;

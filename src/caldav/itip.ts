@@ -11,7 +11,7 @@ import { fold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { isPlainAddress } from "../mapping/buildMime.js";
 import { applyPatch } from "../jmap/methods/dav.js";
-import { componentsInSlices, endOf, eventToIcalInSlices, generatedZone, occurrenceKey, prop, rawComponent, rawLine, yearOfStart, type Component, type JsEvent } from "./ical.js";
+import { componentsInSlices, endOf, eventToIcalInSlices, generatedZone, occurrenceKey, prop, rawComponent, rawLine, schedulingEmail, yearOfStart, type Component, type JsEvent } from "./ical.js";
 
 /** An event as it is stored: read, and the file itself. */
 export interface StoredEvent {
@@ -22,6 +22,7 @@ export interface StoredEvent {
 export interface Person {
   name: string;
   email: string;
+  calendarAddress?: string;
   owner: boolean;
   attendee: boolean;
   /** participationStatus */
@@ -90,6 +91,7 @@ export function peopleOf(participants: unknown): Person[] {
     return {
       name: typeof p.name === "string" ? p.name : "",
       email: String(p.email ?? ""),
+      calendarAddress: typeof p.calendarAddress === "string" ? p.calendarAddress : "",
       owner: roles.owner === true,
       attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
       status: String(p.participationStatus ?? "needs-action"),
@@ -187,11 +189,12 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const live = (ev: JsEvent | null) => (ev && ev.status !== "cancelled" ? ev : null);
   const was = live(before);
   const is = live(after);
+  const personKey = (p: Person) => lower(p.email || p.calendarAddress || "");
   const guests = (participants: unknown): Map<string, Person> =>
     new Map(
       peopleOf(participants)
-        .filter((p) => p.attendee && p.agent !== "none" && lower(p.email) !== lower(organizer))
-        .map((p) => [lower(p.email), p]),
+        .filter((p) => p.attendee && p.agent !== "none" && (!p.email || lower(p.email) !== lower(organizer)))
+        .map((p) => [personKey(p), p]),
     );
   const wasGuests = guests(was?.participants);
   const isGuests = guests(is?.participants);
@@ -236,7 +239,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   const unreachable = new Set<string>();
   // Without an @ it is no mistyped address but another kind of name, as
   // calendar servers give rooms. Mistyped ones are refused when sending.
-  const hasAddress = (p: Person) => p.email.includes("@") || (unreachable.add(p.email), false);
+  const hasAddress = (p: Person) => p.email.includes("@") || (unreachable.add(p.email || p.calendarAddress || ""), false);
   const cancels = (p: Person) => {
     if (!hasAddress(p)) return false;
     if (reach.invited(p.email)) return true;
@@ -304,7 +307,7 @@ const ANSWER_LINES = new Set(["UID", "DTSTAMP", "SEQUENCE", "RECURRENCE-ID", "DT
 // event, and SENT-BY, which would name another sender.
 const NOT_TOLD = (name: string) => name.startsWith("SCHEDULE-") || name.startsWith("X-") || name === "SENT-BY";
 
-const addressOf = (p: ParsedLine) => lower(p.value.replace(/^mailto:/i, ""));
+const addressOf = (p: ParsedLine) => lower(schedulingEmail(p) ?? p.value.replace(/^mailto:/i, ""));
 
 /** Turns VEVENTs into a message: only the lines in `lines`, and of the attendees only `attendees`. */
 function calendarData(

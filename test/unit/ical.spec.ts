@@ -816,3 +816,27 @@ it("imports an added RDATE with its own details without emitting RDATE for regul
   expect(out).toMatch(/RECURRENCE-ID:20270108T090000Z[\s\S]*SUMMARY:Extra/);
   expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*SUMMARY:Moved/);
 });
+
+it("keeps non-mailto calendar URIs separate from scheduling email addresses", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z",
+    "ORGANIZER:https://example.org/user",
+    "ATTENDEE;EMAIL=org@example.org:https://example.org/user",
+    "ATTENDEE;EMAIL=ben@example.org:urn:uuid:123",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const ev = icalToEvent(data, "e", "c")!;
+  expect(Object.values(ev.participants!)).toMatchObject([
+    { email: "org@example.org", calendarAddress: "https://example.org/user" },
+    { email: "ben@example.org", calendarAddress: "urn:uuid:123" },
+  ]);
+  const out = eventToIcal({ ...ev, title: "New" }, data).replace(/\r\n /g, "");
+  expect(out).toContain("ORGANIZER;EMAIL=org@example.org:https://example.org/user");
+  expect(out).toMatch(/ATTENDEE;.*EMAIL=ben@example\.org.*:urn:uuid:123/);
+
+  const withEmptyCalAddr = eventToIcal({
+    uid: "b", start: "2027-01-04T09:00:00", timeZone: "Etc/UTC", duration: "PT1H",
+    participants: { p1: { "@type": "Participant", email: "alice@example.org", calendarAddress: "", roles: { attendee: true } } },
+  });
+  expect(withEmptyCalAddr).toContain("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@example.org");
+});
