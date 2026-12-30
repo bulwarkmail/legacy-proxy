@@ -1144,3 +1144,12 @@ it("keeps entry ids stable on replace and reports re-keyed maps on remove", asyn
   expect(card!.media).toEqual({ m1: expect.objectContaining({ kind: "logo", uri: logo }) });
   expect(card!.onlineServices).toEqual({ os1: expect.objectContaining({ uri: "xmpp:two@example.test" }) });
 });
+
+it("creates contacts inside a book listed without a trailing slash", async () => {
+  const path = dav.addBook("personal", "Personal");
+  dav.books.set(path.slice(0, -1), dav.books.get(path)!);
+  dav.books.delete(path);
+  const created = await contactCardSet({ accountId: "7", create: { a: { name: { full: "Ana" } } } }, ctx);
+  expect(created.notCreated).toBeNull();
+  expect(dav.calls.find((c) => c.method === "PUT")!.path.startsWith(path)).toBe(true);
+});

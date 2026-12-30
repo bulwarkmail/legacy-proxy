@@ -569,7 +569,7 @@ export async function contactCardSet(
       const vcard = serializeVCard(card);
       // Only unreserved characters in the file name so the href the server
       // echoes back in PROPFIND matches what we stored in the id.
-      const resourceHref = `${picked.book.href}${crypto.randomUUID()}.vcf`;
+      const resourceHref = `${withoutTrailingSlashes(picked.book.href)}/${crypto.randomUUID()}.vcf`;
       await client.putResource(resourceHref, vcard);
       const id = cardId(picked.book.href, resourceHref);
       (out.created ??= {})[tempId] = { id, ...(input["uid"] === uid ? {} : { uid }) };

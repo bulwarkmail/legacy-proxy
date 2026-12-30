@@ -1084,7 +1084,7 @@ export async function calendarEventSet(
         let after = await write();
         // The resource name only has to be unique in the collection; the UID is,
         // and keeping to a safe character set spares us URL-encoding questions.
-        const hrefOf = (uid: string) => `${cal.href}${uid.replace(/[^\w.@-]/g, "_")}.ics`;
+        const hrefOf = (uid: string) => `${withoutTrailingSlashes(cal.href)}/${uid.replace(/[^\w.@-]/g, "_")}.ics`;
         const isThere = async (uid: string) => (await client.fetchEvents(cal.href, [hrefOf(uid)])).length > 0;
         const earlier = !mayBeSent ? null
           : args.sendSchedulingMessages && !savesAnyway ? await scheduling.earlierTry(cal.href, after)

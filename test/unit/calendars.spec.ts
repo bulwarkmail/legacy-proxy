@@ -861,3 +861,16 @@ it("keeps a changed day's sequence when a reply echoes the series sequence", asy
   expect(result.notUpdated).toBeNull();
   expect(store.get("/cal/u/work/1.ics")!.data.match(/^SEQUENCE:\d+/gm)).toEqual(["SEQUENCE:1", "SEQUENCE:5"]);
 });
+
+it("creates events inside calendars listed without a trailing slash", async () => {
+  collections.clear();
+  collections.set("/cal/u/work", { name: "Work" });
+  const ctx = plainCtx();
+  const [cal] = (await calendarGet({ accountId: "1" }, ctx)).list;
+  const res = await calendarEventSet(
+    { accountId: "1", create: { n: { calendarIds: { [cal!.id]: true }, uid: "inside", title: "New", start: "2027-01-04T10:00:00", duration: "PT1H" } } },
+    ctx,
+  );
+  expect(res.notCreated).toBeNull();
+  expect(store.has("/cal/u/work/inside.ics")).toBe(true);
+});
