@@ -16,7 +16,8 @@ import type { CalendarProps } from "../../caldav/client.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { log } from "../../util/log.js";
 import type { Credentials } from "../../auth/credentials.js";
-import type { InvitationSender, ProviderConfig } from "../../util/config.js";
+import type { DavConfig, InvitationSender, ProviderConfig } from "../../util/config.js";
+import { shareWith, sharesOf, type ShareAccess } from "../../sharing/owncloud.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, peopleOf, type Person, type StoredEvent } from "../../caldav/itip.js";
@@ -57,6 +58,9 @@ const rights = (writable: boolean) => ({
   mayDelete: writable,
 });
 
+/** What a sharee may do: ownCloud and Nextcloud know reading, and reading and writing. */
+const shareeRights = (access: ShareAccess) => ({ ...rights(access === "read-write"), mayShare: false, mayDelete: false });
+
 export function calendarsAvailable(provider: ProviderConfig): boolean {
   return provider.caldav != null;
 }
@@ -77,7 +81,8 @@ function splitEventId(id: string): { calHref: string; href: string } | null {
 
 function state(cals: CalendarInfo[]): string {
   const h = crypto.createHash("sha1");
-  for (const c of cals) h.update(`${c.href}\u0000${c.ctag ?? ""}\u0000`);
+  // Who a calendar is shared with is not in its ctag. A calendar that is not shared counts as before.
+  for (const c of cals) h.update(`${c.href}\u0000${c.ctag ?? ""}\u0000${c.sharing?.invite ? `${c.sharing.invite}\u0000` : ""}`);
   return h.digest("base64url").slice(0, 16);
 }
 
@@ -158,7 +163,7 @@ function defaultCalendar(cals: CalendarInfo[]): CalendarInfo | undefined {
   return cals.find((c) => canWriteContent(c.privileges)) ?? cals[0];
 }
 
-function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
+function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[], dav: DavConfig | null | undefined) {
   return {
     id: encodeId(c.href),
     name: c.displayName,
@@ -172,7 +177,7 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
     defaultAlertsWithTime: null,
     defaultAlertsWithoutTime: null,
     timeZone: null,
-    shareWith: null,
+    shareWith: shareWith(sharesOf("caldav", dav, c.sharing), shareeRights),
     myRights: rights(canWriteContent(c.privileges)),
   };
 }
@@ -180,7 +185,7 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
 export async function calendarGet(args: { accountId: string; ids?: string[] | null }, ctx: CalendarCtx) {
   checkAccount(args.accountId, ctx);
   const cals = await makeClient(ctx).listCalendars();
-  const all = cals.map(projectCalendar);
+  const all = cals.map((c, i) => projectCalendar(c, i, cals, ctx.provider.caldav));
   const ids = args.ids ?? null;
   return {
     accountId: args.accountId,
@@ -209,11 +214,13 @@ const CALENDAR_FIXED: Record<string, unknown> = {
 };
 const CALENDAR_SERVER_SET = new Set(["id", "isDefault", "myRights"]);
 
-function calendarPropsFrom(patch: Record<string, unknown>, creating: boolean): CalendarProps {
+/** `shared`: who the calendar is shared with now, which a client may send back as it is. */
+function calendarPropsFrom(patch: Record<string, unknown>, creating: boolean, shared: unknown = null): CalendarProps {
+  const fixed: Record<string, unknown> = { ...CALENDAR_FIXED, shareWith: shared };
   const bad = Object.keys(patch).filter((k) => {
     if (CALENDAR_WRITABLE.has(k)) return false;
     if (CALENDAR_SERVER_SET.has(k)) return creating;
-    return !(k in CALENDAR_FIXED) || JSON.stringify(patch[k]) !== JSON.stringify(CALENDAR_FIXED[k]);
+    return !(k in fixed) || JSON.stringify(patch[k]) !== JSON.stringify(fixed[k]);
   });
   if (bad.length) throw new JmapError("invalidProperties", `can't be set on this server: ${bad.join(", ")}`, { properties: bad });
   const props: CalendarProps = {};
@@ -315,7 +322,8 @@ export async function calendarSet(
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
       }
-      await client.updateCalendarProps(cal.href, calendarPropsFrom(patch ?? {}, false));
+      const shared = shareWith(sharesOf("caldav", ctx.provider.caldav, cal.sharing), shareeRights);
+      await client.updateCalendarProps(cal.href, calendarPropsFrom(patch ?? {}, false, shared));
       requested.set(id, patch ?? {});
       (out.updated ??= {})[id] = null;
     } catch (e) {
@@ -367,7 +375,7 @@ export async function calendarSet(
     const kept = (id: string) => {
       const i = cals.findIndex((c) => encodeId(c.href) === id);
       if (i < 0) return {};
-      const now = projectCalendar(cals[i]!, i, cals) as Record<string, unknown>;
+      const now = projectCalendar(cals[i]!, i, cals, ctx.provider.caldav) as Record<string, unknown>;
       const asked = requested.get(id) ?? {};
       return Object.fromEntries(
         [...CALENDAR_WRITABLE].filter((k) => k in asked && JSON.stringify(normalise(k, asked[k])) !== JSON.stringify(normalise(k, now[k]))).map((k) => [k, now[k]]),

@@ -8,7 +8,7 @@
 
 import type { Credentials } from "../auth/credentials.js";
 import { CalDavClient } from "../caldav/client.js";
-import { CardDavClient, davOptions, extractHref, splitResponses, textOf } from "../carddav/client.js";
+import { CardDavClient, davOptions, extractHref, splitResponses, textOf, type DavSharing } from "../carddav/client.js";
 import { davFeaturesOf, davServerKey, forgetDavFeatures, type DavService } from "../carddav/features.js";
 import { b64uDecode, b64uEncode } from "../util/base64url.js";
 import type { DavConfig, ProviderConfig } from "../util/config.js";
@@ -84,6 +84,59 @@ export function forgetSharing(provider: ProviderConfig): void {
     const dav = provider[service];
     if (dav) forgetDavFeatures(davServerKey(service, dav));
   }
+}
+
+// -- who a collection is shared with ------------------------------------------
+
+export type ShareAccess = "read" | "read-write";
+
+export interface DavShare {
+  /** The sharee as the server names them, "principal:principals/groups/Staff%20Team": the name a change of the share takes. */
+  href: string;
+  /** The same as a principal URI, "principals/groups/Staff Team". */
+  principal: string;
+  access: ShareAccess;
+}
+
+/**
+ * Whether the server writes the name of a group as PHP's urlencode gives it,
+ * which Nextcloud does and ownCloud doesn't: "a+b" is "a%2Bb" on the first
+ * and "a+b" on the second, where "Staff+Team" of the first would be another
+ * group. Nextcloud is known by the `nc-…` names in its DAV header.
+ */
+function encodesGroups(service: DavService, dav: DavConfig): boolean {
+  return davFeaturesOf(davServerKey(service, dav))?.some((name) => name.startsWith("nc-")) ?? false;
+}
+
+/**
+ * Who one of the user's own collections is shared with, on a server that
+ * shares; null for a collection of someone else's, which ownCloud lists the
+ * sharees of as well, and on any other server.
+ */
+export function sharesOf(service: DavService, dav: DavConfig | null | undefined, sharing: DavSharing | undefined): DavShare[] | null {
+  if (!dav || !sharing?.owned || !sharesKnown(service, dav)) return null;
+  const encoded = encodesGroups(service, dav);
+  const out: DavShare[] = [];
+  for (const user of elements(sharing.invite ?? "", "user")) {
+    const href = extractHref(user.content) ?? "";
+    const m = /^principal:principals\/(users|groups)\/(.+)$/.exec(href);
+    if (!m) continue;
+    let name = m[2]!;
+    try {
+      if (m[1] === "groups" && encoded) name = decodeURIComponent(name.replace(/\+/g, " "));
+    } catch {
+      continue;
+    }
+    const principal = `principals/${m[1]}/${name}`;
+    if (principalUriOf(principalId(principal)) === null) continue;
+    out.push({ href, principal, access: firstElement(user.content, "read-write") ? "read-write" : "read" });
+  }
+  return out;
+}
+
+/** JMAP's `shareWith`: the rights of each sharee by Principal id, null when there is none. */
+export function shareWith<R>(shares: DavShare[] | null, rights: (access: ShareAccess) => R): Record<string, R> | null {
+  return shares?.length ? Object.fromEntries(shares.map((s) => [principalId(s.principal), rights(s.access)])) : null;
 }
 
 // -- ids ----------------------------------------------------------------------
