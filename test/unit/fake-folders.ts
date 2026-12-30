@@ -14,6 +14,7 @@ export interface FakeMessage {
   uid: number;
   flags: Set<string>;
   messageId: string;
+  source: Buffer;
   size: number;
   internalDate: Date;
 }
@@ -164,16 +165,16 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
         ...(path === "Trash" ? { specialUse: "\\Trash" } : {}),
         status: { path, messages: f.messages.length, unseen: f.unseen ?? 0, uidNext: f.next, uidValidity: BigInt(f.uidValidity), ...(f.modseq ? { highestModseq: f.modseq } : {}) },
       })),
-    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean } = {}) {
+    fetch: async function* (range: string, query: { internalDate?: boolean; envelope?: boolean; source?: unknown } = {}) {
       if (query.internalDate && !query.envelope) calls.push(`DATES ${range}`);
       const last = Math.max(0, ...open().messages.map((m) => m.uid));
       for (const m of pick(range.replace("*", String(last)))) {
-        yield { uid: m.uid, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
+        yield { uid: m.uid, source: m.source, envelope: { messageId: m.messageId }, size: m.size, internalDate: m.internalDate, flags: m.flags };
       }
     },
     fetchOne: async (range: string) => {
       const m = pick(range)[0];
-      return m ? { uid: m.uid, envelope: { messageId: m.messageId } } : false;
+      return m ? { uid: m.uid, source: m.source, envelope: { messageId: m.messageId } } : false;
     },
     messageFlagsSet: async (range: number[], flags: string[]) => setFlags(range, flags, (m, kept) => (m.flags = new Set(kept))),
     messageFlagsAdd: async (range: number[], flags: string[]) => setFlags(range, flags, (m, kept) => kept.forEach((f) => m.flags.add(f))),
@@ -195,7 +196,7 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     append: async (dest: string, raw: Buffer, flags: string[] = []) => {
       calls.push(`APPEND ${dest}`);
       const messageId = /^message-id:\s*(\S+)/im.exec(raw.toString("latin1"))?.[1] ?? "";
-      const uid = put(dest, { flags: new Set(flags), messageId, size: raw.length, internalDate: new Date() });
+      const uid = put(dest, { flags: new Set(flags), messageId, source: raw, size: raw.length, internalDate: new Date() });
       return { destination: dest, ...(caps.has("UIDPLUS") ? { uid, uidValidity: BigInt(folders[dest]!.uidValidity) } : {}) };
     },
   };
@@ -221,7 +222,8 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
     },
     /** Puts a message into a folder and returns its email id. */
     add: (name: string, messageId = `<m${folders[name]!.next}@test>`, internalDate = new Date("2026-12-14T10:00:00Z"), flags: string[] = []) => {
-      const uid = put(name, { flags: new Set(flags), messageId, size: 100, internalDate });
+      const source = Buffer.from(`Message-ID: ${messageId}\r\n\r\n`.padEnd(100));
+      const uid = put(name, { flags: new Set(flags), messageId, source, size: source.length, internalDate });
       return encodeEmailId({ accountIdx: account.id, mailboxIdx: idx[name]!, uidvalidity: folders[name]!.uidValidity, uid });
     },
     emailId: (name: string, uid: number, uidvalidity = folders[name]!.uidValidity) =>

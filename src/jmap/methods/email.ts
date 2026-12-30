@@ -1871,26 +1871,60 @@ interface CreatedEmailResult {
 }
 
 /**
- * The UID a message just stored in `folder` got, for servers that don't tell
- * (no UIDPLUS): the newest message with its Message-ID, or without one the
- * newest message.
+ * Captures UIDNEXT and UIDVALIDITY before an APPEND or COPY on servers without
+ * UIDPLUS, so only messages arriving after this fence are inspected.
  */
-async function newestUid(
+async function beforeStore(ctx: MailCtx, folder: MailboxLookup) {
+  if (ctx.client.capabilities?.has("UIDPLUS")) return null;
+  const s = await ctx.client.status(folder.name, { uidNext: true, uidValidity: true }).catch(() => null);
+  if (!s || !s.uidNext || !s.uidValidity) return null;
+  return { first: s.uidNext, validity: Number(s.uidValidity) };
+}
+
+function reconcileStore(ctx: MailCtx): never {
+  invalidateSearchCacheForAccount(ctx.account.id);
+  changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
+  ctx.store.bumpState(ctx.account.id, "mailbox");
+  throw new JmapError("serverPartialFail", "Mail may have been stored. Refresh the folder before retrying.");
+}
+
+// Only a unique byte-for-byte match among UIDs at or after the pre-store fence
+// identifies the stored mail. Sizes are checked first so unrelated large
+// messages arriving concurrently are never downloaded.
+async function identifyStore(
   ctx: MailCtx,
   folder: MailboxLookup,
-  messageId: string | null,
+  fence: Awaited<ReturnType<typeof beforeStore>>,
+  raw: Buffer,
 ): Promise<{ uid: number; uidvalidity: number }> {
-  return await withMailbox(ctx.client, folder.name, async () => {
-    // Without a NOOP a folder that was open already doesn't show the message.
+  if (!fence) return reconcileStore(ctx);
+  const uid = await withMailbox(ctx.client, folder.name, async () => {
     await ctx.client.noop();
-    const query = messageId ? { header: { "message-id": messageId } } : { uid: "*" };
-    const uids = await ctx.client.search(query, { uid: true });
-    if (!Array.isArray(uids) || uids.length === 0) {
-      throw new JmapError("serverFail", "the message was stored, but the mail server does not list it");
+    const box = ctx.client.mailbox;
+    if (!box || Number(box.uidValidity) !== fence.validity) return null;
+    const candidates: number[] = [];
+    for await (const m of ctx.client.fetch(`${fence.first}:*`, { uid: true, size: true }, { uid: true })) {
+      if (m.uid >= fence.first && m.size === raw.length) candidates.push(m.uid);
     }
-    const live = ctx.client.mailbox && typeof ctx.client.mailbox === "object" ? ctx.client.mailbox.uidValidity : undefined;
-    return { uid: uids.reduce((a, b) => Math.max(a, b)), uidvalidity: Number(live ?? folder.uidvalidity) };
-  });
+    if (candidates.length === 0) return null;
+    let match: number | null = null;
+    let ambiguous = false;
+    for await (const m of fetchByUid(ctx.client, candidates, {
+      uid: true,
+      source: { start: 0, maxLength: raw.length + 1 },
+    })) {
+      if (!m.source) {
+        ambiguous = true;
+        continue;
+      }
+      if (!m.source.equals(raw)) continue;
+      if (match !== null) ambiguous = true;
+      match = m.uid;
+    }
+    return ambiguous ? null : match;
+  }).catch(() => null);
+  if (!uid) return reconcileStore(ctx);
+  return { uid, uidvalidity: fence.validity };
 }
 
 /** Stores a message in a folder and returns the email id it got. */
@@ -1901,6 +1935,7 @@ async function appendMessage(
   flags: string[],
   idate: Date | undefined,
 ): Promise<string> {
+  const fence = await beforeStore(ctx, folder);
   let res;
   try {
     res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
@@ -1915,9 +1950,9 @@ async function appendMessage(
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
   const stored =
-    res.uid != null && res.uidValidity != null
+    res.uid != null && res.uid > 0 && res.uidValidity != null && Number(res.uidValidity) > 0
       ? { uid: res.uid, uidvalidity: Number(res.uidValidity) }
-      : await newestUid(ctx, folder, messageIdOf(raw.subarray(0, 256 * 1024)));
+      : await identifyStore(ctx, folder, fence, raw);
   return encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, ...stored });
 }
 
@@ -2623,20 +2658,25 @@ async function applyEmailCopy(
     }
   }
 
-  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { messageId: string | null }>(ctx.client, srcMbox.name, async () => {
+  const fence = await beforeStore(ctx, target);
+  const copied = await withMailbox<{ uid: number; uidvalidity: number } | { raw: Buffer }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
     const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
     if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
     noteOwnChange(ctx.account.id, target.name, 1);
     // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
     const uid = res.uidMap?.get(srcParts.uid);
-    if (uid !== undefined && res.uidValidity != null) return { uid, uidvalidity: Number(res.uidValidity) };
+    if (uid !== undefined && uid > 0 && res.uidValidity != null && Number(res.uidValidity) > 0) {
+      return { uid, uidvalidity: Number(res.uidValidity) };
+    }
     // A COPY of a UID the folder doesn't hold is answered with OK.
-    const src = await ctx.client.fetchOne(`${srcParts.uid}`, { uid: true, envelope: true }, { uid: true });
+    const src = await ctx.client.fetchOne(String(srcParts.uid), { uid: true, source: true }, { uid: true })
+      .catch(() => reconcileStore(ctx));
     if (!src) throw notFound();
-    return { messageId: src.envelope?.messageId ?? null };
+    if (!src.source) return reconcileStore(ctx);
+    return { raw: src.source };
   });
-  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await newestUid(ctx, target, copied.messageId);
+  const { uid: newUid, uidvalidity } = "uid" in copied ? copied : await identifyStore(ctx, target, fence, copied.raw);
 
   // Apply keyword changes on the new copy if requested. As with a create or an
   // import, a flag the folder doesn't keep is left out: the copy is made, and
