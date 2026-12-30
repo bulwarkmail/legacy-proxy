@@ -11,7 +11,7 @@ import type { ImapPool } from "../../imap/pool.js";
 import { checkEnvelope, envelopeAddress, refuseMailFrom, refuseRecipients, submit, type SubmitResult } from "../../smtp/submit.js";
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
-import { applyEmailUpdate } from "./email.js";
+import { applyEmailUpdate, filesDraftInSent } from "./email.js";
 import { refreshMailboxCounts } from "./mailbox.js";
 import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
@@ -372,12 +372,10 @@ function deliveryStatusOf(rcptTo: string[], result: SubmitResult): Record<string
 }
 
 /** What the client wants done with a sent draft: the patch for Email/set, `{ mailboxIds: {} }` to delete it. Null for nothing. */
-function afterSending(args: EmailSubmissionSetArgs, tempId: string, gmail: boolean): Record<string, unknown> | null {
+function afterSending(args: EmailSubmissionSetArgs, tempId: string): Record<string, unknown> | null {
   const isIt = (ref: string) => (ref.startsWith("#") ? ref.slice(1) : ref) === tempId;
   if ((args.onSuccessDestroyEmail ?? []).some(isIt)) return { mailboxIds: {} };
-  const patch = Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1];
-  // Gmail files the sent copy itself, see below.
-  return patch ? (gmail ? { mailboxIds: {} } : (patch as Record<string, unknown>)) : null;
+  return Object.entries(args.onSuccessUpdateEmail ?? {}).find(([ref]) => isIt(ref))?.[1] ?? null;
 }
 
 /** For a mail that went out: a fault of the database may not tell the client that it didn't. */
@@ -498,7 +496,7 @@ async function sendOnce(
   const notCreated: Record<string, SetError> = {};
   // Track which submission tempIds succeeded so we can apply
   // onSuccessUpdateEmail / onSuccessDestroyEmail keyed by `#tempId`.
-  const successByTempId = new Map<string, { emailId: string }>();
+  const successByTempId = new Map<string, { emailId: string; filing: boolean }>();
 
   for (const [tempId, payload] of Object.entries(args.create ?? {})) {
     try {
@@ -525,7 +523,9 @@ async function sendOnce(
       const env = await resolveEnvelope(raw, payload.envelope ?? null);
       const identityId = verifySubmissionIdentity(raw, env.from, payload.identityId, identities);
       const outgoing = gmail ? withFreshMessageId(stripBccHeader(raw)) : stripBccHeader(raw);
-      const after = afterSending(args, tempId, gmail);
+      const patch = afterSending(args, tempId);
+      const filing = gmail && patch !== null && filesDraftInSent(payload.emailId, patch, ctx);
+      const after = filing ? { mailboxIds: {} } : patch;
       if (after) ctx.store.putSending(ctx.account.id, payload.emailId, false, after);
       const result = await submit({
         provider,
@@ -569,7 +569,7 @@ async function sendOnce(
       };
       created[tempId] = sub;
       rememberSubmission(ctx.account.id, sub);
-      successByTempId.set(tempId, { emailId: payload.emailId });
+      successByTempId.set(tempId, { emailId: payload.emailId, filing });
     } catch (e) {
       const smtp = e as { response?: string; responseCode?: number; command?: string; code?: string };
       log.warn(
@@ -631,7 +631,7 @@ async function sendOnce(
     if (skipDestroy.has(ok.emailId)) continue;
     // Gmail's SMTP server has already filed the sent copy in Sent (see
     // withFreshMessageId), so the draft goes instead of being filed again.
-    if (gmail) {
+    if (ok.filing) {
       try {
         await apply(ok.emailId, { mailboxIds: {} });
         implicitDestroyed.push(ok.emailId);

@@ -181,8 +181,34 @@ describe("a proxy that ends while it sends", () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
+  it("stars a Gmail draft after sending and records the same action for recovery", async () => {
+    const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
+    const patch = { "keywords/$flagged": true };
+    let noted: unknown;
+    vi.mocked(submit).mockReset().mockImplementation(async () => {
+      noted = f.sending();
+      return accepted as never;
+    });
+    const res = await f.send({ onSuccessUpdateEmail: { "#s": patch } });
+    expect(res.notCreated).toBeNull();
+    expect(noted).toEqual([[false, patch]]);
+    expect(f.folders.Drafts!.messages[0]?.flags.has("\\Flagged")).toBe(true);
+  });
+
+  it("refuses a change Gmail cannot make to the automatically filed copy before sending", async () => {
+    const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const res = await f.send({ onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent"), "keywords/$flagged": true } } });
+    expect(res.notCreated?.s).toBeDefined();
+    expect(submit).not.toHaveBeenCalled();
+    expect(f.where()).toEqual(["Drafts"]);
+  });
+
   it("deletes the draft on Gmail, which files the sent mail itself", async () => {
     const f = setup("gmail");
+    await listMailboxes(f.ctx.client, f.account, f.ctx.store);
     let noted: unknown;
     vi.mocked(submit).mockReset().mockImplementation(async () => {
       noted = f.sending();

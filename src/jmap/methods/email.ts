@@ -1439,6 +1439,33 @@ function computeNewMailboxIds(
   return [...next];
 }
 
+// Gmail files its own Sent copy. Only a draft being filed there can be
+// discarded, and the proxy cannot edit the flags of that automatic copy.
+export function filesDraftInSent(id: string, patch: Record<string, unknown>, ctx: MailCtx): boolean {
+  const { mailboxIdx } = locateEmail(id, ctx);
+  const accountIdx = ctx.account.id;
+  const resolved = resolvePatch(patch);
+  const target = computeNewMailboxIds(resolved, encodeMailboxId({ accountIdx, mailboxIdx }));
+  if (target?.length !== 1) return false;
+  let dest: { id: number };
+  try {
+    dest = lookupMailboxByEncodedId(ctx.store, accountIdx, target[0]!);
+  } catch {
+    return false;
+  }
+  const hasRole = ctx.store.prep("SELECT 1 FROM mailbox WHERE account_id=? AND id=? AND role=?");
+  if (!hasRole.get(accountIdx, mailboxIdx, "drafts") || !hasRole.get(accountIdx, dest.id, "sent")) return false;
+  if (
+    (resolved.keywordSet && (!resolved.keywordSet.$seen || Object.keys(resolved.keywordSet).length !== 1)) ||
+    [...resolved.keywordAdd].some((kw) => kw !== "$seen") ||
+    [...resolved.keywordRemove].some((kw) => kw !== "$draft") ||
+    resolved.rejectedProperties.length
+  ) {
+    throw invalidArguments("Cannot change properties on Gmail's automatic Sent copy");
+  }
+  return true;
+}
+
 // What an Email/set did, by the ids the messages have now.
 interface EmailChanges {
   created: string[];
