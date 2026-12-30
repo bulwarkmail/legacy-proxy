@@ -252,3 +252,49 @@ it.each([
   expect((await threadGet({ accountId, ids: [id] }, ctx)).list[0]!.emailIds).toHaveLength(2);
   expect(opened).toEqual(["Sent"]);
 });
+
+it("drops stale cached members from an emptied folder and from a rolled uidvalidity before first scan", async () => {
+  const account = store.upsertAccount({ slug: "d", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  const inbox = (store.prep(`INSERT INTO mailbox(account_id, name, total) VALUES(?, 'INBOX', 1) RETURNING id`).get(account.id) as { id: number }).id;
+  const archive = (store.prep(`INSERT INTO mailbox(account_id, name, total) VALUES(?, 'Archive', 0) RETURNING id`).get(account.id) as { id: number }).id;
+  const kept = encodeEmailId({ accountIdx: account.id, mailboxIdx: inbox, uidvalidity: 1, uid: 1 });
+  store.upsertEmailCacheRows([
+    { accountId: account.id, mailboxId: inbox, uidvalidity: 1, uid: 1, threadId: "T1", internaldate: 1_000 },
+    { accountId: account.id, mailboxId: archive, uidvalidity: 1, uid: 2, threadId: "T1", internaldate: 2_000 },
+  ]);
+  store.putMailboxScan({ account_id: account.id, mailbox_id: inbox, uidvalidity: 1, uidnext: 2, messages: 1, scanned_at: Date.now() });
+  const client = {
+    list: async () => [
+      folder("INBOX", "\\Inbox", { messages: 1, uidNext: 2 }),
+      folder("Archive", "\\Archive", { messages: 0, uidNext: 3 }),
+    ],
+  } as unknown as ImapFlow;
+  const res = await threadGet({ accountId: String(account.id), ids: ["T1"] }, { account, client, store });
+  expect(res.list).toEqual([{ id: "T1", emailIds: [kept] }]);
+});
+
+it("drops pre-scan cached rows under an old uidvalidity when a large folder is scanned", async () => {
+  const account = store.upsertAccount({ slug: "e", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  const inbox = (store.prep(`INSERT INTO mailbox(account_id, name, total) VALUES(?, 'INBOX', 25000) RETURNING id`).get(account.id) as { id: number }).id;
+  // Stale row cached by Email/get under old uidvalidity 1 before the first scan.
+  store.upsertEmailCacheRows([
+    { accountId: account.id, mailboxId: inbox, uidvalidity: 1, uid: 9, threadId: "Told", internaldate: 1_000 },
+  ]);
+  const client = {
+    mailbox: null as unknown,
+    list: async () => [{
+      path: "INBOX", name: "INBOX", delimiter: "/", subscribed: true, specialUse: "\\Inbox",
+      status: { messages: 25_000, unseen: 0, uidNext: 25_001, uidValidity: 2n },
+    }],
+    getMailboxLock: async (name: string) => {
+      client.mailbox = { path: name, exists: 25_000, uidNext: 25_001, uidValidity: 2n };
+      return { release: () => {} };
+    },
+    fetch: async function* () {
+      yield { uid: 1, envelope: {}, internalDate: new Date(2_000), headers: Buffer.from("Message-ID: <new@example.org>\r\n\r\n") };
+    },
+  } as unknown as ImapFlow;
+  const res = await threadGet({ accountId: String(account.id), ids: ["Told"] }, { account, client, store });
+  expect(res.list).toEqual([]);
+  expect(res.notFound).toEqual(["Told"]);
+});

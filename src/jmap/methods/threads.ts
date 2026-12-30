@@ -133,6 +133,12 @@ async function syncMailboxScan(
   const exists = Number((mb as { exists?: number }).exists ?? 0);
 
   const scan = store.getMailboxScan(account.id, mailboxId);
+  // Email/get may have cached messages before the first scan of this folder.
+  if (!scan && uidvalidity) {
+    store
+      .prep(`DELETE FROM email_cache WHERE account_id = ? AND mailbox_id = ? AND uidvalidity <> ?`)
+      .run(account.id, mailboxId, uidvalidity);
+  }
   if (scan && scan.uidvalidity === uidvalidity && scan.uidnext === uidNext && scan.messages === exists) {
     return; // nothing arrived, nothing expunged
   }
@@ -362,9 +368,12 @@ async function rebuildThreadIndex(
       if (!row) continue;
       const scan = ctx.store.getMailboxScan(ctx.account.id, mailboxIdx);
       if (!m.myRights.mayReadItems) continue;
-      if (m.totalEmails === 0 && liveMailboxStatus(ctx.account.id, row.name)?.messages === 0 && (scan?.messages ?? 0) === 0) continue;
-      // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
+      if (m.totalEmails === 0 && live?.messages === 0) {
+        ctx.store.purgeEmailCacheMailbox(ctx.account.id, mailboxIdx);
+        continue;
+      }
+      // Flags are mutable and not in the scan, so a flags build still reads them.
       if (!wantFlags && live && scan && sameAsLastScan(live, scan)) {
         // The server has just told its status, so it's there.
         unread = 0;
@@ -469,7 +478,11 @@ async function foldersAsScanned(ctx: ThreadCtx): Promise<boolean> {
     if (row.noselect === 1) return true;
     const scan = ctx.store.getMailboxScan(ctx.account.id, row.id);
     const live = liveMailboxStatus(ctx.account.id, row.name);
-    if (live?.messages === 0 && row.total === 0 && (scan?.messages ?? 0) === 0) return true;
+    if (live?.messages === 0 && row.total === 0) {
+      return !ctx.store
+        .prep(`SELECT 1 FROM email_cache WHERE account_id = ? AND mailbox_id = ? LIMIT 1`)
+        .get(ctx.account.id, row.id);
+    }
     return live !== undefined && scan !== undefined && sameAsLastScan(live, scan);
   });
 }
@@ -477,7 +490,8 @@ async function foldersAsScanned(ctx: ThreadCtx): Promise<boolean> {
 function cachedThreadMembers(ctx: ThreadCtx, threadId: string): string[] | null {
   const rows = ctx.store
     .prep(
-      `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate FROM email_cache
+      `SELECT mailbox_id, uidvalidity, uid, thread_id, internaldate
+       FROM email_cache JOIN mailbox_scan USING (account_id, mailbox_id, uidvalidity)
        WHERE account_id = ? AND thread_id = ?
        ORDER BY internaldate ASC, uid ASC`,
     )
