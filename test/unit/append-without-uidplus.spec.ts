@@ -3,7 +3,7 @@
 // would store it again.
 
 import { expect, it } from "vitest";
-import { emailCopy, emailImport, emailSet } from "../../src/jmap/methods/email.js";
+import { emailChanges, emailCopy, emailImport, emailSet } from "../../src/jmap/methods/email.js";
 import { fakeFolders } from "./fake-folders.js";
 
 it("finds a saved draft by its Message-ID", async () => {
@@ -111,4 +111,65 @@ it("skips the pre-store STATUS check when the server advertises UIDPLUS", async 
   await emailCopy({ accountId: f.accountId, fromAccountId: f.accountId, create: { c: { id, mailboxIds: f.in("Archive") } } }, f.ctx);
   // Only the post-mutation refreshMailboxCounts STATUS calls (1 for INBOX, 1 for Archive).
   expect(statuses).toBe(2);
+});
+
+it("reports serverPartialFail and advances state when the connection drops during APPEND or COPY", async () => {
+  // Email/set create: connection dies mid-APPEND with an exception.
+  const f1 = fakeFolders(["Drafts"], ["UIDPLUS"]);
+  const beforeCreate = (await emailSet({ accountId: f1.accountId, update: {} }, f1.ctx)).newState;
+  f1.ctx.client.append = async () => {
+    Object.assign(f1.ctx.client, { usable: false });
+    throw new Error("socket closed");
+  };
+  const created = await emailSet(
+    {
+      accountId: f1.accountId,
+      create: { d: { mailboxIds: f1.in("Drafts"), bodyValues: { "1": { value: "hi" } }, textBody: [{ partId: "1" }] } },
+    },
+    f1.ctx,
+  );
+  expect(created.notCreated?.d?.type).toBe("serverPartialFail");
+  expect(created.newState).not.toBe(beforeCreate);
+  await expect(emailChanges({ accountId: f1.accountId, sinceState: beforeCreate }, f1.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+
+  // Email/import: connection dies mid-APPEND returning false.
+  const f2 = fakeFolders(["INBOX"], ["UIDPLUS"]);
+  f2.ctx.store.putUpload({
+    id: "Udrop",
+    accountId: f2.ctx.account.id,
+    ctype: "message/rfc822",
+    body: Buffer.from("From: a@example.org\r\n\r\nHi\r\n"),
+  });
+  f2.ctx.client.append = async () => {
+    Object.assign(f2.ctx.client, { usable: false });
+    return false;
+  };
+  const imported = await emailImport(
+    { accountId: f2.accountId, emails: { i: { blobId: "Udrop", mailboxIds: f2.in("INBOX") } } },
+    f2.ctx,
+  );
+  expect(imported.notCreated?.i?.type).toBe("serverPartialFail");
+  expect(imported.newState).not.toBe(imported.oldState);
+
+  // Email/copy: connection dies mid-COPY; original stays intact and client is told to refresh.
+  const f3 = fakeFolders(["INBOX", "Archive"], ["UIDPLUS"]);
+  const id = f3.add("INBOX");
+  f3.ctx.client.messageCopy = async () => {
+    Object.assign(f3.ctx.client, { usable: false });
+    return false;
+  };
+  const copied = await emailCopy(
+    {
+      accountId: f3.accountId,
+      fromAccountId: f3.accountId,
+      onSuccessDestroyOriginal: true,
+      create: { c: { id, mailboxIds: f3.in("Archive") } },
+    },
+    f3.ctx,
+  );
+  expect(copied.notCreated?.c?.type).toBe("serverPartialFail");
+  expect(copied.newState).not.toBe(copied.oldState);
+  expect(f3.folders.INBOX!.messages).toHaveLength(1);
 });

@@ -2226,12 +2226,16 @@ async function appendMessage(
   try {
     res = await ctx.client.append(folder.name, raw, flags.length ? flags : undefined, idate);
   } catch (e) {
+    if (ctx.client.usable === false) reconcileStore(ctx);
     // Why it was refused says what to do about it: a quota, a size, a mail with NUL bytes.
     const { responseStatus, responseText } = e as { responseStatus?: string; responseText?: string };
     if (responseStatus !== "NO" || !responseText) throw e;
     throw new JmapError("serverFail", `the mail server refused to store the message: ${responseText}`);
   }
-  if (!res) throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  if (!res) {
+    if (ctx.client.usable === false) reconcileStore(ctx);
+    throw new JmapError("serverFail", `APPEND to "${folder.name}" failed`);
+  }
   noteOwnChange(ctx.account.id, folder.name, 1);
   // With a UID but no UIDVALIDITY the server didn't name it: imapflow took
   // the last message of the folder, which another delivery can be.
@@ -3023,8 +3027,17 @@ async function applyEmailCopy(
       const env = meta.envelope as { messageId?: string } | undefined;
       threadId = computeThreadIdFromHeaders(parseHeaderBlock(rawHeaders), env?.messageId ?? null);
     }
-    const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
-    if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    let res;
+    try {
+      res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
+    } catch (e) {
+      if (ctx.client.usable === false) return reconcileStore(ctx);
+      throw e;
+    }
+    if (!res) {
+      if (ctx.client.usable === false) return reconcileStore(ctx);
+      throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
+    }
     noteOwnChange(ctx.account.id, target.name, 1);
     // imapflow returns `uidMap` (src UID → dst UID) when the server tells it (UIDPLUS).
     const uid = res.uidMap?.get(srcParts.uid);
