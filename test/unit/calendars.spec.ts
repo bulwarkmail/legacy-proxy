@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMember, calendarEventChanges, calendarSet, calendarUserAddresses, calendarEventGet, calendarEventParse, calendarEventQuery, calendarEventSet, calendarGet, type CalendarCtx } from "../../src/jmap/methods/calendars.js";
-import { resetCardDavCaches } from "../../src/carddav/client.js";
+import { cardDavLimits, resetCardDavCaches } from "../../src/carddav/client.js";
 import { resetCalDavCaches } from "../../src/caldav/client.js";
 import { Readable } from "node:stream";
 import type { AccountRow, Store } from "../../src/state/store.js";
@@ -46,8 +46,8 @@ let noDescription = false;
 const propOf = (body: string, name: string) => new RegExp(`<[A-Z]:${name}>([^<]*)</[A-Z]:${name}>`).exec(body)?.[1];
 const logChange = (href: string, gone: boolean) => changeLog.push({ seq: ++syncSeq, href, gone });
 // Like real servers, answer with percent-encoded hrefs (`@` -> `%40`).
-const resp = (href: string, r: { data: string; etag: string }) =>
-  `<D:response><D:href>${href.replace(/@/g, "%40")}</D:href><D:propstat><D:prop>${noEtags ? "" : `<D:getetag>${r.etag}</D:getetag>`}<C:calendar-data>${r.data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:calendar-data></D:prop></D:propstat></D:response>`;
+const resp = (href: string, r: { data: string; etag: string }, withData = true) =>
+  `<D:response><D:href>${href.replace(/@/g, "%40")}</D:href><D:propstat><D:prop>${noEtags ? "" : `<D:getetag>${r.etag}</D:getetag>`}${withData ? `<C:calendar-data>${r.data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:calendar-data>` : ""}</D:prop></D:propstat></D:response>`;
 
 beforeEach(() => {
   resetCardDavCaches();
@@ -123,7 +123,7 @@ beforeEach(() => {
       const wanted = body.includes("calendar-multiget")
         ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!))
         : [...store.keys()].filter((h) => h.startsWith(path) && store.get(h)!.data.includes("BEGIN:VEVENT"));
-      return ms(wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!)).join(""));
+      return ms(wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!, body.includes("calendar-data"))).join(""));
     }
     if (init.method === "MKCALENDAR") {
       if (collections.has(path)) return new Response("", { status: 405 });
@@ -923,4 +923,36 @@ it("keeps UTC and offset filter bounds exact instead of shifting them by timeZon
     ctx,
   );
   expect(reports[1]).toContain(`start="20261001T000000Z" end="20261031T220000Z"`);
+});
+
+it("splits oversized calendar multiget batches and leaves out a single event that exceeds the size limit", async () => {
+  const ctx = plainCtx();
+  const saved = cardDavLimits.maxResponseBytes;
+  cardDavLimits.maxResponseBytes = 12_000;
+  try {
+    store.clear();
+    const make = (i: number, size: number) =>
+      `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:big-${i}\r\nDTSTART:20261007T120000Z\r\nDTEND:20261007T130000Z\r\nSUMMARY:E ${i}\r\nDESCRIPTION:${"a".repeat(size)}\r\nEND:VEVENT\r\nEND:VCALENDAR`;
+    for (let i = 0; i < 6; i++) store.set(`/cal/u/work/e${i}.ics`, { data: make(i, 3_000), etag: `"e${i}"` });
+
+    // All 6 events together exceed 12 KB, but each fits in a smaller batch.
+    const all = await calendarEventGet({ accountId: "1" }, ctx);
+    expect(all.list.map((e) => e.title).sort()).toEqual(["E 0", "E 1", "E 2", "E 3", "E 4", "E 5"]);
+    expect(all.notFound).toEqual([]);
+
+    // One event larger than the limit by itself is skipped without breaking the others or marking it notFound.
+    resetCardDavCaches();
+    resetCalDavCaches();
+    store.set("/cal/u/work/e3.ics", { data: make(3, 20_000), etag: `"huge"` });
+    const withHuge = await calendarEventGet({ accountId: "1" }, ctx);
+    expect(withHuge.list.map((e) => e.title).sort()).toEqual(["E 0", "E 1", "E 2", "E 4", "E 5"]);
+    expect(withHuge.notFound).toEqual([]);
+    const hugeId = Buffer.from("/cal/u/work/\n/cal/u/work/e3.ics", "utf8").toString("base64url");
+    expect(await calendarEventGet({ accountId: "1", ids: [hugeId] }, ctx)).toMatchObject({ list: [], notFound: [] });
+    expect((await calendarEventSet({ accountId: "1", update: { [hugeId]: { title: "x" } } }, ctx)).notUpdated).toMatchObject({
+      [hugeId]: { type: "tooLarge" },
+    });
+  } finally {
+    cardDavLimits.maxResponseBytes = saved;
+  }
 });

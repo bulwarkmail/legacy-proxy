@@ -542,6 +542,7 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
       const res = await client.multiGetEvents(c.href, hrefs);
       hrefs = [];
       for (const r of res) {
+        if (!r.data) continue;
         const ev = await readEvent(r.data, encodeId(`${c.href}\n${r.href}`), encodeId(c.href));
         if (ev && (plan.uid === undefined || ev.uid === plan.uid) && plan.texts.every((t) => matchesText(ev, t.key, t.value))) hrefs.push(r.href);
       }
@@ -621,6 +622,10 @@ export async function calendarEventGet(args: { accountId: string; ids?: string[]
     for (const r of await client.multiGetEvents(calHref, [...hrefs.keys()])) {
       const id = hrefs.get(r.href);
       if (!id) continue;
+      if (!r.data) {
+        found.add(r.href);
+        continue;
+      }
       const ev = await readEvent(r.data, id, encodeId(calHref));
       if (ev) {
         list.push(withBothForms(ev));
@@ -1140,6 +1145,7 @@ export async function calendarEventSet(
       if (!calById.has(calId) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
         const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        if (res && !res.data) throw new JmapError("tooLarge", "the event is too large to be changed");
         const current = res && (await icalToEventInSlices(res.data, id, calId));
         if (!res || !current) throw new JmapError("notFound", "no such event");
         if ((await componentsInSlices(res.data)).some((c) => c.children.some((v) =>

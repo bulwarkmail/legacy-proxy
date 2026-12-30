@@ -5,9 +5,10 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, cachedBody, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
+  CardDavClient, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
+import { log } from "../util/log.js";
 import { elements, firstElement } from "../util/xml.js";
 
 export interface CalendarInfo {
@@ -357,12 +358,27 @@ export class CalDavClient extends CardDavClient {
 
   /** Fetch bodies from the server, bypassing the cache (writes need the current etag). */
   async fetchEvents(calHref: string, hrefs: string[]): Promise<ICalResource[]> {
+    if (hrefs.length === 0) return [];
     const body =
       `<?xml version="1.0" encoding="utf-8"?>\n` +
       `<C:calendar-multiget ${CAL_NS}><D:prop><D:getetag/><C:calendar-data/></D:prop>` +
       hrefs.map((h) => `<D:href>${escapeXml(h)}</D:href>`).join("") +
       `</C:calendar-multiget>`;
-    const xml = await this.request("REPORT", calHref, body, { Depth: "1" });
+    let xml: string;
+    try {
+      xml = await this.request("REPORT", calHref, body, { Depth: "1" });
+    } catch (e) {
+      if (!(e instanceof TooLarge)) throw e;
+      if (hrefs.length < 2) {
+        const [href] = hrefs as [string];
+        log.warn({ href, maxBytes: cardDavLimits.maxResponseBytes }, "a calendar event is too large to be read; left out");
+        const etag = freshEntry(etagCache.get(`${this.cacheKey}|${href}`), ETAG_TTL_MS)?.etag ?? null;
+        if (etag) rememberVCard(`${this.cacheKey}|${href}|${etag}`, "");
+        return [{ href, etag, data: "" }];
+      }
+      const half = hrefs.length >> 1;
+      return [...(await this.fetchEvents(calHref, hrefs.slice(0, half))), ...(await this.fetchEvents(calHref, hrefs.slice(half)))];
+    }
     // Servers may answer with a differently encoded href than we asked for
     // (`%40` for the `@` most invitation UIDs carry, or an absolute URL), and
     // callers look results up by the href they passed in, so hand that back.

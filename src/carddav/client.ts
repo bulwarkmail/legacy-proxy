@@ -216,7 +216,7 @@ export const cardDavLimits = { timeoutMs: 30_000, maxResponseBytes: 20 * 1024 * 
 const isAbort = (e: unknown) =>
   (e as { name?: unknown } | null)?.name === "TimeoutError" || (e as { name?: unknown } | null)?.name === "AbortError";
 const tooSlow = () => new JmapError("serverUnavailable", "the contacts server did not answer in time");
-class TooLarge extends JmapError {}
+export class TooLarge extends JmapError {}
 const tooLarge = () => new TooLarge("serverUnavailable", "the contacts server's answer is too large");
 
 async function fetchInTime(url: string, init: RequestInit, checked = false): Promise<Response> {
