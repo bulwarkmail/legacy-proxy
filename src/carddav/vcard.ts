@@ -472,7 +472,7 @@ function entriesOf(prop: string, value: unknown): Array<[string, unknown]> | nul
 }
 
 /** JSON with the keys in order: the same for any two values that are deeply equal. */
-function sortedJson(v: unknown): string {
+export function sortedJson(v: unknown): string {
   return JSON.stringify(v, (_k, x: unknown) =>
     x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x,
   );

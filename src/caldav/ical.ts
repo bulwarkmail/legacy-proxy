@@ -3,7 +3,7 @@
 // overrides) becomes one JSCalendar Event. Recurrences are passed through as
 // rules, not expanded - the client expands them itself.
 
-import { escapeValue, fold, parseLine, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
+import { escapeValue, fold, parseLine, sortedJson, unescapeValue, unfold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { applyPatch } from "../jmap/methods/dav.js";
 import { occurrencesAmong } from "./recurrence.js";
@@ -1070,8 +1070,8 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     if (opts.keepSequence && ownSeq) o.sequence = Number(ownSeq.value) || 0;
     const ownExtra = own ? yield* keptLines(own, o) : [];
     const ownParts = own ? new Map([...origParts, ...participantLines(own)]) : origParts;
-    // Alerts the occurrence doesn't change are the series', and so are their VALARMs.
-    const alarmSource = own && "alerts" in patch ? own : masterOrig;
+    // Equal triggers can still have different recipients or sounds on this day.
+    const alarmSource = own && ("alerts" in patch || sortedJson(yield* alerts(own)) === sortedJson(o.alerts)) ? own : masterOrig;
     const ownCustomTz = !oTz && o.showWithoutTime !== true ? customZone(own) ?? (own ? null : masterCustomTz) : null;
     const ridCustomTz = !tz && !allDay ? customZone(own, "RECURRENCE-ID") ?? masterCustomTz : null;
     yield* vevent(lines, o, oTz, o.showWithoutTime === true, ownExtra, dateLine("RECURRENCE-ID", key, tz, allDay, ridCustomTz), ownParts, own, alarmSource, stampOf(own) ?? masterStamp, own ?? masterOrig, ownCustomTz);

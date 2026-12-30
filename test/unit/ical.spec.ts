@@ -793,3 +793,13 @@ it("keeps a custom VTIMEZONE TZID on DTSTART, DTEND, EXDATE and overrides when e
   expect(out).toContain("RECURRENCE-ID;TZID=OfficeClock:20270111T090000");
   expect(out).toContain("DTSTART;TZID=OfficeClock:20270111T100000\r\nDTEND;TZID=OfficeClock:20270111T120000");
 });
+
+it("keeps an occurrence's alarm recipient when the trigger matches the series", () => {
+  const alarm = (name: string) => ["BEGIN:VALARM", "ACTION:EMAIL", "TRIGGER:-PT15M", `ATTENDEE:mailto:${name}@example.org`, "END:VALARM"];
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", ...alarm("team"), "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T100000Z", ...alarm("ben"), "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTENDEE:mailto:ben@example\.org/);
+});
