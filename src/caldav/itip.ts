@@ -463,7 +463,7 @@ const isComing = (s: string) => s === "accepted" || s === "tentative";
 export function messagesToOrganizer(before: StoredEvent | null, after: StoredEvent | null, mine: (email: string) => boolean, reach: Reach): ItipMessage[] {
   const src = after ?? before!;
   const organizer = organizerOf(src.event);
-  if (!organizer || src.event.status === "cancelled" || !reach.ours(organizer)) return [];
+  if (!organizer || organizer.agent === "none" || src.event.status === "cancelled" || !reach.ours(organizer)) return [];
   const out: ItipMessage[] = [];
   const make = messageMaker(src.event.uid, before);
   const says = digest(src.event);
@@ -482,6 +482,8 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
     const all = isAnswer(isAll) && isAll !== wasAll ? isAll : null;
     const days = new Map<string, { answer: Answer; gone: boolean }>();
     for (const key of new Set([...Object.keys(before ? overridesOf(before.event) : {}), ...Object.keys(after ? overridesOf(after.event) : {})])) {
+      const dayOrg = organizerOf(overridesOf(src.event)[key] ?? {}) ?? (before ? organizerOf(overridesOf(before.event)[key] ?? {}) : null);
+      if (dayOrg && (dayOrg.agent === "none" || !reach.ours(dayOrg))) continue;
       const a = before ? dayStatus(before.event, key) : "needs-action";
       const b = after ? dayStatus(after.event, key) : "gone";
       // Left out by the organizer before the copy was stored: nothing to answer.

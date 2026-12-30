@@ -985,3 +985,10 @@ it("declines a guest's only invited date with its own sequence when excluded", a
   expect(ics).toMatch(/METHOD:REPLY[\s\S]*RECURRENCE-ID:20270111T090000Z[\s\S]*SEQUENCE:5[\s\S]*PARTSTAT=DECLINED/);
   expect(ics).toContain("mailto:" + ME);
 });
+
+it("sends no answer or decline when the organizer disables scheduling", async () => {
+  keep("m1", invited().replace("ORGANIZER;", "ORGANIZER;SCHEDULE-AGENT=NONE;"));
+  expect((await answer("accepted")).notUpdated).toBeNull();
+  expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toBeNull();
+  expect(mails).toEqual([]);
+});

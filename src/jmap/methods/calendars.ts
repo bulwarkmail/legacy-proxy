@@ -897,7 +897,7 @@ class Scheduling {
    * the proxy. One that sends without saying so may do it at any change.
    */
   async savesQuietly(calHref: string, ev: JsEvent): Promise<boolean> {
-    if (everybody(ev).every((p) => p.owner || p.agent === "client")) return true;
+    if (everybody(ev).every((p) => p.owner || p.agent === "client" || p.agent === "none")) return true;
     const announced = await this.announces(calHref);
     if (announced === null) throw new JmapError("serverFail", UNKNOWN_SENDER.description);
     return !announced && this.sender !== "server";
