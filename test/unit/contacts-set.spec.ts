@@ -1352,3 +1352,83 @@ it("preserves vCard 4 and vCard 3 cards on converting servers and creates vCard 
   expect(createdVcf).toContain("X-ADDRESSBOOKSERVER-KIND:group");
   expect(createdVcf).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
 });
+
+it("keeps Sabre-created vCard 3.0 and 4.0 cards intact when ETag is an MD5 hash and content-type carries parameters", async () => {
+  const md5 = (s: string) => `"${createHash("md5").update(s, "utf8").digest("hex")}"`;
+  const v3Stored = [
+    "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v3",
+    "FN:Nextcloud V3", "X-ABShowAs:COMPANY", "PHOTO;ENCODING=b;TYPE=PNG:QUJD", "NOTE:old", "END:VCARD", "",
+  ].join("\r\n");
+  const v4Stored = [
+    "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v4",
+    "FN:Nextcloud V4", "KIND:org", "ANNIVERSARY:--0621", "NOTE:old", "END:VCARD", "",
+  ].join("\r\n");
+  const dualHref = dav.addBook("sabre-dual", "Sabre Dual", [
+    ["v3.vcf", v3Stored],
+    ["v4.vcf", v4Stored],
+  ]);
+  const book = dav.books.get(dualHref)!;
+  book.resources.get(`${dualHref}v3.vcf`)!.etag = md5(v3Stored);
+  book.resources.get(`${dualHref}v4.vcf`)!.etag = md5(v4Stored);
+
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const path = decodeURIComponent(new URL(url).pathname);
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && path === HOME) {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">` +
+          `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${dualHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Sabre Dual</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard; charset=utf-8" version="3.0"/><C:address-data-type content-type="text/vcard; charset=utf-8" version="4.0"/></C:supported-address-data>` +
+          `<CS:getctag>"s1"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    if (method === "REPORT" && path === dualHref) {
+      const wantsV4 = /<[^>]*address-data\b[^>]*version=["']4\.0["']/i.test(body);
+      const hrefs = Array.from(body.matchAll(/<D:href>([^<]+)<\/D:href>/g)).map((m) => m[1]!);
+      let out = "";
+      for (const h of hrefs) {
+        const r = book.resources.get(h);
+        if (!r) continue;
+        let data = r.data;
+        const isV4 = /VERSION:4\.0/i.test(data);
+        if (!wantsV4 && isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v4", "FN:Nextcloud V4",
+            "X-ABSHOWAS:COMPANY", "X-ANNIVERSARY;X-APPLE-OMIT-YEAR=1604:1604-06-21", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        } else if (wantsV4 && !isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-sabre-v3", "FN:Nextcloud V3",
+            "KIND:ORG", "PHOTO;VALUE=URI:data:image/png;base64\\,QUJD", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        }
+        out += `<D:response><D:href>${h}</D:href><D:propstat><D:prop><D:getetag>${r.etag}</D:getetag><C:address-data>${data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      }
+      return new Response(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${out}</D:multistatus>`, { status: 207 });
+    }
+    return res;
+  };
+
+  const v3Id = Buffer.from(`${dualHref}\n${dualHref}v3.vcf`, "utf8").toString("base64url");
+  const v4Id = Buffer.from(`${dualHref}\n${dualHref}v4.vcf`, "utf8").toString("base64url");
+
+  const u3 = await contactCardSet({ accountId: "7", update: { [v3Id]: { notes: { n1: { note: "new3" } } } } }, ctx);
+  expect(u3.notUpdated).toBeNull();
+  const afterV3 = book.resources.get(`${dualHref}v3.vcf`)!.data;
+  expect(afterV3).toContain("VERSION:3.0");
+  expect(afterV3).toContain("X-ABShowAs:COMPANY");
+  expect(afterV3).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+
+  const reportsBefore = dav.calls.filter((c) => c.method === "REPORT").length;
+  const u4 = await contactCardSet({ accountId: "7", update: { [v4Id]: { notes: { n1: { note: "new4" } } } } }, ctx);
+  expect(u4.notUpdated).toBeNull();
+  const afterV4 = book.resources.get(`${dualHref}v4.vcf`)!.data;
+  expect(afterV4).toContain("VERSION:4.0");
+  expect(afterV4).toContain("ANNIVERSARY:--0621");
+  // Exact MD5 ETag match proves v4 body is unconverted: only one REPORT needed.
+  expect(dav.calls.filter((c) => c.method === "REPORT").length).toBe(reportsBefore + 1);
+});

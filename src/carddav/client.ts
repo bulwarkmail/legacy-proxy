@@ -1106,7 +1106,7 @@ function supportedVCardVersions(chunk: string): string[] | null {
     const set = firstElement(content, "supported-address-data");
     if (!set) continue;
     for (const { attributes } of elements(set.content, "address-data-type")) {
-      const ct = /(?:^|\s)content-type\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.trim().toLowerCase();
+      const ct = /(?:^|\s)content-type\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.split(";")[0]?.trim().toLowerCase();
       if (ct && ct !== "text/vcard" && ct !== "text/x-vcard") continue;
       reported = true;
       const ver = /(?:^|\s)version\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.trim();

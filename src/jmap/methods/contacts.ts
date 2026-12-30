@@ -486,6 +486,20 @@ function stripAtType(o: unknown): void {
   for (const v of Object.values(r)) stripAtType(v);
 }
 
+/** Hex MD5 digest when an ETag is a 32-hex hash (as SabreDAV / Nextcloud / Baikal emit). */
+function etagMd5Hex(etag: string | null): string | null {
+  if (!etag) return null;
+  const bare = etag.trim().replace(/^W\//i, "").replace(/^"|"$/g, "");
+  return /^[0-9a-f]{32}$/i.test(bare) ? bare.toLowerCase() : null;
+}
+
+function matchesEtagMd5(data: string, etag: string | null): boolean {
+  const hex = etagMd5Hex(etag);
+  if (!hex) return false;
+  const md5 = (s: string) => crypto.createHash("md5").update(s, "utf8").digest("hex");
+  return md5(data) === hex || md5(`${data}\r\n`) === hex || md5(`${data}\n`) === hex;
+}
+
 /** Pick the (single) address book a card should live in. */
 function resolveBook(
   books: AddressBookInfo[],
@@ -599,9 +613,20 @@ export async function contactCardSet(
       const supportsV3 = book.supportedVersions?.includes("3.0") === true;
       let [existing] = await client.fetchCards(book.href, [parts.resourceHref]);
       if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref, supportsV4 ? "4.0" : undefined);
-      if (existing?.data && supportsV4 && supportsV3 && /^PRODID:[^\r\n]*Sabre VObject/im.test(existing.data)) {
+      if (
+        existing?.data &&
+        supportsV4 &&
+        supportsV3 &&
+        !matchesEtagMd5(existing.data, existing.etag) &&
+        (/^PRODID:[^\r\n]*Sabre VObject/im.test(existing.data) || etagMd5Hex(existing.etag) !== null)
+      ) {
         const [raw] = await client.fetchCards(book.href, [parts.resourceHref], { raw: true });
-        if (raw?.data && /^VERSION:[ \t]*3\.0\b/im.test(raw.data) && !/^PRODID:[^\r\n]*Sabre VObject/im.test(raw.data)) {
+        const rawEtag = raw?.etag ?? existing.etag;
+        if (
+          raw?.data &&
+          /^VERSION:[ \t]*3\.0\b/im.test(raw.data) &&
+          (matchesEtagMd5(raw.data, rawEtag) || !/^PRODID:[^\r\n]*Sabre VObject/im.test(raw.data))
+        ) {
           existing = raw.etag ? raw : { ...raw, etag: existing.etag };
         }
       }
