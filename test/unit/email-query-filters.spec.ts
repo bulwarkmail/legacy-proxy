@@ -148,3 +148,86 @@ it("filters Email/query by someInThreadHaveKeyword, allInThreadHaveKeyword and n
     emailQuery({ accountId: String(account.id), filter: { operator: "OR", conditions: [{ someInThreadHaveKeyword: "$answered" }, { hasKeyword: "$flagged" }] } } as never, ctx as never),
   ).rejects.toMatchObject({ type: "unsupportedFilter" });
 });
+
+it("evaluates inMailbox and inMailboxOtherThan inside OR and NOT per folder", async () => {
+  const account = store.upsertAccount({ slug: "m", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  store.bumpState(account.id, "email");
+  const { client, searched } = fakeServer({
+    INBOX: [
+      { uid: 1, messageId: "<i1@example.org>", flags: ["\\Seen"], date: new Date("2026-10-01T10:00:00Z") },
+      { uid: 2, messageId: "<i2@example.org>", flags: [], date: new Date("2026-10-01T11:00:00Z") },
+    ],
+    Archive: [
+      { uid: 10, messageId: "<a1@example.org>", flags: ["\\Seen"], date: new Date("2026-10-01T12:00:00Z") },
+      { uid: 11, messageId: "<a2@example.org>", flags: ["\\Flagged"], date: new Date("2026-10-01T13:00:00Z") },
+    ],
+    Trash: [
+      { uid: 20, messageId: "<tr1@example.org>", flags: ["\\Seen"], date: new Date("2026-10-01T14:00:00Z") },
+    ],
+  });
+  const ctx = { account, client, store };
+  const boxes = await listMailboxes(client, account, store);
+  const idOf = (name: string) => boxes.find((m) => m.name === name)!.id;
+  const idxOf = (name: string) => decodeMailboxId(idOf(name)).mailboxIdx;
+  const eid = (name: string, uid: number) => encodeEmailId({ accountIdx: account.id, mailboxIdx: idxOf(name), uidvalidity: 7, uid });
+
+  // (inMailbox=INBOX AND $seen) OR $flagged must include INBOX uid 1 and Archive uid 11,
+  // and must NOT leak Archive uid 10 or Trash uid 20 (which are $seen outside INBOX).
+  const nested = await emailQuery(
+    {
+      accountId: String(account.id),
+      filter: {
+        operator: "OR",
+        conditions: [
+          { operator: "AND", conditions: [{ inMailbox: idOf("INBOX") }, { hasKeyword: "$seen" }] },
+          { hasKeyword: "$flagged" },
+        ],
+      },
+    } as never,
+    ctx as never,
+  );
+  expect(nested.ids.sort()).toEqual([eid("INBOX", 1), eid("Archive", 11)].sort());
+
+  // NOT (inMailbox=Trash) skips Trash completely and returns INBOX + Archive.
+  searched.length = 0;
+  const notTrash = await emailQuery(
+    { accountId: String(account.id), filter: { operator: "NOT", conditions: [{ inMailbox: idOf("Trash") }] } } as never,
+    ctx as never,
+  );
+  expect(notTrash.ids.sort()).toEqual([eid("INBOX", 1), eid("INBOX", 2), eid("Archive", 10), eid("Archive", 11)].sort());
+  expect(searched.map((s) => s.folder)).not.toContain("Trash");
+
+  // NOT (inMailbox=INBOX AND $seen) keeps unseen INBOX (uid 2) plus everything outside INBOX.
+  const notInboxSeen = await emailQuery(
+    {
+      accountId: String(account.id),
+      filter: {
+        operator: "NOT",
+        conditions: [{ operator: "AND", conditions: [{ inMailbox: idOf("INBOX") }, { hasKeyword: "$seen" }] }],
+      },
+    } as never,
+    ctx as never,
+  );
+  expect(notInboxSeen.ids.sort()).toEqual([eid("INBOX", 2), eid("Archive", 10), eid("Archive", 11), eid("Trash", 20)].sort());
+
+  // Conflicting inMailbox conditions in AND match nothing.
+  const conflict = await emailQuery(
+    {
+      accountId: String(account.id),
+      filter: { operator: "AND", conditions: [{ inMailbox: idOf("INBOX") }, { inMailbox: idOf("Archive") }] },
+    } as never,
+    ctx as never,
+  );
+  expect(conflict.ids).toEqual([]);
+
+  // Non-mailbox local predicates inside OR still throw unsupportedFilter even alongside inMailbox.
+  await expect(
+    emailQuery(
+      {
+        accountId: String(account.id),
+        filter: { operator: "OR", conditions: [{ inMailbox: idOf("INBOX"), hasAttachment: true }, { hasKeyword: "$flagged" }] },
+      } as never,
+      ctx as never,
+    ),
+  ).rejects.toMatchObject({ type: "unsupportedFilter" });
+});

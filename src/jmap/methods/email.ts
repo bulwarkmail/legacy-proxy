@@ -7,7 +7,7 @@ import { buildPreview, dateMs, fetchEmailsBatch, isoDate, THREAD_HEADER_FIELDS, 
 import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
-import { compileFilter, UnsupportedFilter, type Filter } from "../../imap/search.js";
+import { compileFilter, UnsupportedFilter, type CompileOpts, type Filter, type FilterCondition } from "../../imap/search.js";
 import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
@@ -350,53 +350,98 @@ function findDateBounds(filter: Filter): { after: number | null; before: number 
   return { after, before };
 }
 
-// Top-level inMailboxOtherThan; only AND trees recurse. RFC 8621 §4.4.4 lets a
-// client say "anywhere except in these folders" — which only makes sense in the
-// account-wide path, since the single-mailbox path already pins one folder.
-function findInMailboxOtherThan(filter: Filter): string[] | null {
+function validateMailboxFilters(filter: Filter): void {
   if ("operator" in filter) {
-    if (filter.operator !== "AND") return null;
-    for (const c of filter.conditions) {
-      const m = findInMailboxOtherThan(c);
-      if (m) return m;
-    }
-    return null;
+    for (const c of filter.conditions) validateMailboxFilters(c);
+    return;
   }
-  return filter.inMailboxOtherThan ?? null;
-}
-
-// An OR of bare inMailbox conditions, at the top or in an AND tree: "in any of
-// these folders", as cross-account views (all unread, all starred) send it.
-// IMAP SEARCH has no folder criterion, so the folders choose which ones the
-// account-wide path searches and the OR leaves the IMAP filter.
-function isInMailboxAny(filter: Filter): filter is { operator: "OR"; conditions: Array<{ inMailbox: string }> } {
-  return (
-    "operator" in filter &&
-    filter.operator === "OR" &&
-    filter.conditions.length > 0 &&
-    filter.conditions.every(
-      (c) => !("operator" in c) && Object.keys(c).length === 1 && typeof c.inMailbox === "string",
-    )
-  );
-}
-
-function findInMailboxAny(filter: Filter): string[] | null {
-  if (isInMailboxAny(filter)) return filter.conditions.map((c) => c.inMailbox);
-  if ("operator" in filter && filter.operator === "AND") {
-    for (const c of filter.conditions) {
-      const m = findInMailboxAny(c);
-      if (m) return m;
+  const c = filter as FilterCondition;
+  if (c.inMailbox != null) {
+    try {
+      decodeMailboxId(c.inMailbox);
+    } catch {
+      throw invalidArguments(`invalid inMailbox id: ${c.inMailbox}`);
     }
   }
-  return null;
+  if (c.inMailboxOtherThan != null) {
+    if (!Array.isArray(c.inMailboxOtherThan)) {
+      throw invalidArguments("inMailboxOtherThan must be an array");
+    }
+    for (const enc of c.inMailboxOtherThan) {
+      try {
+        decodeMailboxId(enc);
+      } catch {
+        throw invalidArguments(`invalid inMailboxOtherThan id: ${enc}`);
+      }
+    }
+  }
 }
 
-function withoutInMailboxAny(filter: Filter): Filter {
-  if (isInMailboxAny(filter)) return {};
-  if ("operator" in filter && filter.operator === "AND") {
-    return { operator: "AND", conditions: filter.conditions.map(withoutInMailboxAny) };
+function hasNestedMailboxFilter(filter: Filter, inOrOrNot = false): boolean {
+  if ("operator" in filter) {
+    const nested = inOrOrNot || filter.operator !== "AND";
+    return filter.conditions.some((c) => hasNestedMailboxFilter(c, nested));
   }
-  return filter;
+  const c = filter as FilterCondition;
+  return inOrOrNot && (c.inMailbox != null || c.inMailboxOtherThan != null);
+}
+
+// Remove mailbox membership predicates so compileFilter can validate the rest
+// of the tree (non-mailbox local predicates inside OR/NOT, dates, sizes, terms).
+function stripMailboxConditions(filter: Filter): Filter {
+  if ("operator" in filter) {
+    return { operator: filter.operator, conditions: filter.conditions.map(stripMailboxConditions) };
+  }
+  const { inMailbox: _a, inMailboxOtherThan: _b, ...rest } = filter as FilterCondition;
+  return rest;
+}
+
+// Evaluate inMailbox and inMailboxOtherThan against one folder, folding the
+// boolean tree so IMAP SEARCH never has to express folder membership.
+function specializeFilterForMailbox(filter: Filter, mailboxId: string): Filter | boolean {
+  if ("operator" in filter) {
+    if (filter.operator === "AND") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === false) return false;
+        if (r !== true) rest.push(r);
+      }
+      if (rest.length === 0) return true;
+      return rest.length === 1 ? rest[0]! : { operator: "AND", conditions: rest };
+    }
+    if (filter.operator === "OR") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === true) return true;
+        if (r !== false) rest.push(r);
+      }
+      if (rest.length === 0) return false;
+      return rest.length === 1 ? rest[0]! : { operator: "OR", conditions: rest };
+    }
+    if (filter.operator === "NOT") {
+      const rest: Filter[] = [];
+      for (const c of filter.conditions) {
+        const r = specializeFilterForMailbox(c, mailboxId);
+        if (r === true) return false;
+        if (r !== false) rest.push(r);
+      }
+      if (rest.length === 0) return true;
+      return { operator: "NOT", conditions: rest };
+    }
+  }
+  const c = filter as FilterCondition;
+  if (c.inMailbox != null && c.inMailbox !== mailboxId) return false;
+  if (c.inMailboxOtherThan != null && c.inMailboxOtherThan.includes(mailboxId)) return false;
+  if (c.inMailbox == null && c.inMailboxOtherThan == null) {
+    return Object.keys(c).length === 0 ? true : c;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (k !== "inMailbox" && k !== "inMailboxOtherThan" && v !== undefined) copy[k] = v;
+  }
+  return Object.keys(copy).length === 0 ? true : (copy as FilterCondition);
 }
 
 export async function emailQuery(
@@ -412,12 +457,13 @@ export async function emailQuery(
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const filter = args.filter ?? ({} as Filter);
+  const compileOpts: CompileOpts = {
+    dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
+  };
 
   let imapFilter;
   try {
-    imapFilter = compileFilter(withoutInMailboxAny(filter), {
-      dialect: ctx.account.kind === "gmail" ? "gmail" : "generic",
-    });
+    imapFilter = compileFilter(stripMailboxConditions(filter), compileOpts);
   } catch (e) {
     if (e instanceof UnsupportedFilter) throw unsupportedFilter(e.message);
     throw e;
@@ -432,7 +478,7 @@ export async function emailQuery(
   const ascending = sort[0]?.isAscending === true;
   const lim = Math.min(args.limit ?? 50, 500);
 
-  const inMailbox = findInMailbox(filter);
+  const inMailbox = !hasNestedMailboxFilter(filter) ? findInMailbox(filter) : null;
   // Every Gmail message is in All Mail except those in Trash and Spam, so an
   // account-wide search only needs those three folders, minus any the filter
   // excludes.
@@ -458,9 +504,12 @@ export async function emailQuery(
       if (scoped.some((m) => m.role === "all")) searchScope = new Set(scoped.map((m) => m.id));
     }
   }
+  const singleSpecialized = inMailbox ? specializeFilterForMailbox(filter, inMailbox) : null;
   const full = inMailbox
-    ? await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
-    : await emailQueryAccountWideFull(ctx, filter, imapFilter, sort, ascending, needsFetch, searchScope);
+    ? singleSpecialized === false
+      ? (validateMailboxFilters(filter), { ids: [] as IdList, queryState: reportedEmailStateString(ctx) })
+      : await emailQuerySingleMailboxFull(ctx, filter, imapFilter, inMailbox, sort, ascending, needsFetch)
+    : await emailQueryAccountWideFull(ctx, filter, compileOpts, sort, ascending, needsFetch, searchScope);
 
   let orderedIds: IdList = full.ids;
 
@@ -996,35 +1045,13 @@ const ACCOUNT_SCAN_CONCURRENCY = 3;
 async function emailQueryAccountWideFull(
   ctx: MailCtx,
   filter: Filter,
-  imapFilter: ReturnType<typeof compileFilter>,
+  compileOpts: CompileOpts,
   sort: SortSpec[],
   ascending: boolean,
   needsFetch: boolean,
   scope: Set<number> | null = null,
 ): Promise<{ ids: IdList; queryState: string }> {
-  const otherThan = findInMailboxOtherThan(filter);
-  const excludedIdxs = new Set<number>();
-  if (otherThan) {
-    for (const enc of otherThan) {
-      try {
-        excludedIdxs.add(decodeMailboxId(enc).mailboxIdx);
-      } catch {
-        throw invalidArguments(`invalid inMailboxOtherThan id: ${enc}`);
-      }
-    }
-  }
-  const anyOf = findInMailboxAny(filter);
-  let onlyIdxs: Set<number> | null = null;
-  if (anyOf) {
-    onlyIdxs = new Set();
-    for (const enc of anyOf) {
-      try {
-        onlyIdxs.add(decodeMailboxId(enc).mailboxIdx);
-      } catch {
-        throw invalidArguments(`invalid inMailbox id: ${enc}`);
-      }
-    }
-  }
+  validateMailboxFilters(filter);
 
   // Statuses from after the last change, so their HIGHESTMODSEQ can vouch
   // for the folder search cache.
@@ -1045,42 +1072,46 @@ async function emailQueryAccountWideFull(
   // Each folder's hits are collected separately and concatenated in
   // listMailboxes order, so the merge below sees exactly the input it saw
   // when this ran serially. The result is identical, only sooner.
-  const targets: Array<{ idx: number; row: MboxRow }> = [];
+  type ScanTarget = { idx: number; row: MboxRow; filter: Filter; imapFilter: ReturnType<typeof compileFilter> };
+  const targets: ScanTarget[] = [];
   for (const m of all) {
     const idx = decodeMailboxId(m.id).mailboxIdx;
-    if (excludedIdxs.has(idx)) continue;
     if (scope && !scope.has(idx)) continue;
-    if (onlyIdxs && !onlyIdxs.has(idx)) continue;
+    const specialized = specializeFilterForMailbox(filter, m.id);
+    if (specialized === false) continue;
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
     // the same window the search cache already tolerates).
     if (!m.myRights.mayReadItems) continue;
     const row = rowById.get(idx);
     if (!row || (m.totalEmails === 0 && liveMailboxStatus(ctx.account.id, row.name)?.messages === 0)) continue;
-    targets.push({ idx, row });
+    const folderFilter: Filter = specialized === true ? {} : specialized;
+    const folderImap = specialized === true ? {} : compileFilter(folderFilter, compileOpts);
+    targets.push({ idx, row, filter: folderFilter, imapFilter: folderImap });
   }
 
   // A folder whose HIGHESTMODSEQ hasn't moved since its last search, with
   // every hit's date in the SQLite cache, is answered without a connection.
-  const fromCache = (idx: number, row: MboxRow): SortableHit[] | null => {
+  const fromCache = (t: ScanTarget): SortableHit[] | null => {
     // The key carries the UIDVALIDITY the LIST reported, so a recreated
     // folder never matches an entry of the old one.
     if (needsFetch) return null;
-    const live = liveMailboxStatus(ctx.account.id, row.name);
+    const live = liveMailboxStatus(ctx.account.id, t.row.name);
     if (!live) return null;
-    const uids = folderSearchHit(searchCacheKey(ctx.account.id, idx, live.uidValidity, filter), live);
+    const uids = folderSearchHit(searchCacheKey(ctx.account.id, t.idx, live.uidValidity, t.filter), live);
     if (!uids) return null;
-    const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, idx, live.uidValidity, uids);
+    const cachedRows = ctx.store.getEmailCacheRows(ctx.account.id, t.idx, live.uidValidity, uids);
     const found: SortableHit[] = [];
     for (const uid of uids) {
       const r = cachedRows.get(uid);
       if (!r || !(r.internaldate > 0)) return null;
-      found.push({ mailboxIdx: idx, uidvalidity: live.uidValidity, uid, receivedAt: r.internaldate });
+      found.push({ mailboxIdx: t.idx, uidvalidity: live.uidValidity, uid, receivedAt: r.internaldate });
     }
     return found;
   };
 
-  const scanFolder = async (idx: number, row: MboxRow): Promise<SortableHit[]> => {
+  const scanFolder = async (t: ScanTarget): Promise<SortableHit[]> => {
+    const { idx, row, filter: folderFilter, imapFilter } = t;
     // Taken before the SEARCH: a change that lands meanwhile makes the entry
     // look older than its result, so it's searched again, never served stale.
     const liveBefore = liveMailboxStatus(ctx.account.id, row.name);
@@ -1091,7 +1122,7 @@ async function emailQueryAccountWideFull(
         (status as { uidValidity?: number | bigint } | null)?.uidValidity ?? row.uidvalidity,
       );
 
-      const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, filter);
+      const cacheKey = searchCacheKey(ctx.account.id, idx, uidvalidity, folderFilter);
       // Only a SEARCH that just ran vouches for the modseq read before it; a
       // searchCache hit may be older than that.
       const uids = await cachedSearch(client, ctx.store, ctx.account.id, cacheKey, () => searchUids(client, imapFilter), wasOpen, (found) => {
@@ -1150,10 +1181,10 @@ async function emailQueryAccountWideFull(
   let failed = false;
   const perFolder = await mapWithConcurrency(targets, ACCOUNT_SCAN_CONCURRENCY, async (t) => {
     if (failed) return [];
-    const cached = fromCache(t.idx, t.row);
+    const cached = fromCache(t);
     if (cached) return cached;
     try {
-      return await scanFolder(t.idx, t.row);
+      return await scanFolder(t);
     } catch (e) {
       failed = true;
       throw e;
