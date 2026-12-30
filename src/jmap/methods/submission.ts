@@ -659,7 +659,7 @@ async function sendOnce(
   for (const { emailId } of successByTempId.values()) quietly(() => ctx.store.dropSending(ctx.account.id, emailId));
 
   if (Object.keys(created).length > 0) {
-    const bump = (kind: string, write = () => ctx.store.bumpState(ctx.account.id, kind)) => {
+    const bump = (kind: string, write: () => unknown = () => ctx.store.bumpState(ctx.account.id, kind)) => {
       try {
         write();
       } catch (e) {

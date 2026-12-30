@@ -640,7 +640,7 @@ export async function folderThreadCounts(
         const { totalThreads, cachedRows } = readDistinct(scan.uidvalidity);
         if (cachedRows === 0 || totalThreads === 0) return;
         if (deduceUnread(Math.min(total, totalThreads)) === null && typeof ctx.client.search === "function") {
-          const found = await ctx.client.search({ unseen: true }, { uid: true });
+          const found = await ctx.client.search({ seen: false }, { uid: true });
           if (Array.isArray(found)) unseenUids = found as number[];
         }
       });
@@ -664,7 +664,7 @@ export async function folderThreadCounts(
   if (unseenUids === null && canOpen && typeof ctx.client.search === "function") {
     try {
       await withMailbox(ctx.client, name, async () => {
-        const found = await ctx.client.search({ unseen: true }, { uid: true });
+        const found = await ctx.client.search({ seen: false }, { uid: true });
         if (Array.isArray(found)) unseenUids = found as number[];
       });
     } catch {
