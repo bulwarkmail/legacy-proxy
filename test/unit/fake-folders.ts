@@ -133,10 +133,11 @@ export function fakeFolders(names: string[], capabilities: string[] = ["UIDPLUS"
       uidNext: folders[name]!.next,
       uidValidity: BigInt(folders[name]!.uidValidity),
     }),
-    search: async (q: { uid?: string; header?: Record<string, string>; seen?: boolean }) => [
+    search: async (q: { uid?: string; header?: Record<string, string>; seen?: boolean; unseen?: boolean }) => [
       ...open()
         .messages.filter((m) => (q.uid ? uidsOf(q.uid).includes(m.uid) : true))
         .filter((m) => (q.seen === undefined ? true : q.seen ? m.flags.has("\\Seen") : !m.flags.has("\\Seen")))
+        .filter((m) => !(q.unseen && m.flags.has("\\Seen")))
         .filter((m) => (q.header ? m.messageId.toLowerCase().includes(q.header["message-id"]!.toLowerCase()) : true))
         .map((m) => m.uid),
       ...(open().unsynced ?? []).filter((uid) => q.uid && uidsOf(q.uid).includes(uid)),

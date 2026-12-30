@@ -2161,7 +2161,7 @@ interface CreatedEmailResult {
  * UIDPLUS, so only messages arriving after this fence are inspected.
  */
 async function beforeStore(ctx: MailCtx, folder: MailboxLookup) {
-  if (hasImapCapability(ctx.client, "UIDPLUS")) return null;
+  if (hasImapCapability(ctx.client, "UIDPLUS") || typeof ctx.client.status !== "function") return null;
   const s = await ctx.client.status(folder.name, { uidNext: true, uidValidity: true }).catch(() => null);
   if (!s || !s.uidNext || !s.uidValidity) return null;
   return { first: s.uidNext, validity: Number(s.uidValidity) };
