@@ -843,3 +843,21 @@ it("refuses to edit a series with a RANGE=THISANDFUTURE occurrence", async () =>
   expect(result.notUpdated?.[id!]?.type).toBe("forbidden");
   expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
 });
+
+it("keeps a changed day's sequence when a reply echoes the series sequence", async () => {
+  const ctx = plainCtx();
+  const people = ["ORGANIZER:mailto:boss@example.org", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:mail@example.org"];
+  const data = EVENT.replace("END:VEVENT", [
+    "SEQUENCE:1", "RRULE:FREQ=WEEKLY", ...people, "END:VEVENT", "BEGIN:VEVENT", "UID:u1",
+    "RECURRENCE-ID:20261014T120000Z", "DTSTART:20261014T130000Z", "SEQUENCE:5", ...people, "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [ev] = (await calendarEventGet({ accountId: "1" }, ctx)).list;
+  const me = Object.entries(ev!.participants as Record<string, { email: string }>).find(([, p]) => p.email === "mail@example.org")![0];
+  const result = await calendarEventSet(
+    { accountId: "1", update: { [ev!.id]: { sequence: 1, [`participants/${me}/participationStatus`]: "accepted" } } },
+    ctx,
+  );
+  expect(result.notUpdated).toBeNull();
+  expect(store.get("/cal/u/work/1.ics")!.data.match(/^SEQUENCE:\d+/gm)).toEqual(["SEQUENCE:1", "SEQUENCE:5"]);
+});

@@ -1145,7 +1145,7 @@ export async function calendarEventSet(
         // §2.1.4), and an attendee's PARTSTAT change must leave it as it is, like
         // anything else a guest changes in their own copy.
         const guestCopy = await scheduling.isGuestCopy(before);
-        const reply = !("sequence" in p) && (guestCopy || isReply(before, current));
+        const reply = current.sequence === before.sequence && (guestCopy || isReply(before, current));
         if (!("sequence" in p) && !reply) {
           current.sequence = Math.max(Number(current.sequence) || 0, await highestSequenceInSlices(res.data)) + 1;
         }
