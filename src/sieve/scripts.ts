@@ -15,6 +15,7 @@
 // the responder's among them.
 
 import { SieveCommandError, isNonexistent, type SieveClient, type SieveScriptInfo } from "./client.js";
+import { JmapError } from "../jmap/errors.js";
 import {
   MASTER_NAME,
   activate,
@@ -166,7 +167,11 @@ async function switchIncluded(client: SieveClient, name: string, on: boolean, cr
 export async function storeIncluded(client: SieveClient, name: string, body: string, on: boolean): Promise<boolean> {
   if (!canInclude(client)) return false;
   await client.putScript(name, body);
-  await switchIncluded(client, name, on, true);
+  try {
+    await switchIncluded(client, name, on, true);
+  } catch (e) {
+    throw new JmapError("serverPartialFail", (e as Error).message);
+  }
   return true;
 }
 

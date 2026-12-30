@@ -153,6 +153,10 @@ export async function vacationSet(
       try {
         await writeVacation(c, v);
       } catch (e) {
+        if (e instanceof JmapError && e.type === "serverPartialFail") {
+          ctx.store.bumpState(ctx.account.id, "vacation");
+          ctx.store.bumpState(ctx.account.id, "sieve");
+        }
         const answer = refused(e);
         if (answer) return answer;
         throw e;

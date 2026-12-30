@@ -234,7 +234,7 @@ export function generateScript(
     markerLine("text", v.textBody),
     markerLine("html", v.htmlBody),
   ];
-  if (v.isEnabled && previous) markers.push(markerLine("previous", previous));
+  if (previous) markers.push(markerLine("previous", previous));
 
   if (!v.isEnabled) {
     return [
@@ -379,12 +379,23 @@ export async function writeVacation(client: SieveClient, v: VacationProps): Prom
   const active = scripts.find((s) => s.active)?.name ?? null;
   const oursActive = active === name;
   const previous = oursActive ? (responder.body === null ? null : readMarker(responder.body, "previous")) : active;
-  await client.putScript(name, generateScript(v, extensions, previous));
-  if (v.isEnabled) {
-    if (!oursActive) await activateScript(client, name);
-  } else if (oursActive) {
+  if (!v.isEnabled && oursActive) {
     const back = previous && scripts.some((s) => s.name === previous) ? previous : null;
     await activateScript(client, back);
+    try {
+      await client.putScript(name, generateScript(v, extensions, null));
+    } catch {
+      throw new JmapError("serverPartialFail", "Vacation stopped and filters were restored, but the vacation script could not be updated.");
+    }
+    return;
+  }
+  await client.putScript(name, generateScript(v, extensions, v.isEnabled ? previous : null));
+  if (v.isEnabled && !oursActive) {
+    try {
+      await activateScript(client, name);
+    } catch {
+      throw new JmapError("serverPartialFail", "Vacation script was saved but could not be activated.");
+    }
   }
 }
 

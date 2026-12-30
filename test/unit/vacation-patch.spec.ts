@@ -16,6 +16,8 @@ class Server {
   active: string | null = null;
   commands: string[] = [];
   sessions = 0;
+  refuseActivation = false;
+  refusePut = false;
   /** When set, what GETSCRIPT answers in place of the script. */
   getAnswer: string | null = null;
   private server!: net.Server;
@@ -32,10 +34,16 @@ class Server {
         for (;;) {
           if (put) {
             if (buf.length < put.size + 2) return;
-            this.scripts.set(put.name, buf.subarray(0, put.size).toString("utf8"));
+            const body = buf.subarray(0, put.size).toString("utf8");
             buf = buf.subarray(put.size + 2);
+            const name = put.name;
             put = null;
-            sock.write("OK\r\n");
+            if (this.refusePut) {
+              sock.write('NO "busy"\r\n');
+            } else {
+              this.scripts.set(name, body);
+              sock.write("OK\r\n");
+            }
             continue;
           }
           const i = buf.indexOf("\r\n");
@@ -60,6 +68,8 @@ class Server {
           } else if (verb === "GETSCRIPT") {
             const body = this.scripts.get(name);
             sock.write(body === undefined ? 'NO (NONEXISTENT) "no such script"\r\n' : `{${Buffer.byteLength(body)}}\r\n${body}\r\nOK\r\n`);
+          } else if (verb === "SETACTIVE" && this.refuseActivation) {
+            sock.write('NO "busy"\r\n');
           } else if (verb === "SETACTIVE") {
             this.active = name === "" ? null : name;
             sock.write("OK\r\n");
@@ -221,6 +231,31 @@ describe("VacationResponse/set as a patch", () => {
       expect(server.active).toBe("roundcube");
       expect(server.commands.filter((c) => c.startsWith("SETACTIVE"))).toEqual([]);
       expect(server.scripts.get("roundcube")).toBe(FILTERS);
+    });
+
+    it("restores normal filters when disabling vacation is retried after SETACTIVE fails", async () => {
+      server.scripts.set("filters", FILTERS);
+      server.active = "filters";
+      await set(AWAY);
+      server.refuseActivation = true;
+      await expect(set({ isEnabled: false })).rejects.toThrow();
+      expect(await stored()).toMatchObject({ isEnabled: true });
+      server.refuseActivation = false;
+      await set({ isEnabled: false });
+      expect(server.active).toBe("filters");
+      expect(await stored()).toMatchObject({ isEnabled: false });
+    });
+
+    it("reports serverPartialFail and advances states when PUTSCRIPT fails after restoring filters", async () => {
+      server.scripts.set("filters", FILTERS);
+      server.active = "filters";
+      await set(AWAY);
+      const states = () => ["sieve", "vacation"].map((kind) => store.getState(ctx.account.id, kind));
+      const before = states();
+      server.refusePut = true;
+      await expect(set({ isEnabled: false })).rejects.toMatchObject({ type: "serverPartialFail" });
+      expect(server.active).toBe("filters");
+      expect(states()).toEqual(before.map((state) => state + 1));
     });
 
     it("gives the other script its place back when the responder is switched off", async () => {
