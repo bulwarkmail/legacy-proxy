@@ -114,16 +114,20 @@ beforeEach(() => {
       const items = [...latest].map(([h, gone]) =>
         gone ? `<D:response><D:href>${h}</D:href><D:status>HTTP/1.1 404${bareStatus ? "" : " Not Found"}</D:status></D:response>` : resp(h, store.get(h)!),
       );
+      const self = oddSelfHref ? `<D:response><D:href>https://dav.example${path.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"col"</D:getetag></D:prop></D:propstat></D:response>` : "";
       // bareStatus also cuts the answer short (RFC 6578 §3.6: 507 on the collection).
       const cut = bareStatus ? `<D:response><D:href>${path}</D:href><D:status>HTTP/1.1 507</D:status></D:response>` : "";
-      return ms(items.join("") + cut + `<D:sync-token>http://t/${syncSeq}</D:sync-token>`);
+      return ms(self + items.join("") + cut + `<D:sync-token>http://t/${syncSeq}</D:sync-token>`);
     }
     if (init.method === "REPORT") {
       reports.push(body);
       const wanted = body.includes("calendar-multiget")
         ? [...body.matchAll(/<D:href>([^<]+)<\/D:href>/g)].map((m) => decodeURIComponent(m[1]!))
         : [...store.keys()].filter((h) => h.startsWith(path) && store.get(h)!.data.includes("BEGIN:VEVENT"));
-      return ms(wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!, body.includes("calendar-data"))).join(""));
+      const self = oddSelfHref && !body.includes("calendar-multiget")
+        ? `<D:response><D:href>https://dav.example${path.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"col"</D:getetag></D:prop></D:propstat></D:response>`
+        : "";
+      return ms(self + wanted.filter((h) => store.has(h)).map((h) => resp(h, store.get(h)!, body.includes("calendar-data"))).join(""));
     }
     if (init.method === "MKCALENDAR") {
       if (collections.has(path)) return new Response("", { status: 405 });
@@ -955,4 +959,16 @@ it("splits oversized calendar multiget batches and leaves out a single event tha
   } finally {
     cardDavLimits.maxResponseBytes = saved;
   }
+});
+
+it("ignores the calendar collection itself when query or sync reports it with an alternate href", async () => {
+  oddSelfHref = true;
+  const ctx = plainCtx();
+  const q = await calendarEventQuery({ accountId: "1" }, ctx);
+  expect(q.ids).toEqual([Buffer.from("/cal/u/work/\n/cal/u/work/1.ics", "utf8").toString("base64url")]);
+  store.set("/cal/u/work/2.ics", { data: EVENT.replace("UID:u1", "UID:u2"), etag: '"2"' });
+  logChange("/cal/u/work/2.ics", false);
+  const delta = await calendarEventChanges({ accountId: "1", sinceState: q.queryState }, ctx);
+  expect(delta.updated).toEqual([Buffer.from("/cal/u/work/\n/cal/u/work/2.ics", "utf8").toString("base64url")]);
+  expect(delta.destroyed).toEqual([]);
 });

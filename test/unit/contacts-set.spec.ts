@@ -1216,3 +1216,23 @@ it("sees remote CardDAV changes immediately in /changes, ifInState, and ContactC
   expect(updated.notUpdated).toBeNull();
   expect(dav.books.get(href)!.resources.get(href + "alice.vcf")!.data).toContain("X-CUSTOM-THING:remote edit");
 });
+
+it("ignores the address book itself when PROPFIND lists it without resourcetype and with an alternate href", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && decodeURIComponent(new URL(url).pathname) === href && headers["depth"] === "1") {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">` +
+          `<D:response><D:href>http://carddav.test${href.replace(/\/$/, "")}</D:href><D:propstat><D:prop><D:getetag>"book"</D:getetag></D:prop></D:propstat></D:response>` +
+          `<D:response><D:href>${href}alice.vcf</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>"e1"</D:getetag></D:prop></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    return res;
+  };
+  const q = await contactCardQuery({ accountId: "7" }, ctx);
+  expect(q.ids).toEqual([Buffer.from(`${href}\n${href}alice.vcf`, "utf8").toString("base64url")]);
+});

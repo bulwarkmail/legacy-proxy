@@ -261,9 +261,10 @@ export class CalDavClient extends CardDavClient {
     const xml = await this.request("REPORT", calHref, body, { Depth: "1" });
     const out: string[] = [];
     const now = Date.now();
+    const self = withoutTrailingSlashes(normalizeHref(calHref));
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
-      if (!href || href === calHref) continue;
+      if (!href || withoutTrailingSlashes(normalizeHref(href)) === self || hasResourceType(r, "collection")) continue;
       const etag = textOf(r, "getetag");
       if (etag) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
       out.push(href);
@@ -307,6 +308,7 @@ export class CalDavClient extends CardDavClient {
     const changed: string[] = [];
     const removed: string[] = [];
     const now = Date.now();
+    const self = withoutTrailingSlashes(normalizeHref(calHref));
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
       if (!href) continue;
@@ -314,7 +316,7 @@ export class CalDavClient extends CardDavClient {
       // on the collection itself means the server cut the list short.
       const status = /<(?:[A-Za-z][\w-]*:)?propstat\b/i.test(r) ? null : /\s(\d{3})(?:\s|$)/.exec(textOf(r, "status") ?? "")?.[1] ?? null;
       if (status === "507") return null;
-      if (href === calHref) continue;
+      if (withoutTrailingSlashes(normalizeHref(href)) === self || hasResourceType(r, "collection")) continue;
       if (status === "404") {
         removed.push(href);
         etagCache.delete(`${this.cacheKey}|${href}`);

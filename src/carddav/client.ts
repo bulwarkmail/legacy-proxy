@@ -461,10 +461,19 @@ export class CardDavClient {
     const xml = await this.propfind(bookHref, 1, ["DAV:getetag", "DAV:resourcetype"]);
     const responses = splitResponses(xml);
     const out: Array<{ href: string; etag: string | null }> = [];
+    const norm = (href: string) => {
+      const path = href.replace(/^https?:\/\/[^/]+/i, "");
+      try {
+        return withoutTrailingSlashes(decodeURIComponent(path));
+      } catch {
+        return withoutTrailingSlashes(path);
+      }
+    };
+    const self = norm(bookHref);
     for (const r of responses) {
       if (hasResourceType(r, "collection")) continue; // skip the book itself
       const href = extractHref(r);
-      if (!href) continue;
+      if (!href || norm(href) === self) continue;
       out.push({ href, etag: textOf(r, "getetag") });
     }
     const listing = { resources: out, etags: new Map(out.map((r) => [r.href, r.etag])), version, at: Date.now() };
