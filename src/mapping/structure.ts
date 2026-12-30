@@ -88,7 +88,7 @@ export function structureToBodyParts(
       subParts: children,
     };
   }
-  return walk(root, "1");
+  return walk(root, (root.type ?? "").toLowerCase().startsWith("multipart/") ? null : "1");
 }
 
 export interface SelectedBodies {

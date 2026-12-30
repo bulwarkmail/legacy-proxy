@@ -570,6 +570,9 @@ export function checkEmailCreate(create: unknown): asserts create is JmapEmailCr
   }
   checkOptionalString("subject", create.subject);
   checkOptionalString("sentAt", create.sentAt);
+  if (typeof create.sentAt === "string" && Number.isNaN(Date.parse(create.sentAt))) {
+    throw invalid("sentAt", "is not a valid date");
+  }
   checkStringList("messageId", create.messageId);
   checkStringList("inReplyTo", create.inReplyTo);
   checkStringList("references", create.references);

@@ -2246,6 +2246,18 @@ async function appendMessage(
   return encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, ...stored });
 }
 
+function parseOptionalDate(value: unknown, property: string): Date | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new JmapError("invalidProperties", `${property} must be a string`, { properties: [property] });
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new JmapError("invalidProperties", `${property} is not a valid date`, { properties: [property] });
+  }
+  return date;
+}
+
 async function applyEmailCreate(
   payload: Record<string, unknown>,
   ctx: MailCtx,
@@ -2286,8 +2298,9 @@ async function applyEmailCreate(
     }
   }
 
-  // Before any blob is read: blobIds and bodyValues must be strings.
+  // Before any blob is read: blobIds, bodyValues and dates must be valid.
   checkEmailCreate(payload);
+  const idate = parseOptionalDate(payload.receivedAt, "receivedAt");
   const headers = [...((payload as JmapEmailCreate).headers ?? []), ...headerProperties(payload as Record<string, unknown>)];
 
   // buildRfc822 looks blobs up synchronously, so load them first. Besides
@@ -2323,7 +2336,6 @@ async function applyEmailCreate(
     throw e;
   }
 
-  const idate = typeof payload.receivedAt === "string" ? new Date(payload.receivedAt) : undefined;
   const emailId = await appendMessage(ctx, target, mime, flags, idate);
   return {
     id: emailId,
@@ -2703,7 +2715,7 @@ async function applyEmailImport(
       }
     }
   }
-  const idate = payload.receivedAt ? new Date(payload.receivedAt) : undefined;
+  const idate = parseOptionalDate(payload.receivedAt, "receivedAt");
   const raw = withMailLineEnds(upload.body);
   const emailId = await appendMessage(ctx, target, raw, flags, idate);
   return {
