@@ -662,8 +662,8 @@ export class CardDavClient {
   }
 
   /** Delete a vCard resource (or an address-book collection). Missing is fine unless `mustExist`. */
-  async deleteResource(href: string, opts: { ifMatch?: string | null; mustExist?: boolean } = {}): Promise<void> {
-    const headers: Record<string, string> = {};
+  async deleteResource(href: string, opts: { ifMatch?: string | null; mustExist?: boolean; headers?: Record<string, string> } = {}): Promise<void> {
+    const headers: Record<string, string> = { ...opts.headers };
     if (opts.ifMatch) headers["If-Match"] = opts.ifMatch;
     const res = await this.raw("DELETE", href, null, headers);
     if (res.status === 412) throw new CardDavConflict(href);

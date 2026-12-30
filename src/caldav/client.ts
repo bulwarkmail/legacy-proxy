@@ -346,9 +346,12 @@ export class CalDavClient extends CardDavClient {
   }
 
   /** Throws notFound when the server has no such resource. */
-  async deleteEvent(href: string, ifMatch?: string | null): Promise<void> {
+  async deleteEvent(href: string, ifMatch?: string | null, opts: { noReply?: boolean } = {}): Promise<void> {
     this.forget(href);
-    await this.deleteResource(href, { mustExist: true, ifMatch });
+    await this.deleteResource(href, {
+      mustExist: true, ifMatch,
+      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+    });
   }
 
   // A write changes the calendar's ctag (and so the JMAP state) and the

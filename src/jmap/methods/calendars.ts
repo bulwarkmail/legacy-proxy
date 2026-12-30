@@ -1137,7 +1137,7 @@ export async function calendarEventSet(
         if (args.sendSchedulingMessages && (await isThere(uid))) throw new CardDavConflict(href);
         const change = { before: null, after, sequence: Number(event.sequence) };
         const missed = await scheduling.tell(cal, uid, change, async () => {
-          await client.putEvent(href, after.ics);
+          await client.putEvent(href, after.ics, undefined, { noReply: !args.sendSchedulingMessages && people });
         }, { seen: earlier?.seen, savesAnyway });
         note(cid, missed);
         created[cid] = { id: encodeId(`${cal.href}\n${href}`), uid };
@@ -1205,10 +1205,11 @@ export async function calendarEventSet(
         };
         const repeats = ruleOf(before) !== null || typeof before.recurrenceId === "string";
         const savesAnyway = isOldClient && (repeats || !isEditorPatch(patch));
+        const hasPeople = everybody(before).length > 0 || everybody(current).length > 0;
         note(id, await scheduling.tell(calById.get(calId)!, String(before.uid), change, async () => {
           // Without an etag there is nothing to make the write conditional on;
           // If-None-Match: * would refuse it, since the resource exists.
-          await client.putEvent(parts.href, ics, res.etag, { overwrite: true });
+          await client.putEvent(parts.href, ics, res.etag, { overwrite: true, noReply: !args.sendSchedulingMessages && hasPeople });
         }, { savesAnyway }));
         if (isOldClient && ruleOf(before) && ruleOf(patch)?.until) endedSeries.set(ctx.account.id, Date.now() + REST_FOLLOWS_MS);
         updated[id] = null;
@@ -1231,7 +1232,8 @@ export async function calendarEventSet(
           throw new JmapError("forbidden", "This file contains several separate invitations. Remove the date in a calendar that shows them all.");
         }
         const event = args.sendSchedulingMessages && (await readEvent(res.data, id, encodeId(parts.calHref)));
-        const remove = () => client.deleteEvent(parts.href, res.etag);
+        const hasPeople = /^(?:ORGANIZER|ATTENDEE)[;:]/im.test(res.data);
+        const remove = () => client.deleteEvent(parts.href, res.etag, { noReply: !args.sendSchedulingMessages && hasPeople });
         if (event) {
           const sequence = (await highestSequenceInSlices(res.data)) + 1;
           note(id, await scheduling.tell(calById.get(encodeId(parts.calHref))!, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove, { savesAnyway: isOldClient }));

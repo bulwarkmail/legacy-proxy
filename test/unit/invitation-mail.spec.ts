@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { participantId } from "../../src/caldav/ical.js";
 import { messagesToGuests } from "../../src/caldav/itip.js";
 import { setPatience } from "../../src/smtp/submit.js";
-import { remembered, wait, connections, ctx, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, said, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
+import { remembered, wait, connections, ctx, deletes, files, filed, guest, idOf, keep, mails, ME, meeting, puts, read, said, servers, set, store, account, stored, useInvitationHarness, wereInvited, withGuests } from "./invitation-harness.js";
 
 useInvitationHarness();
 
@@ -1002,4 +1002,25 @@ it("marks and invites a guest added to one date via a participants/<id> patch pa
   const [, , day] = stored("m1")!.split("BEGIN:VEVENT");
   expect(day).toMatch(/ATTENDEE;[^\r]*SCHEDULE-AGENT=CLIENT[^\r]*mailto:cara@other\.example/);
   expect(mails.map((m) => m.to)).toEqual([[CARA]]);
+});
+
+it("sends Schedule-Reply: F on silent saves and deletes of scheduled events", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  keep("m1", invited());
+  await update({ [`participants/${participantId(ME)}/participationStatus`]: "accepted" }, false);
+  expect(puts.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  await answer("tentative");
+  expect(puts.at(-1)).not.toHaveProperty("Schedule-Reply");
+
+  await set({ destroy: [idOf("m1")] }, false);
+  expect(deletes.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  keep("m1", invited());
+  await set({ destroy: [idOf("m1")] }, true);
+  expect(deletes.at(-1)).not.toHaveProperty("Schedule-Reply");
+
+  // Silent create of a scheduled event sends Schedule-Reply: F; a plain event without participants does not.
+  await set({ create: { n: meeting([BEN], { uid: "m2" }) } }, false);
+  expect(puts.at(-1)).toMatchObject({ "Schedule-Reply": "F" });
+  await set({ create: { n: { uid: "plain", title: "Solo", start: "2027-01-04T10:00:00", timeZone: "Europe/Berlin", duration: "PT1H" } } }, false);
+  expect(puts.at(-1)).not.toHaveProperty("Schedule-Reply");
 });
