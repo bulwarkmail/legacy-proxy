@@ -559,12 +559,33 @@ async function setInTurn(args: SetArgs, ctx: SieveCtx): Promise<SetResponse> {
         }
         try {
           const from = entry.stored;
+          const prior = name !== null && body !== null && canInclude(c) ? await bodyOf(c, from) : null;
           await applyUpdate(c, entry, name, body);
           if (name !== null) {
+            try {
+              await scriptRenamed(c, from, name);
+            } catch (e) {
+              changed = true;
+              try {
+                if (c.supportsRename()) {
+                  await c.renameScript(name, from);
+                  if (prior !== null) await c.putScript(from, prior);
+                } else {
+                  await moveByCopy(c, name, from, prior ?? (await c.getScript(name)), entry.isActive);
+                }
+                await scriptRenamed(c, name, from);
+              } catch {
+                switched = true;
+                throw new JmapError("serverPartialFail", "Check the active filter and its include before retrying");
+              }
+              const masterErr = errorFor(e);
+              throw masterErr.type === "invalidSieve"
+                ? new JmapError("serverFail", masterErr.description ?? "Failed to update active filter include")
+                : e;
+            }
             ctx.store.renameSieveScript(accountId, id, name);
             entry.name = entry.stored = name;
             ids = ctx.store.sieveScriptIds(accountId, shown.map((e) => e.name));
-            await scriptRenamed(c, from, name);
             const running = shown.find((e) => e.responder && e.isActive);
             if (running) {
               await followRename(c, running.stored, from, name).catch((e) => {
@@ -576,6 +597,7 @@ async function setInTurn(args: SetArgs, ctx: SieveCtx): Promise<SetResponse> {
           if (body !== null && entry.isActive) switched = true;
           (out.updated ??= {})[id] = body !== null ? { blobId: blobIdOf(id, body) } : null;
         } catch (e) {
+          if (e instanceof JmapError && e.type === "serverPartialFail") throw e;
           log.warn({ err: (e as Error).message, id }, "SieveScript/set update failed");
           const error = await writeError(c, e, body);
           if (error.type === "alreadyExists" && name !== null) {

@@ -5,8 +5,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeSieve } from "./fake-sieve.js";
+import { SieveClient, SieveCommandError } from "../../src/sieve/client.js";
 import { fetchScriptBlob, sieveScriptGet, sieveScriptQuery, sieveScriptSet, type SieveCtx } from "../../src/jmap/methods/sieve.js";
 import { resetVacationCache, vacationGet, vacationSet } from "../../src/jmap/methods/vacation.js";
 import {
@@ -334,6 +335,39 @@ describe("on a server with include", () => {
     expect((await set({ destroy: [id] })).destroyed).toEqual([id]);
     expect(fake.scripts.has("filters")).toBe(false);
     expect(replies()).toBe(1);
+  });
+
+  it("keeps the active name, id and serverFail error when the master refuses a rename", async () => {
+    await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
+    await vacation({ isEnabled: true, textBody: "Away." });
+    const id = await idOf("filters");
+    fake.answers.set("PUTSCRIPT", 'NO "busy"\r\n');
+    const res = await set({ update: { [id]: { name: "work" } } });
+    expect(res.notUpdated?.[id]?.type).toBe("serverFail");
+    expect(running()).toContain("filters");
+    expect(fake.scripts.has("work")).toBe(false);
+    expect(await idOf("filters")).toBe(id);
+  });
+
+  it("keeps the original name and reports serverPartialFail if restoring the body fails after a master failure", async () => {
+    await set({ create: { c1: { name: "filters", blobId: upload(FILTERS) } }, onSuccessActivateScript: "#c1" });
+    await vacation({ isEnabled: true, textBody: "Away." });
+    const id = await idOf("filters");
+    const updated = 'require ["fileinto"]; fileinto "Work";';
+    let puts = 0;
+    const origPut = SieveClient.prototype.putScript;
+    vi.spyOn(SieveClient.prototype, "putScript").mockImplementation(async function (this: SieveClient, name, body) {
+      if (++puts >= 2) throw new SieveCommandError("PUTSCRIPT", 'NO (QUOTA/MAXSIZE) "Full"', "QUOTA/MAXSIZE");
+      return origPut.call(this, name, body);
+    });
+    try {
+      await expect(set({ update: { [id]: { name: "work", blobId: upload(updated) } } })).rejects.toMatchObject({ type: "serverPartialFail" });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(fake.scripts.has("filters")).toBe(true);
+    expect(fake.scripts.has("work")).toBe(false);
+    expect(running()).toContain("filters");
   });
 
   it("renames the active script and follows it in the master, with the id it had", async () => {
