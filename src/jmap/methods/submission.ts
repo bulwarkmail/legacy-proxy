@@ -18,6 +18,9 @@ import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { changeEmailState, reportedEmailState, type EmailStateView } from "../emailState.js";
 import { encodeEmailState } from "../../state/states.js";
 import { log } from "../../util/log.js";
+import { accountTurns } from "../../sieve/turns.js";
+
+const submissionTurns = accountTurns();
 
 interface SetError {
   type: string;
@@ -444,7 +447,13 @@ export async function emailSubmissionSet(
   ctx: { cfg: AppConfig; account: AccountRow; client: ImapFlow; store: Store; emailState?: EmailStateView },
 ): Promise<EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  return submissionTurns(ctx.account.id, () => sendOnce(args, ctx));
+}
 
+async function sendOnce(
+  args: EmailSubmissionSetArgs,
+  ctx: Parameters<typeof emailSubmissionSet>[1],
+): ReturnType<typeof emailSubmissionSet> {
   const login = storedLogin(ctx.cfg, ctx.account);
   const { provider } = login;
   if (!provider.smtp) {
@@ -453,6 +462,9 @@ export async function emailSubmissionSet(
   const { creds } = login;
 
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  if (args.ifInState != null && args.ifInState !== oldState) {
+    throw new JmapError("stateMismatch", "ifInState does not match current EmailSubmission state");
+  }
   const oldEmailState = reportedEmailState(ctx);
   const gmail = ctx.account.kind === "gmail";
   const identities = allIdentities(ctx.account, ctx.store);

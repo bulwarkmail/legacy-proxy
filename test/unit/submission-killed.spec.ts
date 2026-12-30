@@ -50,6 +50,17 @@ const later = async (ms: number) => {
 const accepted = { accepted: ["b@x.test"], rejected: [], rejectedReplies: [], response: "250 ok" };
 
 describe("a proxy that ends while it sends", () => {
+  it("sends a conditional submission only once on overlapping and later retries", async () => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const ifInState = "sub-" + f.ctx.store.getState(f.account.id, "submission");
+    const [first, retry] = await Promise.allSettled([f.send({ ifInState }), f.send({ ifInState })]);
+    expect(first).toMatchObject({ status: "fulfilled", value: { notCreated: null } });
+    expect(retry).toMatchObject({ status: "rejected", reason: { type: "stateMismatch" } });
+    await expect(f.send({ ifInState })).rejects.toMatchObject({ type: "stateMismatch" });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("has written down what is left to do at each moment, and nothing afterwards", async () => {
     const f = setup();
     const patch = { mailboxIds: f.in("Sent"), "keywords/$draft": null };
