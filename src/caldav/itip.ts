@@ -246,10 +246,16 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     untold.add(p.email);
     return false;
   };
-  const coming = new Set(isGuests.keys());
-  for (const s of own.values()) if (s.is !== isGuests) for (const email of s.is.keys()) coming.add(email);
+  const oursIn = (list: Map<string, Person>, email: string) => {
+    const p = list.get(email);
+    return !!p && reach.ours(p);
+  };
+  const coming = new Set<string>();
+  for (const [email, p] of isGuests) if (reach.ours(p)) coming.add(email);
+  for (const s of own.values()) if (s.is !== isGuests) for (const [email, p] of s.is) if (reach.ours(p)) coming.add(email);
   for (const [email, p] of everyone) {
-    if (!reach.ours(isGuests.get(email) ?? p) || (!coming.has(email) && !cancels(p))) everyone.delete(email);
+    const wasOurs = oursIn(wasGuests, email) || [...own.values()].some((s) => oursIn(s.was, email));
+    if (!coming.has(email) && (!wasOurs || !cancels(p))) everyone.delete(email);
   }
   if (everyone.size > MAX_GUESTS) throw new JmapError("forbidden", `the event has more than ${MAX_GUESTS} guests`);
   if (everyone.size * own.size > MAX_PAIRS) throw new JmapError("forbidden", "the event has too many guests and changed days");
@@ -266,8 +272,8 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
   };
   for (const [email, person] of everyone) {
     const p = isGuests.get(email) ?? person;
-    const wasIn = wasGuests.has(email);
-    const isIn = isGuests.has(email);
+    const wasIn = oursIn(wasGuests, email);
+    const isIn = oursIn(isGuests, email);
     if (!is) {
       // Off altogether, also for those who came on some days only.
       add(p, { method: "CANCEL", keys: null, without: [], fresh: false, last: false });
@@ -283,12 +289,12 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     const ask = wasIn && isIn ? [...asked] : [];
     const cancel = wasIn && isIn ? [...cancelled] : [];
     for (const [key, s] of own) {
-      const a = s.was.has(email) && !(wasIn && !isIn);
-      const b = s.is.has(email);
+      const a = oursIn(s.was, email) && !(wasIn && !isIn);
+      const b = oursIn(s.is, email);
       if (b && (!a || changedDays.has(key))) ask.push(key);
       else if (a && !b) cancel.push(key);
     }
-    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => s.was.has(email)), last: wasIn && !isIn });
+    if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => oursIn(s.was, email)), last: wasIn && !isIn });
     if (cancel.length) add(p, { method: "CANCEL", keys: cancel.sort(), without: [], fresh: false, last: false });
   }
   // Those who are to come hear of it first: when that can't be sent, nobody has

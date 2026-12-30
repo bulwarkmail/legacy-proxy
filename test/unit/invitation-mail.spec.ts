@@ -891,3 +891,38 @@ it.each([true, false])("keeps the first reply's version when the address lookup 
     lookup.mockRestore();
   }
 });
+
+it("keeps the scheduling agent separate for the series and a changed day", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  const owner = "ORGANIZER:mailto:" + ME;
+  keep("m1", [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:m1", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", owner,
+    "ATTENDEE;SCHEDULE-AGENT=SERVER:mailto:" + BEN, "END:VEVENT",
+    "BEGIN:VEVENT", "UID:m1", "DTSTART:20270111T100000Z", "RECURRENCE-ID:20270111T090000Z", owner,
+    "ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:" + BEN, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  expect((await update({ keywords: { work: true } })).notUpdated).toBeNull();
+  const [, master, day] = stored("m1")!.split("BEGIN:VEVENT");
+  expect(master).toMatch(/ATTENDEE;.*SCHEDULE-AGENT=SERVER/);
+  expect(day).toMatch(/ATTENDEE;.*SCHEDULE-AGENT=CLIENT/);
+  expect(mails).toEqual([]);
+  await update({ "recurrenceOverrides/2027-01-11T09:00:00/start": "2027-01-11T11:00:00" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  expect((await read(mails[0]!)).ics).toContain("RECURRENCE-ID:20270111T090000Z");
+});
+
+it("does not exclude a server-scheduled occurrence when sending a client-scheduled series update", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  const owner = "ORGANIZER:mailto:" + ME;
+  keep("m1", [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:m1", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", owner,
+    "ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:" + BEN, "END:VEVENT",
+    "BEGIN:VEVENT", "UID:m1", "DTSTART:20270111T100000Z", "RECURRENCE-ID:20270111T090000Z", owner,
+    "ATTENDEE;SCHEDULE-AGENT=SERVER:mailto:" + BEN, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  await update({ title: "Renamed" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  const { ics } = await read(mails[0]!);
+  expect(ics).toContain("SUMMARY:Renamed");
+  expect(ics).not.toContain("EXDATE");
+});

@@ -19,7 +19,7 @@ import type { Credentials } from "../../auth/credentials.js";
 import type { InvitationSender, ProviderConfig } from "../../util/config.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
-import { everybody, organizerOf, type Person, type StoredEvent } from "../../caldav/itip.js";
+import { everybody, organizerOf, peopleOf, type Person, type StoredEvent } from "../../caldav/itip.js";
 import { accountTurns } from "../../sieve/turns.js";
 import { deliver, earlierTry, fileInSent, listed, mergeReasons, planFor, reasonOf, senderTest, withoutAddresses, type Delivery, type Plan, type Reason, type SchedulingCtx } from "./scheduling.js";
 import { mailboxKey, sameMailbox } from "./submission.js";
@@ -917,13 +917,20 @@ class Scheduling {
     const announced = await this.announces(calHref);
     // See plan for who sends answers.
     const allOurs = announced === false && (this.sender !== "server" || guestCopy);
-    const stored = new Map(before ? everybody(before).map((p) => [(p.email || p.calendarAddress || "").toLowerCase(), p.agent]) : []);
-    const lists = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>)].map((e) => e.participants);
-    for (const list of lists) {
+    const wasDays = (before?.recurrenceOverrides ?? {}) as Record<string, JsEvent>;
+    const keyOf = (p: { email?: unknown; calendarAddress?: unknown }) => String(p.email || p.calendarAddress || "").toLowerCase();
+    const agents = (list: unknown) => new Map(peopleOf(list).map((p) => [keyOf(p), p.agent]));
+    const main = agents(before?.participants);
+    const days = (ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>;
+    for (const [key, item] of [["", ev] as const, ...Object.entries(days)]) {
+      const list = item.participants;
+      const prior = key ? wasDays[key] : undefined;
+      const stored = prior && "participants" in prior ? agents(prior.participants) : main;
       for (const p of Object.values((list ?? {}) as Record<string, Record<string, unknown>>)) {
         const roles = (p.roles ?? {}) as Record<string, boolean>;
+        const email = keyOf(p);
+        if (stored.get(email) === "none") p.scheduleAgent = "none";
         if (p.scheduleAgent === "none") continue;
-        const email = String(p.email || p.calendarAddress || "").toLowerCase();
         const isNew = !stored.has(email);
         if (guestCopy ? !roles.owner : roles.owner) {
           if (announced !== null) delete p.scheduleAgent;
