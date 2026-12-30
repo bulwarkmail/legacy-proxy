@@ -188,9 +188,8 @@ function withoutDeleted<T extends { path: string; delimiter?: string; flags?: It
 
 /**
  * `matchEmailState` also refreshes when the Email state moved since the last
- * LIST: a flag changed on another device moves only that, and a caller that
- * relies on the folders' HIGHESTMODSEQ (the account-wide Email/query) must
- * not judge by statuses from before the change.
+ * LIST: a caller that relies on the folders' HIGHESTMODSEQ (the
+ * account-wide Email/query) must not judge by statuses from before the change.
  *
  * A list past the short TTL but younger than 30 minutes, whose mailbox and
  * email states still match, is returned immediately. The recount runs on the

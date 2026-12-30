@@ -250,9 +250,9 @@ export class PushIdleManager {
     });
 
     client.on("flags", () => {
-      // Read/Flagged toggles from another device land here. No EmailDelivery
-      // bump (no new mail), but Email state moved.
+      // A Seen change on another device also changes the unread count.
       this.store.bumpState(account.id, "email");
+      this.store.bumpState(account.id, "mailbox");
     });
 
     client.on("close", () => {

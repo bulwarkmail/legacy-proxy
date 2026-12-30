@@ -136,6 +136,19 @@ describe("an IDLE connection that finds INBOX otherwise than the last one left i
     await idle.closeAll();
   });
 
+  it("refreshes unread counts on an Inbox flag change without announcing a delivery", async () => {
+    const { hub, idle, clients } = setup({ uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 });
+    const stream = openStream(hub);
+    await vi.advanceTimersByTimeAsync(10);
+    const before = store.getState(account.id, "mailbox");
+    const delivered = store.getState(account.id, "email_delivery");
+    clients[0]!.handlers.get("flags")!({ flags: new Set(["\\Seen"]) });
+    expect(store.getState(account.id, "mailbox")).toBeGreaterThan(before);
+    expect(store.getState(account.id, "email_delivery")).toBe(delivered);
+    stream.end();
+    await idle.closeAll();
+  });
+
   it("bumps again on a reconnect only when INBOX moved in between", async () => {
     const inbox = { uidValidity: 7n, uidNext: 12, highestModseq: 40n, exists: 2 };
     const { hub, idle, clients } = setup(inbox);
