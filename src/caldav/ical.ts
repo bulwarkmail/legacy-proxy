@@ -173,9 +173,8 @@ function* vevents(ics: string): Steps<Component[]> {
   return (yield* parseComponents(ics)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
 }
 
-// What an override VEVENT can change for its occurrence. Anything it differs
-// in has to be in the patch: an override that came back as an empty patch is
-// written as RDATE, and its own VEVENT is gone. SEQUENCE is left out: every
+// What an override VEVENT can change for its occurrence. Even an empty patch
+// may have a stored component with its own attachments. SEQUENCE is left out: every
 // VEVENT of a resource is written with the master's, which an update raises
 // to at least the highest stored.
 const OVERRIDE_KEYS = [
@@ -1015,13 +1014,22 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     : origVevents.find((c) => ridOf(c) === instance) ?? origVevents[0];
   const extra = masterOrig ? yield* keptLines(masterOrig, ev) : [];
 
+  // The stored override VEVENTs by occurrence key, for what the mapping
+  // doesn't model (X- properties, attachments, parameters on its attendees).
+  const origOverrides = new Map<string, Component>();
+  for (const c of instance === null ? origVevents : []) {
+    if (++n % EVERY === 0) yield;
+    const d = parseDate(prop(c, "RECURRENCE-ID"));
+    if (d) origOverrides.set(inZone(d, tz), c);
+  }
+
   // An added occurrence comes back as an override with an empty patch; one the
   // original had as RDATE may carry changes too. Both need their RDATE, or the
   // occurrence (and any RECURRENCE-ID written for it) is gone. RDATE on a slot
   // the rule produces as well is counted once (RFC 5545 §3.8.5.3), so writing
   // it for an untouched rule occurrence is harmless.
   const originalRdates = new Set(masterOrig && instance === null ? yield* rdateKeys(masterOrig, tz) : []);
-  const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (Object.keys(o).length === 0 || originalRdates.has(k));
+  const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (originalRdates.has(k) || (!origOverrides.has(k) && !Object.keys(o).length));
   const rdates: string[] = [];
   const exdates: string[] = [];
   for (const [k, o] of Object.entries(overrides)) {
@@ -1042,18 +1050,10 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     }
   }
 
-  // The stored override VEVENTs by occurrence key, for what the mapping
-  // doesn't model (X- properties, parameters on its attendees).
-  const origOverrides = new Map<string, Component>();
-  for (const c of instance === null ? origVevents : []) {
-    if (++n % EVERY === 0) yield;
-    const d = parseDate(prop(c, "RECURRENCE-ID"));
-    if (d) origOverrides.set(inZone(d, tz), c);
-  }
   const base: JsEvent = { ...ev, start: null, recurrenceRule: null, recurrenceOverrides: null };
   for (const [key, patch] of Object.entries(overrides)) {
     if (++n % EVERY === 0) yield;
-    if (patch.excluded || Object.keys(patch).length === 0) continue;
+    if (patch.excluded || (!Object.keys(patch).length && !origOverrides.has(key))) continue;
     yield;
     const o = copyOf(base);
     applyPatch(o, patch);

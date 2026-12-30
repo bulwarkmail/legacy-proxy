@@ -760,3 +760,14 @@ it.each(["constructor", "toString", "__proto__"])("reads an event and a contact 
   const [card] = parseVCards(`BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nKEY;ENCODING=b;TYPE=${name}:QUJD\r\nEND:VCARD`);
   expect(Object.values(card!.cryptoKeys!)[0]).toMatchObject({ mediaType: "application/octet-stream" });
 });
+
+it("keeps an attachment on a recurring date with no other differences", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T090000Z",
+    "ATTACH:https://example.org/file", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTACH:https:\/\/example\.org\/file/);
+  expect(out).not.toContain("RDATE:");
+});
