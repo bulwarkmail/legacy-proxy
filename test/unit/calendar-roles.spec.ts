@@ -66,4 +66,17 @@ describe("roles in both forms", () => {
     expect(day).toMatch(/ROLE=OPT-PARTICIPANT[^\r]*plain@/);
     expect(day).not.toMatch(/ROLE=OPT-PARTICIPANT[^\r]*opt@/);
   });
+
+  it("handles escaped ~1 role resets and patch-form participant additions on one day", () => {
+    const before = stored();
+    const after = structuredClone(before) as JsEvent;
+    applyPatch(after, sayingRequired({
+      [`recurrenceOverrides/2026-10-08T12:00:00/participants~1${idOf("opt")}~1role`]: null,
+      "recurrenceOverrides/2026-10-08T12:00:00/participants~1extra": { "@type": "Participant", email: "extra@example.org", role: "optional" },
+    }));
+    takeEitherForm(after, before);
+    const [, day] = eventToIcal(after, ICS).replace(/\r\n[ \t]/g, "").split("BEGIN:VEVENT").slice(1);
+    expect(day).not.toMatch(/ROLE=OPT-PARTICIPANT[^\r]*opt@/);
+    expect(day).toMatch(/ROLE=OPT-PARTICIPANT[^\r]*extra@/);
+  });
 });

@@ -992,3 +992,14 @@ it("sends no answer or decline when the organizer disables scheduling", async ()
   expect((await set({ destroy: [idOf("m1")] })).notDestroyed).toBeNull();
   expect(mails).toEqual([]);
 });
+
+it("marks and invites a guest added to one date via a participants/<id> patch path", async () => {
+  servers.dav = "1, calendar-access, calendar-auto-schedule";
+  servers.sender = "proxy";
+  await create(meeting([BEN], { recurrenceRule: { frequency: "weekly", count: 3 } }));
+  mails.length = 0;
+  await update({ "recurrenceOverrides/2027-01-11T10:00:00/participants~1extra": guest(CARA) });
+  const [, , day] = stored("m1")!.split("BEGIN:VEVENT");
+  expect(day).toMatch(/ATTENDEE;[^\r]*SCHEDULE-AGENT=CLIENT[^\r]*mailto:cara@other\.example/);
+  expect(mails.map((m) => m.to)).toEqual([[CARA]]);
+});

@@ -937,20 +937,38 @@ class Scheduling {
     const agents = (list: unknown) => new Map(peopleOf(list).map((p) => [keyOf(p), p.agent]));
     const main = agents(before?.participants);
     const days = (ev.recurrenceOverrides ?? {}) as Record<string, JsEvent>;
+    const setAgent = (p: Record<string, unknown>, stored: Map<string, string | null>) => {
+      const roles = (p.roles ?? {}) as Record<string, boolean>;
+      const email = keyOf(p);
+      if (stored.get(email) === "none") p.scheduleAgent = "none";
+      if (p.scheduleAgent === "none") return;
+      const isNew = !stored.has(email);
+      if (guestCopy ? !roles.owner : roles.owner) {
+        if (announced !== null) delete p.scheduleAgent;
+      } else if (allOurs || (isNew ? this.sender === "proxy" : stored.get(email) === "client")) p.scheduleAgent = "client";
+      else if (p.scheduleAgent === "client" && (!isNew || this.sender === "server")) delete p.scheduleAgent;
+    };
     for (const [key, item] of [["", ev] as const, ...Object.entries(days)]) {
-      const list = item.participants;
+      if (!item || typeof item !== "object") continue;
       const prior = key ? wasDays[key] : undefined;
       const stored = prior && "participants" in prior ? agents(prior.participants) : main;
-      for (const p of Object.values((list ?? {}) as Record<string, Record<string, unknown>>)) {
-        const roles = (p.roles ?? {}) as Record<string, boolean>;
-        const email = keyOf(p);
-        if (stored.get(email) === "none") p.scheduleAgent = "none";
-        if (p.scheduleAgent === "none") continue;
-        const isNew = !stored.has(email);
-        if (guestCopy ? !roles.owner : roles.owner) {
-          if (announced !== null) delete p.scheduleAgent;
-        } else if (allOurs || (isNew ? this.sender === "proxy" : stored.get(email) === "client")) p.scheduleAgent = "client";
-        else if (p.scheduleAgent === "client" && (!isNew || this.sender === "server")) delete p.scheduleAgent;
+      for (const p of Object.values((item.participants ?? {}) as Record<string, Record<string, unknown> | null>)) {
+        if (p && typeof p === "object") setAgent(p, stored);
+      }
+      if (!key) continue;
+      for (const [path, val] of Object.entries(item)) {
+        if (/^participants\/[^/]+$/.test(path) && val && typeof val === "object") {
+          setAgent(val as Record<string, unknown>, stored);
+        } else if (/^participants\/[^/]+\/scheduleAgent$/.test(path)) {
+          const id = path.split("/")[1]!;
+          const base = ((item.participants as Record<string, Record<string, unknown> | undefined> | undefined)?.[id] ??
+            (ev.participants as Record<string, Record<string, unknown> | undefined> | undefined)?.[id]) as Record<string, unknown> | undefined;
+          if (!base) continue;
+          const copy = { ...base, scheduleAgent: val };
+          setAgent(copy, stored);
+          if (copy.scheduleAgent === undefined) delete item[path];
+          else item[path] = copy.scheduleAgent;
+        }
       }
     }
   }

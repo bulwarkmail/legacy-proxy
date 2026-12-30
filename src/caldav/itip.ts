@@ -88,25 +88,33 @@ const lower = (s: string) => s.toLowerCase();
 
 /** The people of an event, or of one of its days. */
 export function peopleOf(participants: unknown): Person[] {
-  return Object.values((participants ?? {}) as Record<string, Record<string, unknown>>).map((p) => {
-    const roles = (p.roles ?? {}) as Record<string, boolean>;
-    return {
-      name: typeof p.name === "string" ? p.name : "",
-      email: String(p.email ?? ""),
-      calendarAddress: typeof p.calendarAddress === "string" ? p.calendarAddress : "",
-      owner: roles.owner === true,
-      attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
-      role: roleOf(roles),
-      status: String(p.participationStatus ?? "needs-action"),
-      agent: typeof p.scheduleAgent === "string" ? p.scheduleAgent : null,
-    };
-  });
+  return Object.values((participants ?? {}) as Record<string, Record<string, unknown> | null>)
+    .filter((p): p is Record<string, unknown> => !!p && typeof p === "object")
+    .map((p) => {
+      const roles = (p.roles ?? {}) as Record<string, boolean>;
+      return {
+        name: typeof p.name === "string" ? p.name : "",
+        email: String(p.email ?? ""),
+        calendarAddress: typeof p.calendarAddress === "string" ? p.calendarAddress : "",
+        owner: roles.owner === true,
+        attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
+        role: roleOf(roles),
+        status: String(p.participationStatus ?? "needs-action"),
+        agent: typeof p.scheduleAgent === "string" ? p.scheduleAgent : null,
+      };
+    });
 }
 
 /** The people of the event and of all its days. */
 export function everybody(ev: JsEvent): Person[] {
   const out = peopleOf(ev.participants);
-  for (const o of Object.values(overridesOf(ev))) if (o.participants) out.push(...peopleOf(o.participants));
+  for (const o of Object.values(overridesOf(ev))) {
+    if (!o || typeof o !== "object") continue;
+    if (o.participants) out.push(...peopleOf(o.participants));
+    for (const [path, val] of Object.entries(o)) {
+      if (/^participants\/[^/]+$/.test(path) && val && typeof val === "object") out.push(...peopleOf({ _: val }));
+    }
+  }
   return out;
 }
 
