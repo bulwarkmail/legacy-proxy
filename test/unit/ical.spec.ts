@@ -803,3 +803,16 @@ it("keeps an occurrence's alarm recipient when the trigger matches the series", 
   const out = eventToIcal({ ...icalToEvent(data, "e", "c")!, title: "New" }, data);
   expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*ATTENDEE:mailto:ben@example\.org/);
 });
+
+it("imports an added RDATE with its own details without emitting RDATE for regular rule slots", () => {
+  const data = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY", "RDATE:20270108T090000Z", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270108T090000Z", "DTSTART:20270108T090000Z", "SUMMARY:Extra", "END:VEVENT",
+    "BEGIN:VEVENT", "UID:a", "RECURRENCE-ID:20270111T090000Z", "DTSTART:20270111T100000Z", "SUMMARY:Moved", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const out = eventToIcal(icalToEvents(data)[0]!);
+  expect(out).toContain("RDATE:20270108T090000Z");
+  expect(out).not.toContain("RDATE:20270111T090000Z");
+  expect(out).toMatch(/RECURRENCE-ID:20270108T090000Z[\s\S]*SUMMARY:Extra/);
+  expect(out).toMatch(/RECURRENCE-ID:20270111T090000Z[\s\S]*SUMMARY:Moved/);
+});

@@ -1023,13 +1023,24 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     if (d) origOverrides.set(inZone(d, tz), c);
   }
 
-  // An added occurrence comes back as an override with an empty patch; one the
-  // original had as RDATE may carry changes too. Both need their RDATE, or the
-  // occurrence (and any RECURRENCE-ID written for it) is gone. RDATE on a slot
-  // the rule produces as well is counted once (RFC 5545 §3.8.5.3), so writing
-  // it for an untouched rule occurrence is harmless.
+  // An added occurrence comes back as an override with an empty patch, or as a
+  // changed override whose key the recurrence rule doesn't produce (e.g. an
+  // imported RDATE with its own details). Both need their RDATE, or the
+  // occurrence (and any RECURRENCE-ID written for it) is gone.
   const originalRdates = new Set(masterOrig && instance === null ? yield* rdateKeys(masterOrig, tz) : []);
-  const isRdate = (k: string, o: Record<string, unknown>) => !o.excluded && (originalRdates.has(k) || (!origOverrides.has(k) && !Object.keys(o).length));
+  const startStr = typeof ev.start === "string" ? ev.start.slice(0, 19) : null;
+  const ruleObj = ev.recurrenceRule && typeof ev.recurrenceRule === "object" ? (ev.recurrenceRule as Record<string, unknown>) : null;
+  const nonExcluded = Object.entries(overrides).filter(([, o]) => !o.excluded).map(([k]) => k);
+  const unexpandedRule = !!ruleObj && ["byHour", "byMinute", "bySecond", "byWeekNo", "byYearDay"].some((k) => ruleObj[k] != null);
+  const ruleSlots =
+    !unexpandedRule && ruleObj && startStr && nonExcluded.length
+      ? yield* occurrencesAmong(ruleObj, startStr, nonExcluded)
+      : new Set<string>(startStr && nonExcluded.includes(startStr) ? [startStr] : []);
+  const isRdate = (k: string, o: Record<string, unknown>) =>
+    !o.excluded &&
+    (originalRdates.has(k) ||
+      (!origOverrides.has(k) &&
+        (!Object.keys(o).length || (!unexpandedRule ? !ruleSlots.has(k) : !original && !ruleSlots.has(k)))));
   // An unknown VTIMEZONE TZID reads as floating; keep it on dates that stay floating.
   const masterCustomTz = !tz && !allDay ? customZone(masterOrig) : null;
   const rdates: string[] = [];
