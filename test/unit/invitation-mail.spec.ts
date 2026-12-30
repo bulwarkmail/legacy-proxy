@@ -971,3 +971,17 @@ it("notifies only the affected guest when their role changes on a series or one 
   expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
   expect(ics).toContain("ROLE=CHAIR");
 });
+
+it("declines a guest's only invited date with its own sequence when excluded", async () => {
+  const series = invited("RRULE:FREQ=WEEKLY;COUNT=3").split("\r\n").filter((line) => !line.endsWith("mailto:" + ME)).join("\r\n");
+  const day = invited("RECURRENCE-ID:20270111T090000Z", "ACCEPTED")
+    .replaceAll("20270104", "20270111")
+    .replace("SEQUENCE:3", "SEQUENCE:5");
+  keep("m1", series.replace("END:VCALENDAR", day.slice(day.indexOf("BEGIN:VEVENT"))));
+  const result = await update({ "recurrenceOverrides/2027-01-11T09:00:00": { excluded: true } });
+  expect(result.notUpdated).toBeNull();
+  expect(mails).toHaveLength(1);
+  const { ics } = await read(mails[0]!);
+  expect(ics).toMatch(/METHOD:REPLY[\s\S]*RECURRENCE-ID:20270111T090000Z[\s\S]*SEQUENCE:5[\s\S]*PARTSTAT=DECLINED/);
+  expect(ics).toContain("mailto:" + ME);
+});

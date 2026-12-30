@@ -467,7 +467,9 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
   const out: ItipMessage[] = [];
   const make = messageMaker(src.event.uid, before);
   const says = digest(src.event);
-  const own = new Map(everybody(src.event).filter((p) => p.attendee && mine(p.email)).map((p) => [lower(p.email), p]));
+  // A removed date may be the only one with the user's address.
+  const people = [before, after].flatMap((copy) => (copy ? everybody(copy.event) : []));
+  const own = new Map(people.filter((p) => p.attendee && mine(p.email)).map((p) => [lower(p.email), p]));
   for (const [email, me] of own) {
     const statusIn = (participants: unknown) => peopleOf(participants).find((p) => p.attendee && lower(p.email) === email)?.status ?? "needs-action";
     const dayStatus = (ev: JsEvent, key: string): string => {
@@ -507,7 +509,7 @@ export function messagesToOrganizer(before: StoredEvent | null, after: StoredEve
             return [k, { ...kept, start: kept.start ?? k, participants: saying(kept.participants ?? src.event.participants) }];
           }));
         }
-        const tree = await componentsInSlices(await eventToIcalInSlices(ev, src.ics, { keepSequence: true }));
+        const tree = await componentsInSlices(await eventToIcalInSlices(ev, courtesy && before ? before.ics : src.ics, { keepSequence: true }));
         return {
           ics: calendarData("REPLY", tree, pick(tree, ev, keys), ANSWER_LINES, { attendees: new Set([email]), add: ["REQUEST-STATUS:2.0;Success"] }),
           about: keys ? occurrence(ev, keys[0]!) : ev,
