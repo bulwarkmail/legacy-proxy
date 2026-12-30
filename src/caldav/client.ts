@@ -57,7 +57,9 @@ function calendarPropsXml(p: CalendarProps): string[] {
 // etag in the shared body cache; the etags come from the most recent query,
 // so a body is never older than that query (bounded by ETAG_TTL_MS).
 const calListCache = new Map<string, { cals: CalendarInfo[]; at: number }>();
+const calVersionCache = new Map<string, string | null>();
 const etagCache = new Map<string, { etag: string; at: number }>();
+let calWrites = 0;
 const CAL_LIST_TTL_MS = 15_000;
 const ETAG_TTL_MS = 60_000;
 const MULTIGET_CHUNK = 100;
@@ -81,6 +83,7 @@ const ADDRESS_TTL_MS = 10 * 60_000;
 export function resetCalDavCaches(): void {
   addressCache.clear();
   calListCache.clear();
+  calVersionCache.clear();
   etagCache.clear();
 }
 
@@ -140,40 +143,56 @@ export class CalDavClient extends CardDavClient {
   }
 
   async makeCalendar(href: string, props: CalendarProps): Promise<void> {
-    calListCache.delete(this.cacheKey);
-    const body =
-      `<?xml version="1.0" encoding="utf-8"?>\n` +
-      `<C:mkcalendar ${CAL_NS} xmlns:A="http://apple.com/ns/ical/"><D:set><D:prop>${calendarPropsXml(props).join("")}</D:prop></D:set></C:mkcalendar>`;
-    const res = await this.raw("MKCALENDAR", href, body, { "Content-Type": "application/xml; charset=utf-8" });
-    if (!res.ok) throw await httpError("MKCALENDAR", href, res);
+    this.wroteCal();
+    try {
+      const body =
+        `<?xml version="1.0" encoding="utf-8"?>\n` +
+        `<C:mkcalendar ${CAL_NS} xmlns:A="http://apple.com/ns/ical/"><D:set><D:prop>${calendarPropsXml(props).join("")}</D:prop></D:set></C:mkcalendar>`;
+      const res = await this.raw("MKCALENDAR", href, body, { "Content-Type": "application/xml; charset=utf-8" });
+      if (!res.ok) throw await httpError("MKCALENDAR", href, res);
+    } finally {
+      this.wroteCal();
+    }
   }
 
   async updateCalendarProps(href: string, props: CalendarProps): Promise<void> {
     const set = calendarPropsXml(props);
     const remove = props.description === null ? [`<C:calendar-description/>`] : [];
     if (set.length === 0 && remove.length === 0) return;
-    calListCache.delete(this.cacheKey);
-    const body =
-      `<?xml version="1.0" encoding="utf-8"?>\n` +
-      `<D:propertyupdate ${CAL_NS} xmlns:A="http://apple.com/ns/ical/">` +
-      (set.length ? `<D:set><D:prop>${set.join("")}</D:prop></D:set>` : "") +
-      (remove.length ? `<D:remove><D:prop>${remove.join("")}</D:prop></D:remove>` : "") +
-      `</D:propertyupdate>`;
-    // request() bounds the answer's size and time; like httpError, the error
-    // carries nothing of the answer, since its message reaches the client.
-    const text = await this.request("PROPPATCH", href, body);
-    if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) throw new Error("CalDAV PROPPATCH: the server refused a property");
+    this.wroteCal();
+    try {
+      const body =
+        `<?xml version="1.0" encoding="utf-8"?>\n` +
+        `<D:propertyupdate ${CAL_NS} xmlns:A="http://apple.com/ns/ical/">` +
+        (set.length ? `<D:set><D:prop>${set.join("")}</D:prop></D:set>` : "") +
+        (remove.length ? `<D:remove><D:prop>${remove.join("")}</D:prop></D:remove>` : "") +
+        `</D:propertyupdate>`;
+      // request() bounds the answer's size and time; like httpError, the error
+      // carries nothing of the answer, since its message reaches the client.
+      const text = await this.request("PROPPATCH", href, body);
+      if (/HTTP\/1\.[01] (4\d\d|5\d\d)/.test(text)) throw new Error("CalDAV PROPPATCH: the server refused a property");
+    } finally {
+      this.wroteCal();
+    }
   }
 
   async deleteCalendar(href: string): Promise<void> {
-    calListCache.delete(this.cacheKey);
-    await this.deleteResource(href);
+    this.wroteCal();
+    try {
+      await this.deleteResource(href);
+    } finally {
+      this.wroteCal();
+    }
   }
 
   /** `fresh` skips the short-lived list cache: change detection must see the server's current tokens. */
   async listCalendars(fresh = false): Promise<CalendarInfo[]> {
     const cached = fresh ? undefined : freshEntry(calListCache.get(this.cacheKey), CAL_LIST_TTL_MS);
-    if (cached) return cached.cals;
+    if (cached) {
+      for (const c of cached.cals) if (!c.syncToken && !c.ctag) this.evictCalEtags(c.href);
+      return cached.cals;
+    }
+    const before = calWrites;
     const home = await this.addressBookHome(); // calendar-home-set in caldav mode
     const xml = await this.propfind(home, 1, [
       "DAV:resourcetype",
@@ -210,7 +229,24 @@ export class CalDavClient extends CardDavClient {
     await mapWithConcurrency(out.filter((c) => !c.ctag), 4, async (c) => {
       c.ctag = await this.memberDigest(c.href).catch(() => null);
     });
-    rememberEntry(calListCache, this.cacheKey, { cals: out, at: Date.now() }, CAL_LIST_TTL_MS);
+    // Evict cached event etags for any calendar whose version moved, vanished, or cannot be read.
+    const prefix = `${this.cacheKey}|`;
+    const seen = new Set<string>();
+    for (const c of out) {
+      const vKey = `${prefix}${c.href}`;
+      seen.add(vKey);
+      const ver = c.syncToken ? `s:${c.syncToken}` : c.ctag ? `c:${c.ctag}` : null;
+      const prev = calVersionCache.get(vKey);
+      if (ver === null || (prev !== undefined && prev !== ver)) this.evictCalEtags(c.href);
+      if (calWrites === before) calVersionCache.set(vKey, ver);
+    }
+    for (const k of [...calVersionCache.keys()]) {
+      if (k.startsWith(prefix) && !seen.has(k)) {
+        this.evictCalEtags(k.slice(prefix.length));
+        calVersionCache.delete(k);
+      }
+    }
+    if (calWrites === before) rememberEntry(calListCache, this.cacheKey, { cals: out, at: Date.now() }, CAL_LIST_TTL_MS);
     return out;
   }
 
@@ -250,6 +286,7 @@ export class CalDavClient extends CardDavClient {
 
   /** Hrefs of the VEVENT resources in a calendar, optionally overlapping [after, before) (UTC ms). */
   async queryEvents(calHref: string, range?: { after?: number; before?: number }): Promise<string[]> {
+    const before = calWrites;
     const tr = range && (range.after !== undefined || range.before !== undefined)
       ? `<C:time-range${range.after !== undefined ? ` start="${caldavTime(range.after)}"` : ""}${range.before !== undefined ? ` end="${caldavTime(range.before)}"` : ""}/>`
       : "";
@@ -266,7 +303,7 @@ export class CalDavClient extends CardDavClient {
       const href = extractHref(r);
       if (!href || withoutTrailingSlashes(normalizeHref(href)) === self || hasResourceType(r, "collection")) continue;
       const etag = textOf(r, "getetag");
-      if (etag) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
+      if (etag && calWrites === before) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
       out.push(href);
     }
     return out;
@@ -294,6 +331,7 @@ export class CalDavClient extends CardDavClient {
    * or the answer was truncated - so the caller starts over.
    */
   async syncChanges(calHref: string, token: string): Promise<{ token: string; changed: string[]; removed: string[] } | null> {
+    const before = calWrites;
     const body =
       `<?xml version="1.0" encoding="utf-8"?>\n` +
       `<D:sync-collection xmlns:D="DAV:"><D:sync-token>${escapeXml(token)}</D:sync-token>` +
@@ -323,7 +361,7 @@ export class CalDavClient extends CardDavClient {
         continue;
       }
       const etag = textOf(r, "getetag");
-      if (etag) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
+      if (etag && calWrites === before) rememberEtag(`${this.cacheKey}|${href}`, etag, now);
       changed.push(href);
     }
     // The new token follows the responses at the top level.
@@ -338,27 +376,45 @@ export class CalDavClient extends CardDavClient {
    * `noReply` asks a server that schedules by itself to send no answer for this write (RFC 6638 §8.1).
    */
   async putEvent(href: string, ics: string, ifMatch?: string | null, opts: { overwrite?: boolean; noReply?: boolean } = {}): Promise<{ etag: string | null }> {
-    this.forget(href);
-    return this.putResource(href, ics, {
-      ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite,
-      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
-    });
+    this.wroteCal(href);
+    try {
+      return await this.putResource(href, ics, {
+        ifMatch, contentType: "text/calendar; charset=utf-8", overwrite: opts.overwrite,
+        ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+      });
+    } finally {
+      this.wroteCal(href);
+    }
   }
 
   /** Throws notFound when the server has no such resource. */
   async deleteEvent(href: string, ifMatch?: string | null, opts: { noReply?: boolean } = {}): Promise<void> {
-    this.forget(href);
-    await this.deleteResource(href, {
-      mustExist: true, ifMatch,
-      ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
-    });
+    this.wroteCal(href);
+    try {
+      await this.deleteResource(href, {
+        mustExist: true, ifMatch,
+        ...(opts.noReply ? { headers: { "Schedule-Reply": "F" } } : {}),
+      });
+    } finally {
+      this.wroteCal(href);
+    }
   }
 
   // A write changes the calendar's ctag (and so the JMAP state) and the
   // resource's etag, so neither cached value may be served afterwards.
-  private forget(href: string): void {
+  private wroteCal(href?: string): void {
+    calWrites++;
     calListCache.delete(this.cacheKey);
-    etagCache.delete(`${this.cacheKey}|${href}`);
+    if (href) etagCache.delete(`${this.cacheKey}|${href}`);
+  }
+
+  private evictCalEtags(calHref: string): void {
+    const prefix = `${this.cacheKey}|`;
+    const calPrefix = `${withoutTrailingSlashes(normalizeHref(calHref))}/`;
+    for (const k of [...etagCache.keys()]) {
+      if (!k.startsWith(prefix)) continue;
+      if (normalizeHref(k.slice(prefix.length)).startsWith(calPrefix)) etagCache.delete(k);
+    }
   }
 
   /** Fetch bodies from the server, bypassing the cache (writes need the current etag). */

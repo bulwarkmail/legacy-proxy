@@ -348,9 +348,19 @@ export async function calendarSet(
     }
   }
 
-  if (out.created || out.updated || out.destroyed) {
-    cals = await client.listCalendars(true);
-    out.newState = state(cals);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(out.created || out.updated || out.destroyed);
+  if (attempted) {
+    try {
+      cals = await client.listCalendars(true);
+      out.newState = state(cals);
+    } catch (e) {
+      if (succeeded) throw e;
+    }
+  }
+  if (succeeded) {
     // A server may accept a property and not keep it (Open-Xchange takes a
     // description or calendar-order with 200 and drops it). RFC 8620 §5.3
     // has the server return such values, so the client shows what is stored.
@@ -1247,10 +1257,22 @@ export async function calendarEventSet(
   }
 
   const orNull = <T extends object>(o: T) => (Object.keys(o).length ? o : null);
+  const attempted = Boolean(
+    Object.keys(args.create ?? {}).length || Object.keys(args.update ?? {}).length || (args.destroy ?? []).length,
+  );
+  const succeeded = Boolean(Object.keys(created).length || Object.keys(updated).length || destroyed.length);
+  let newState = oldState;
+  if (attempted) {
+    try {
+      newState = served(ctx.account, eventState(await client.listCalendars(true)));
+    } catch (e) {
+      if (succeeded) throw e;
+    }
+  }
   return {
     accountId: args.accountId,
     oldState,
-    newState: served(ctx.account, eventState(await client.listCalendars())),
+    newState,
     created: orNull(created),
     updated: orNull(updated),
     destroyed: destroyed.length ? destroyed : null,

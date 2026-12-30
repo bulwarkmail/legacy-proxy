@@ -972,3 +972,24 @@ it("ignores the calendar collection itself when query or sync reports it with an
   expect(delta.updated).toEqual([Buffer.from("/cal/u/work/\n/cal/u/work/2.ics", "utf8").toString("base64url")]);
   expect(delta.destroyed).toEqual([]);
 });
+
+it("does not serve a stale cached event body after the calendar token moves", async () => {
+  const ctx = plainCtx();
+  const q = await calendarEventQuery({ accountId: "1" }, ctx);
+  const first = await calendarEventGet({ accountId: "1", ids: q.ids }, ctx);
+  expect(first.list[0]!.title).toBe("Lunch & talk");
+
+  // External edit updates the event on the server within the 60s etag cache TTL.
+  store.set("/cal/u/work/1.ics", { data: EVENT.replace("Lunch & talk", "Remote edit"), etag: '"99"' });
+  logChange("/cal/u/work/1.ics", false);
+
+  // ifInState check (or /changes) reads the live token, sees it moved, and rejects the stale write.
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: first.state, update: { [q.ids[0]!]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+
+  // Refetching by id immediately afterwards must return the new body, not the stale cached one.
+  const refreshed = await calendarEventGet({ accountId: "1", ids: q.ids }, ctx);
+  expect(refreshed.state).not.toBe(first.state);
+  expect(refreshed.list[0]!.title).toBe("Remote edit");
+});
