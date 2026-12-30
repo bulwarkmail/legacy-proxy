@@ -501,6 +501,7 @@ async function sendOnce(
 
   const created: Record<string, SubmissionResult> = {};
   const notCreated: Record<string, SetError> = {};
+  let uncertain = false;
   // Track which submission tempIds succeeded so we can apply
   // onSuccessUpdateEmail / onSuccessDestroyEmail keyed by `#tempId`.
   const successByTempId = new Map<string, { emailId: string; filing: boolean }>();
@@ -591,6 +592,7 @@ async function sendOnce(
         "submission failed",
       );
       quietly(() => ctx.store.dropSending(ctx.account.id, String(payload.emailId)));
+      if (e instanceof JmapError && e.type === "serverPartialFail") uncertain = true;
       notCreated[tempId] = toSetError(e);
     }
   }
@@ -658,7 +660,7 @@ async function sendOnce(
   // Also when it failed: the client is told.
   for (const { emailId } of successByTempId.values()) quietly(() => ctx.store.dropSending(ctx.account.id, emailId));
 
-  if (Object.keys(created).length > 0) {
+  if (Object.keys(created).length > 0 || uncertain) {
     const bump = (kind: string, write: () => unknown = () => ctx.store.bumpState(ctx.account.id, kind)) => {
       try {
         write();
@@ -668,16 +670,18 @@ async function sendOnce(
       }
     };
     bump("submission");
-    bump("email", () => changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email")));
-    // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
-    // into Sent or destroy it, both of which shift folder counts. Bump
-    // Mailbox too so caches drop the now-wrong unread/total numbers.
-    bump("mailbox");
-    if (touched.size > 0) {
-      try {
-        await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
-      } catch (e) {
-        log.warn({ err: (e as Error).message }, "submission: mailbox counts could not be refreshed after send");
+    if (Object.keys(created).length > 0) {
+      bump("email", () => changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email")));
+      // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
+      // into Sent or destroy it, both of which shift folder counts. Bump
+      // Mailbox too so caches drop the now-wrong unread/total numbers.
+      bump("mailbox");
+      if (touched.size > 0) {
+        try {
+          await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
+        } catch (e) {
+          log.warn({ err: (e as Error).message }, "submission: mailbox counts could not be refreshed after send");
+        }
       }
     }
   }

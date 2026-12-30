@@ -83,21 +83,75 @@ export async function submit(opts: {
   const { provider, creds, envelopeFrom, rcptTo, raw } = opts;
   checkEnvelope(envelopeFrom, rcptTo);
   const transport = await smtpTransport(provider, creds);
-  const info = await transport.sendMail({
-    raw,
-    // Bytes above 127 only go to a server that takes them (RFC 6152) when the
-    // envelope announces them. nodemailer does where the server offers it.
-    envelope: { from: envelopeFrom, to: rcptTo, ...(has8bit(raw) ? { use8BitMime: true } : {}) },
-  });
+  // Bytes above 127 only go to a server that takes them (RFC 6152) when the
+  // envelope announces them. nodemailer does where the server offers it.
+  // Normalize addresses through MimeNode (punycode, lowercase domain, quotes),
+  // matching what transport.sendMail sends on the wire.
+  const envelope = {
+    from: envelopeAddress(envelopeFrom) ?? envelopeFrom,
+    to: rcptTo.map((a) => envelopeAddress(a) ?? a),
+    ...(has8bit(raw) ? { use8BitMime: true } : {}),
+  };
+  const transporter = (transport as unknown as {
+    transporter?: {
+      options: SMTPConnection.Options;
+      getSocket?: (options: unknown, done: (err: Error | null, opened?: { connection: net.Socket } | false) => void) => void;
+      getAuth?: (options: object) => SMTPConnection.Credentials | false;
+    };
+  }).transporter;
+  let info: {
+    messageId?: string;
+    accepted: unknown[];
+    rejected: unknown[];
+    rejectedErrors?: { response?: string }[];
+    response: string;
+  };
+  if (typeof transporter?.getSocket === "function" && typeof transporter?.getAuth === "function") {
+    let connection: HandedOverConnection | undefined;
+    try {
+      info = await new Promise((resolve, reject) => {
+        transporter.getSocket!(transporter.options, (err, opened) => {
+          if (err) return reject(err);
+          const smtp = (connection = new HandedOverConnection({ ...transporter.options, ...(opened || {}) }));
+          smtp.once("error", reject);
+          smtp.once("end", () => reject(new Error("the mail server closed the connection")));
+          const send = () =>
+            smtp.send(envelope, raw, (e, res) => {
+              if (e) reject(e);
+              else resolve(res as unknown as typeof info);
+            });
+          smtp.connect((e) => {
+            if (e) return reject(e);
+            const auth = transporter.getAuth!({});
+            if (auth && (smtp as unknown as { allowsAuth: boolean }).allowsAuth) smtp.login(auth, (e2) => (e2 ? reject(e2) : send()));
+            else send();
+          });
+        });
+      });
+    } catch (e) {
+      const smtpErr = e as { responseCode?: number; code?: string };
+      if (connection?.handedOver && !smtpErr.responseCode && smtpErr.code !== "EENVELOPE") {
+        throw new JmapError(
+          "serverPartialFail",
+          "the connection to the mail server was lost while sending; the message may have been sent",
+        );
+      }
+      throw e;
+    } finally {
+      connection?.close();
+    }
+  } else {
+    info = await transport.sendMail({ raw, envelope });
+  }
   // Missing in the type package.
-  const { rejectedErrors } = info as { rejectedErrors?: { response?: string }[] };
+  const { rejectedErrors } = info;
   // nodemailer names them as it wrote them.
   const refused = info.rejected as string[];
   const refusal = (address: string) => refused.indexOf(envelopeAddress(address) ?? address);
   const rejected = refused.length ? rcptTo.filter((a) => refusal(a) >= 0) : [];
 
   return {
-    messageId: info.messageId,
+    messageId: info.messageId ?? "",
     envelope: { from: envelopeFrom, to: rcptTo },
     accepted: info.accepted as string[],
     rejected,
@@ -140,15 +194,24 @@ export function setPatience(ms: number | null): void {
 
 const base = SMTPConnection.prototype as unknown as ConnectionInternals;
 
+/** Tracks whether DATA was accepted (354) so a subsequent drop is known to be uncertain. */
+class HandedOverConnection extends SMTPConnection {
+  /** The server was given the message, or part of it. */
+  handedOver = false;
+
+  _actionDATA(reply: string, callback: (err: Error | null, info?: unknown) => void): void {
+    if (/^[23]/.test(reply)) this.handedOver = true;
+    base._actionDATA.call(this, reply, callback);
+  }
+}
+
 /**
  * nodemailer sends a message to whichever recipients the server accepts. Here
  * the message is only handed over when it accepts all of them, or when
  * `mayMiss` lets the refused ones go.
  */
-class AllOrNobody extends SMTPConnection {
+class AllOrNobody extends HandedOverConnection {
   mayMiss: (reply: string) => boolean = () => false;
-  /** The server was given the message, or part of it. */
-  handedOver = false;
 
   _actionRCPT(reply: string, callback: (err: Error | null, info?: unknown) => void): void {
     const me = this as unknown as ConnectionInternals;
@@ -160,11 +223,6 @@ class AllOrNobody extends SMTPConnection {
       return base._actionRCPT.call(this, reply, callback);
     }
     callback(new NotSentError("the mail server refused a recipient", false, refused));
-  }
-
-  _actionDATA(reply: string, callback: (err: Error | null, info?: unknown) => void): void {
-    if (/^[23]/.test(reply)) this.handedOver = true;
-    base._actionDATA.call(this, reply, callback);
   }
 }
 
