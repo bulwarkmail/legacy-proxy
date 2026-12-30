@@ -3,7 +3,7 @@
 // tried again.
 
 import { expect, it } from "vitest";
-import { emailChanges, emailSet } from "../../src/jmap/methods/email.js";
+import { applyEmailUpdate, emailChanges, emailSet } from "../../src/jmap/methods/email.js";
 import { fakeFolders } from "./fake-folders.js";
 
 it.each([1, 2])("copies %i messages once when the delete is refused, and lets clients see the copies", async (count) => {
@@ -56,5 +56,44 @@ it("lets clients see what a failed MOVE did move", async () => {
   expect(f.folders.Archive!.messages).toHaveLength(2);
   await expect(emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx)).rejects.toMatchObject({
     type: "cannotCalculateChanges",
+  });
+});
+
+it("reports serverPartialFail and advances state when flags change before a refused move", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX");
+  const { newState } = await emailSet({ accountId: f.accountId, update: { [id]: { "keywords/$flagged": true } } }, f.ctx);
+  f.ctx.client.messageMove = async () => false;
+
+  const res = await emailSet(
+    { accountId: f.accountId, update: { [id]: { mailboxIds: f.in("Archive"), "keywords/$seen": true } } },
+    f.ctx,
+  );
+  expect(res.notUpdated?.[id]?.type).toBe("serverPartialFail");
+  expect(res.newState).not.toBe(res.oldState);
+  expect(f.folders.INBOX!.messages[0]!.flags.has("\\Seen")).toBe(true);
+  await expect(emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+
+  await expect(
+    applyEmailUpdate(id, { mailboxIds: f.in("Archive"), "keywords/$seen": false }, f.ctx),
+  ).rejects.toMatchObject({ type: "serverPartialFail" });
+});
+
+it("keeps the connection-lost warning when flags changed before a dropped move", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX");
+  f.ctx.client.messageMove = async () => {
+    Object.assign(f.ctx.client, { usable: false });
+    return false;
+  };
+  const res = await emailSet(
+    { accountId: f.accountId, update: { [id]: { mailboxIds: f.in("Archive"), "keywords/$seen": true } } },
+    f.ctx,
+  );
+  expect(res.notUpdated?.[id]).toMatchObject({
+    type: "serverPartialFail",
+    description: expect.stringContaining("connection"),
   });
 });

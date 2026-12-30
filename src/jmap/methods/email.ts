@@ -1588,8 +1588,26 @@ async function applyEmailUpdatesBatched(
   };
 
   for (const ops of groups.values()) {
+    let flagsWritten = false;
+    const wrote = () => { flagsWritten = true; };
+    const failed = (op: UpdateOp, err: unknown, copied = false) => {
+      if (flagsWritten) {
+        out.touchedMailboxes.add(op.srcMbox.id);
+        if (op.destMbox) out.touchedMailboxes.add(op.destMbox.id);
+        out.changes.incomplete = true;
+        out.notUpdated[op.id] = {
+          type: "serverPartialFail",
+          description:
+            copied && err instanceof Error
+              ? err.message
+              : "Flags changed before the operation failed. Refresh the folder.",
+        };
+      } else {
+        out.notUpdated[op.id] = toSetError(err);
+      }
+    };
     try {
-      const result = await runUpdate(ops, ctx);
+      const result = await runUpdate(ops, ctx, wrote);
       for (const op of ops) done(op, result);
     } catch (err) {
       const { srcMbox, destMbox } = ops[0]!;
@@ -1600,8 +1618,8 @@ async function applyEmailUpdatesBatched(
       // A connection lost during a move leaves open whether it was done.
       const lost = ctx.client.usable === false;
       const copied = destMbox !== null && !forAll && (lost || !ctx.client.capabilities.has("MOVE"));
-      if (forAll || copied || ops.length === 1) {
-        for (const op of ops) out.notUpdated[op.id] = toSetError(err);
+      if (forAll || copied || flagsWritten || ops.length === 1) {
+        for (const op of ops) failed(op, err, copied);
         if (copied) {
           out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
           out.changes.incomplete = true;
@@ -1611,8 +1629,9 @@ async function applyEmailUpdatesBatched(
       // The batched command failed as a unit — retry each id individually so
       // per-id success/error reporting stays exact.
       for (const op of ops) {
+        flagsWritten = false;
         try {
-          const result = await runUpdate([op], ctx);
+          const result = await runUpdate([op], ctx, wrote);
           if (destMbox && result.gone.has(op.uid)) {
             // A MOVE that failed may have moved some of its messages.
             out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
@@ -1620,7 +1639,7 @@ async function applyEmailUpdatesBatched(
           }
           done(op, result);
         } catch (e) {
-          out.notUpdated[op.id] = toSetError(e);
+          failed(op, e, destMbox !== null && ctx.client.usable === false);
         }
       }
     }
@@ -1673,6 +1692,7 @@ async function storeFlags(
   uids: number[],
   keywords: string[],
   moving: boolean,
+  wrote?: () => void,
 ): Promise<void> {
   let flags = keywords.map(keywordToFlag);
   const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
@@ -1697,13 +1717,16 @@ async function storeFlags(
       : action === "add"
         ? await client.messageFlagsAdd(uids, flags, { uid: true })
         : await client.messageFlagsRemove(uids, flags, { uid: true });
-  if (stored) return;
+  if (stored) {
+    wrote?.();
+    return;
+  }
   if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
   throw new JmapError("serverFail", "the mail server refused to change the message's flags");
 }
 
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
-async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<UpdateResult> {
+async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx, wrote?: () => void): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
   const idIn = (folder: MailboxLookup, validity: number, uid: number) =>
     encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, uidvalidity: validity, uid });
@@ -1718,10 +1741,10 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx): Promise<Upd
     // Flag changes precede the move: after MOVE the source UIDs are gone.
     const moving = destMbox !== null;
     if (resolved.keywordSet !== null) {
-      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving);
+      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving, wrote);
     } else {
-      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving);
-      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving);
+      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving, wrote);
+      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving, wrote);
     }
     if (destMbox) {
       if (!ctx.client.capabilities.has("UIDPLUS")) {
@@ -1869,7 +1892,26 @@ export async function applyEmailUpdate(
     if (target.id !== srcMbox.id) destMbox = target;
   }
 
-  const { gone } = await runUpdate([{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }], ctx);
+  let flagsWritten = false;
+  let gone: Set<number>;
+  try {
+    ({ gone } = await runUpdate(
+      [{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }],
+      ctx,
+      () => { flagsWritten = true; },
+    ));
+  } catch (err) {
+    if (flagsWritten) {
+      const lost = destMbox !== null && ctx.client.usable === false;
+      throw new JmapError(
+        "serverPartialFail",
+        lost && err instanceof Error
+          ? err.message
+          : "Flags changed before the operation failed. Refresh the folder.",
+      );
+    }
+    throw err;
+  }
   if (gone.has(parts.uid)) throw notFound();
   return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
