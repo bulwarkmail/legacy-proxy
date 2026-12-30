@@ -668,8 +668,14 @@ export async function mailboxQueryChanges(
   }
   const entries = ctx.store.entriesSince(ctx.account.id, "mailbox", sinceNumeric, currentNumeric);
   if (!entries) throw new JmapError("cannotCalculateChanges", "out-of-window");
+  if (entries.some((e) => e.action === "updated")) {
+    throw new JmapError("cannotCalculateChanges", "mailboxes were updated since this state");
+  }
 
   const fresh = await mailboxQuery(args, ctx);
+  if (fresh.position !== 0 || fresh.ids.length !== fresh.total) {
+    throw new JmapError("cannotCalculateChanges", "Only part of the query result is available");
+  }
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
   const added: { id: string; index: number }[] = [];
@@ -685,6 +691,7 @@ export async function mailboxQueryChanges(
       added.push({ id: e.id, index });
     }
   }
+  added.sort((a, b) => a.index - b.index);
   return {
     accountId: args.accountId,
     oldQueryState: args.sinceQueryState,

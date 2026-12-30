@@ -2664,10 +2664,16 @@ export async function emailQueryChanges(
   if (entries.some((e) => e.action === "updated")) {
     throw new JmapError("cannotCalculateChanges", "messages were updated since this state");
   }
+  if (args.collapseThreads === true) {
+    throw new JmapError("cannotCalculateChanges", "cannot calculate query changes with collapseThreads");
+  }
 
   // Re-run the query to know which ids the client should currently see.
   // The diff is then the destroyed ids and the created ones that match.
   const fresh = await emailQuery(args, ctx);
+  if (fresh.position !== 0 || fresh.ids.length !== fresh.total) {
+    throw new JmapError("cannotCalculateChanges", "Only part of the query result is available");
+  }
   const liveSet = new Set(fresh.ids);
   const removed: string[] = [];
   const added: { id: string; index: number }[] = [];
@@ -2683,6 +2689,7 @@ export async function emailQueryChanges(
       added.push({ id: e.id, index });
     }
   }
+  added.sort((a, b) => a.index - b.index);
   return {
     accountId: args.accountId,
     oldQueryState: args.sinceQueryState,
