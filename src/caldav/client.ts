@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
+  CardDavClient, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, readText, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { JmapError } from "../jmap/errors.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
@@ -287,6 +287,7 @@ export class CalDavClient extends CardDavClient {
 
   /** Hrefs of the VEVENT resources in a calendar, optionally overlapping [after, before) (UTC ms). */
   async queryEvents(calHref: string, range?: { after?: number; before?: number }): Promise<string[]> {
+    if (range?.after !== undefined && range?.before !== undefined && range.after >= range.before) return [];
     const before = calWrites;
     const tr = range && (range.after !== undefined || range.before !== undefined)
       ? `<C:time-range${range.after !== undefined ? ` start="${caldavTime(range.after)}"` : ""}${range.before !== undefined ? ` end="${caldavTime(range.before)}"` : ""}/>`
@@ -456,6 +457,18 @@ export class CalDavClient extends CardDavClient {
       out.push({ href, etag, data });
     }
     return out;
+  }
+
+  /** Fetch an event body and its ETag directly via GET; returns null if GET is unsupported. */
+  async currentEvent(href: string): Promise<ICalResource | null> {
+    const res = await this.raw("GET", href, null);
+    if (res.status === 404) throw new JmapError("notFound", "no such event");
+    if (res.status === 405 || res.status === 501) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (!res.ok) throw await httpError("GET", href, res);
+    return { href, etag: res.headers.get("etag"), data: await readText(res) };
   }
 }
 

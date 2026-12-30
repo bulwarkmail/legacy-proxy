@@ -155,6 +155,11 @@ beforeEach(() => {
       for (const h of [...store.keys()]) if (h.startsWith(path)) store.delete(h);
       return new Response(null, { status: 204 });
     }
+    if (init.method === "GET") {
+      const existing = store.get(path);
+      if (!existing) return new Response("", { status: 404 });
+      return new Response(existing.data, { status: 200, headers: noEtags ? {} : { etag: existing.etag } });
+    }
     const headers = init.headers as Record<string, string>;
     if (init.method === "PUT") {
       const existing = store.get(path);
@@ -992,4 +997,68 @@ it("does not serve a stale cached event body after the calendar token moves", as
   const refreshed = await calendarEventGet({ accountId: "1", ids: q.ids }, ctx);
   expect(refreshed.state).not.toBe(first.state);
   expect(refreshed.list[0]!.title).toBe("Remote edit");
+});
+
+it("refuses to destroy an oversized event or a VTODO resource", async () => {
+  const ctx = plainCtx();
+  const todoHref = "/cal/u/work/task.ics";
+  store.set(todoHref, { data: EVENT.replaceAll("VEVENT", "VTODO"), etag: '"t1"' });
+  const todoId = Buffer.from(`/cal/u/work/\n${todoHref}`, "utf8").toString("base64url");
+  const delTodo = await calendarEventSet({ accountId: "1", destroy: [todoId] }, ctx);
+  expect(delTodo.notDestroyed?.[todoId]).toMatchObject({ type: "notFound" });
+  expect(store.has(todoHref)).toBe(true);
+
+  const saved = cardDavLimits.maxResponseBytes;
+  cardDavLimits.maxResponseBytes = 8_000;
+  try {
+    const bigHref = "/cal/u/work/big.ics";
+    store.set(bigHref, {
+      data: EVENT.replace("END:VEVENT", `DESCRIPTION:${"x".repeat(12_000)}\r\nEND:VEVENT`),
+      etag: '"b1"',
+    });
+    const bigId = Buffer.from(`/cal/u/work/\n${bigHref}`, "utf8").toString("base64url");
+    const delBig = await calendarEventSet({ accountId: "1", destroy: [bigId] }, ctx);
+    expect(delBig.notDestroyed?.[bigId]).toMatchObject({ type: "tooLarge" });
+    expect(store.has(bigHref)).toBe(true);
+  } finally {
+    cardDavLimits.maxResponseBytes = saved;
+  }
+});
+
+it("uses GET for body and etag when calendar-multiget omits getetag", async () => {
+  noEtags = true;
+  const ctx = plainCtx();
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const inner = globalThis.fetch;
+  let putIfMatch: string | undefined;
+  let deleteIfMatch: string | undefined;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const h = (init.headers ?? {}) as Record<string, string>;
+    if (init.method === "GET") {
+      const latest = EVENT.replace("Lunch & talk", "Lunch & talk").replace("END:VEVENT", "X-KEEP:fresh\r\nEND:VEVENT");
+      store.set("/cal/u/work/1.ics", { data: latest, etag: '"from-get"' });
+      return new Response(latest, { status: 200, headers: { etag: '"from-get"' } });
+    }
+    if (init.method === "PUT") putIfMatch = h["If-Match"];
+    if (init.method === "DELETE") deleteIfMatch = h["If-Match"];
+    return inner(url, init);
+  });
+  const upd = await calendarEventSet({ accountId: "1", update: { [id!]: { title: "Updated" } } }, ctx);
+  expect(upd.notUpdated).toBeNull();
+  expect(putIfMatch).toBe('"from-get"');
+  expect(store.get("/cal/u/work/1.ics")!.data).toContain("X-KEEP:fresh");
+
+  const del = await calendarEventSet({ accountId: "1", destroy: [id!] }, ctx);
+  expect(del.notDestroyed).toBeNull();
+  expect(deleteIfMatch).toBe('"from-get"');
+});
+
+it("returns empty without querying CalDAV when after is not before before", async () => {
+  const ctx = plainCtx();
+  const res = await calendarEventQuery(
+    { accountId: "1", filter: { after: "2026-10-10T00:00:00Z", before: "2026-10-05T00:00:00Z" } },
+    ctx,
+  );
+  expect(res.ids).toEqual([]);
+  expect(reports).toEqual([]);
 });

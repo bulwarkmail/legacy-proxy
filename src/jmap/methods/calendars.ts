@@ -1172,8 +1172,9 @@ export async function calendarEventSet(
       const calId = encodeId(parts.calHref);
       if (!calById.has(calId) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
-        const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        let [res] = await client.fetchEvents(parts.calHref, [parts.href]);
         if (res && !res.data) throw new JmapError("tooLarge", "the event is too large to be changed");
+        if (res && !res.etag) res = (await client.currentEvent(parts.href)) ?? res;
         const current = res && (await icalToEventInSlices(res.data, id, calId));
         if (!res || !current) throw new JmapError("notFound", "no such event");
         if ((await componentsInSlices(res.data)).some((c) => c.children.some((v) =>
@@ -1235,9 +1236,12 @@ export async function calendarEventSet(
       if (!parts || !calById.has(encodeId(parts.calHref)) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
         const file = normalizeHref(parts.href).split("/").pop()!.replace(/\.ics$/, "");
-        const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        let [res] = await client.fetchEvents(parts.calHref, [parts.href]);
         if (!res) throw new JmapError("notFound", "no such event");
+        if (!res.data) throw new JmapError("tooLarge", "the event is too large to be changed");
+        if (!res.etag) res = (await client.currentEvent(parts.href)) ?? res;
         const rows = (await componentsInSlices(res.data)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
+        if (rows.length === 0) throw new JmapError("notFound", "no such event");
         if (rows.length > 1 && rows.every((v) => v.props.some((p) => p.name === "RECURRENCE-ID"))) {
           throw new JmapError("forbidden", "This file contains several separate invitations. Remove the date in a calendar that shows them all.");
         }

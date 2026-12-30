@@ -230,7 +230,7 @@ async function fetchInTime(url: string, init: RequestInit, checked = false): Pro
 }
 
 /** The answer's body as text, refused once it passes cardDavLimits.maxResponseBytes. */
-async function readText(res: Response): Promise<string> {
+export async function readText(res: Response): Promise<string> {
   const declared = Number(res.headers.get("content-length") ?? NaN);
   if (declared > cardDavLimits.maxResponseBytes) {
     await res.body?.cancel().catch(() => {});
