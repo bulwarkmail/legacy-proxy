@@ -459,7 +459,7 @@ function rekeyedProps(
   const keysOf = (v: unknown, prop: string): string[] => {
     const map = prop === "speakToAs" ? (v as { pronouns?: unknown } | null)?.pronouns : v;
     if (!map || typeof map !== "object") return [];
-    return Object.entries(map as Record<string, unknown>).filter(([, x]) => x != null).map(([k]) => k).sort();
+    return Object.entries(map as Record<string, unknown>).filter(([, x]) => x != null).map(([k]) => k);
   };
   const diff: Record<string, unknown> = {};
   for (const prop of touched) {

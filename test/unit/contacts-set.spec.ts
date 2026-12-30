@@ -1432,3 +1432,30 @@ it("keeps Sabre-created vCard 3.0 and 4.0 cards intact when ETag is an MD5 hash 
   // Exact MD5 ETag match proves v4 body is unconverted: only one REPORT needed.
   expect(dav.calls.filter((c) => c.method === "REPORT").length).toBe(reportsBefore + 1);
 });
+
+it("reports re-keyed emails when a client sends existing keys in swapped order", async () => {
+  const twoEmails = ALICE.replace("EMAIL;TYPE=work:alice@example.test", "EMAIL:first@example.test\r\nEMAIL:second@example.test");
+  dav.addBook("personal", "Personal", [["alice.vcf", twoEmails]]);
+  const [id] = (await ids()).cardIds;
+  const res = await contactCardSet(
+    {
+      accountId: "7",
+      update: {
+        [id!]: {
+          emails: {
+            e2: { address: "second@example.test" },
+            e1: { address: "first@example.test" },
+          },
+        },
+      },
+    },
+    ctx,
+  );
+  expect(res.notUpdated).toBeNull();
+  expect(res.updated?.[id!]).toMatchObject({
+    emails: {
+      e1: { address: "second@example.test" },
+      e2: { address: "first@example.test" },
+    },
+  });
+});
