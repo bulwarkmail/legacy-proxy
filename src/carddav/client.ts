@@ -62,6 +62,8 @@ export interface AddressBookInfo {
   ctag: string | null;
   /** The current user's privileges on the book, null when not reported. */
   privileges: string[] | null;
+  /** vCard versions advertised in CARDDAV:supported-address-data, null when unreported. */
+  supportedVersions?: string[] | null;
   /** Whether the server names it as the default book. */
   isDefault?: boolean;
 }
@@ -285,6 +287,8 @@ export class CardDavClient {
   protected readonly cacheKey: string;
   /** The version (ctag) the server names for each book, as of the last list of them. */
   private readonly versions = new Map<string, string | null>();
+  /** The vCard versions each book advertises, as of the last list of them. */
+  private readonly supported = new Map<string, string[] | null>();
 
   constructor(opts: CardDavOpts) {
     this.opts = opts;
@@ -373,6 +377,8 @@ export class CardDavClient {
     const { books, versions } = cached ?? (await askOnce(this.question(fresh ? "books:fresh" : "books"), () => this.readAddressBooks()));
     this.versions.clear();
     for (const [href, version] of versions) this.versions.set(href, version);
+    this.supported.clear();
+    for (const b of books) this.supported.set(b.href, b.supportedVersions ?? null);
     return books;
   }
 
@@ -391,6 +397,7 @@ export class CardDavClient {
       "urn:ietf:params:xml:ns:carddav addressbook-description",
       // On the home itself, by servers that have a default book.
       "urn:ietf:params:xml:ns:carddav default-addressbook-URL",
+      "urn:ietf:params:xml:ns:carddav supported-address-data",
       "http://calendarserver.org/ns/ getctag",
       "DAV:sync-token",
       "DAV:current-user-privilege-set",
@@ -410,6 +417,7 @@ export class CardDavClient {
         description: textOf(r, "addressbook-description") || null,
         ctag: textOf(r, "getctag") || textOf(r, "sync-token") || null,
         privileges: currentUserPrivileges(r),
+        supportedVersions: supportedVCardVersions(r),
         ...(named && href.replace(/\/*$/, "/") === named ? { isDefault: true } : {}),
       });
     }
@@ -572,13 +580,25 @@ export class CardDavClient {
     return out;
   }
 
+  private wantsV4(bookHref: string): boolean {
+    return this.supported.get(bookHref)?.includes("4.0") === true;
+  }
+
   /** Asks for the cards, for fewer at a time while the answer is too large. One that is too large by itself is left out. */
-  private async readCards(bookHref: string, hrefsToFetch: string[], etags?: Map<string, string | null>): Promise<VCardResource[]> {
+  private async readCards(
+    bookHref: string,
+    hrefsToFetch: string[],
+    etags?: Map<string, string | null>,
+    opts: { raw?: boolean } = {},
+  ): Promise<VCardResource[]> {
     const out: VCardResource[] = [];
+    const addrData = !opts.raw && this.wantsV4(bookHref)
+      ? `<C:address-data content-type="text/vcard" version="4.0"/>`
+      : `<C:address-data/>`;
     const body =
       `<?xml version="1.0" encoding="utf-8" ?>\n` +
       `<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">\n` +
-      `  <D:prop><D:getetag/><C:address-data/></D:prop>\n` +
+      `  <D:prop><D:getetag/>${addrData}</D:prop>\n` +
       hrefsToFetch.map((h) => `  <D:href>${escapeXml(h)}</D:href>`).join("\n") +
       `\n</C:addressbook-multiget>`;
 
@@ -592,11 +612,11 @@ export class CardDavClient {
         log.warn({ href, maxBytes: cardDavLimits.maxResponseBytes }, "a contact is too large to be read; left out");
         // Not asked for again until it changes: finding it takes several large answers.
         const etag = etags?.get(href);
-        if (etag) rememberVCard(this.vcardKey(href, etag), "");
+        if (etag && !opts.raw) rememberVCard(this.vcardKey(href, etag), "");
         return [{ href, etag: etag ?? null, data: "" }];
       }
       const half = hrefsToFetch.length >> 1;
-      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags))];
+      return [...(await this.readCards(bookHref, hrefsToFetch.slice(0, half), etags, opts)), ...(await this.readCards(bookHref, hrefsToFetch.slice(half), etags, opts))];
     }
     // A server can encode a segment differently or answer with an absolute
     // URL. The cache and readers waiting on this batch use the requested href.
@@ -619,7 +639,7 @@ export class CardDavClient {
       requested.delete(id);
       const etag = textOf(r, "getetag");
       for (const href of hrefs) {
-        if (etag) rememberVCard(this.vcardKey(href, etag), data);
+        if (etag && !opts.raw) rememberVCard(this.vcardKey(href, etag), data);
         out.push({ href, etag, data });
       }
     }
@@ -627,13 +647,13 @@ export class CardDavClient {
   }
 
   /** Fetch vCard bodies from the server, bypassing the cache (writes need the live body and ETag). */
-  async fetchCards(bookHref: string, hrefs: string[]): Promise<VCardResource[]> {
-    return this.readCards(bookHref, hrefs);
+  async fetchCards(bookHref: string, hrefs: string[], opts?: { raw?: boolean }): Promise<VCardResource[]> {
+    return this.readCards(bookHref, hrefs, undefined, opts);
   }
 
   /** Fetch a vCard body and its ETag directly via GET. */
-  async currentCard(href: string): Promise<VCardResource> {
-    const res = await this.raw("GET", href, null);
+  async currentCard(href: string, version?: "3.0" | "4.0"): Promise<VCardResource> {
+    const res = await this.raw("GET", href, null, version ? { Accept: `text/vcard; version=${version}` } : {});
     if (res.status === 404) throw new JmapError("notFound", "no such resource");
     if (!res.ok) throw await httpError("GET", href, res);
     return { href, etag: res.headers.get("etag"), data: await readText(res) };
@@ -1074,6 +1094,26 @@ export function currentUserPrivileges(chunk: string): string[] | null {
  */
 export function canWriteContent(privileges: string[] | null): boolean {
   return privileges === null || privileges.some((p) => p === "all" || p === "write" || p === "write-content");
+}
+
+/** vCard versions a book advertises in CARDDAV:supported-address-data (e.g. ["3.0", "4.0"]), null when unreported. */
+function supportedVCardVersions(chunk: string): string[] | null {
+  const versions = new Set<string>();
+  let reported = false;
+  for (const { content } of elements(chunk, "propstat")) {
+    const status = textOf(content, "status");
+    if (status && !/\s2\d\d(?:\s|$)/.test(status)) continue;
+    const set = firstElement(content, "supported-address-data");
+    if (!set) continue;
+    for (const { attributes } of elements(set.content, "address-data-type")) {
+      const ct = /(?:^|\s)content-type\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.trim().toLowerCase();
+      if (ct && ct !== "text/vcard" && ct !== "text/x-vcard") continue;
+      reported = true;
+      const ver = /(?:^|\s)version\s*=\s*["']([^"']*)["']/i.exec(attributes)?.[1]?.trim();
+      versions.add(ver || "3.0");
+    }
+  }
+  return reported ? [...versions] : null;
 }
 
 /** Pick the first href inside the named element, e.g. <addressbook-home-set><href>…</href></addressbook-home-set>. */

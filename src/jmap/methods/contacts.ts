@@ -566,7 +566,8 @@ export async function contactCardSet(
       settleAddresses(input, null);
       const uid = typeof input["uid"] === "string" && input["uid"] ? (input["uid"] as string) : `urn:uuid:${crypto.randomUUID()}`;
       const card: JsContact = { ...(input as Partial<JsContact>), uid };
-      const vcard = serializeVCard(card);
+      const v3Only = picked.book.supportedVersions?.includes("3.0") && !picked.book.supportedVersions.includes("4.0");
+      const vcard = serializeVCard(card, v3Only ? { version: "3.0" } : {});
       // Only unreserved characters in the file name so the href the server
       // echoes back in PROPFIND matches what we stored in the id.
       const resourceHref = `${withoutTrailingSlashes(picked.book.href)}/${crypto.randomUUID()}.vcf`;
@@ -594,8 +595,16 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = updateDenied;
         continue;
       }
+      const supportsV4 = book.supportedVersions?.includes("4.0") === true;
+      const supportsV3 = book.supportedVersions?.includes("3.0") === true;
       let [existing] = await client.fetchCards(book.href, [parts.resourceHref]);
-      if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref);
+      if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref, supportsV4 ? "4.0" : undefined);
+      if (existing?.data && supportsV4 && supportsV3 && /^PRODID:[^\r\n]*Sabre VObject/im.test(existing.data)) {
+        const [raw] = await client.fetchCards(book.href, [parts.resourceHref], { raw: true });
+        if (raw?.data && /^VERSION:[ \t]*3\.0\b/im.test(raw.data) && !/^PRODID:[^\r\n]*Sabre VObject/im.test(raw.data)) {
+          existing = raw.etag ? raw : { ...raw, etag: existing.etag };
+        }
+      }
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;

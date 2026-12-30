@@ -1236,3 +1236,119 @@ it("ignores the address book itself when PROPFIND lists it without resourcetype 
   const q = await contactCardQuery({ accountId: "7" }, ctx);
   expect(q.ids).toEqual([Buffer.from(`${href}\n${href}alice.vcf`, "utf8").toString("base64url")]);
 });
+
+it("preserves vCard 4 and vCard 3 cards on converting servers and creates vCard 3 in 3-only books", async () => {
+  const dualHref = dav.addBook("dual", "Dual", [
+    [
+      "v4.vcf",
+      [
+        "BEGIN:VCARD", "VERSION:4.0", "UID:u-v4", "FN:Acme V4", "KIND:org",
+        "ANNIVERSARY:--0621", "NOTE:old", "X-CUSTOM-V4:keep", "END:VCARD", "",
+      ].join("\r\n"),
+    ],
+    [
+      "v3.vcf",
+      [
+        "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Apple Inc.//macOS//EN", "UID:u-v3",
+        "FN:Apple V3", "X-ABShowAs:COMPANY", "PHOTO;ENCODING=b;TYPE=PNG:QUJD", "NOTE:old", "END:VCARD", "",
+      ].join("\r\n"),
+    ],
+  ]);
+  const v3OnlyHref = dav.addBook("v3only", "V3 Only");
+
+  const realHandle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    const path = decodeURIComponent(new URL(url).pathname);
+    if (method === "PUT" && path.startsWith(v3OnlyHref) && /VERSION:4\.0/i.test(body)) {
+      return new Response("vCard 3.0 only", { status: 415 });
+    }
+    const res = realHandle(method, url, headers, body);
+    if (method === "PROPFIND" && path === HOME) {
+      return new Response(
+        `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/">` +
+          `<D:response><D:href>${HOME}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${dualHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Dual</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard" version="3.0"/><C:address-data-type content-type="text/vcard" version="4.0"/></C:supported-address-data>` +
+          `<CS:getctag>"d1"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+          `<D:response><D:href>${v3OnlyHref}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>V3 Only</D:displayname>` +
+          `<C:supported-address-data><C:address-data-type content-type="text/vcard" version="3.0"/></C:supported-address-data>` +
+          `<CS:getctag>"v3"</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+        `</D:multistatus>`,
+        { status: 207, headers: { "content-type": "application/xml" } },
+      );
+    }
+    if (method === "REPORT" && path === dualHref) {
+      const wantsV4 = /<[^>]*address-data\b[^>]*version=["']4\.0["']/i.test(body);
+      const book = dav.books.get(dualHref)!;
+      const hrefs = Array.from(body.matchAll(/<D:href>([^<]+)<\/D:href>/g)).map((m) => m[1]!);
+      let out = "";
+      for (const h of hrefs) {
+        const r = book.resources.get(h);
+        if (!r) continue;
+        let data = r.data;
+        const isV4 = /VERSION:4\.0/i.test(data);
+        // Simulate SabreDAV/Baikal on-the-fly conversion when requested version differs from stored version.
+        if (!wantsV4 && isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-v4", "FN:Acme V4",
+            "X-ABSHOWAS:COMPANY", "X-ANNIVERSARY;X-APPLE-OMIT-YEAR=1604:1604-06-21", "NOTE:old", "X-CUSTOM-V4:keep", "END:VCARD", "",
+          ].join("\r\n");
+        } else if (wantsV4 && !isV4) {
+          data = [
+            "BEGIN:VCARD", "VERSION:4.0", "PRODID:-//Sabre//Sabre VObject 4.5.6//EN", "UID:u-v3", "FN:Apple V3",
+            "KIND:ORG", "PHOTO;VALUE=URI:data:image/png;base64\\,QUJD", "NOTE:old", "END:VCARD", "",
+          ].join("\r\n");
+        }
+        out += `<D:response><D:href>${h}</D:href><D:propstat><D:prop><D:getetag>${r.etag}</D:getetag><C:address-data>${data.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`;
+      }
+      return new Response(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">${out}</D:multistatus>`, { status: 207 });
+    }
+    return res;
+  };
+
+  const v4Id = Buffer.from(`${dualHref}\n${dualHref}v4.vcf`, "utf8").toString("base64url");
+  const v3Id = Buffer.from(`${dualHref}\n${dualHref}v3.vcf`, "utf8").toString("base64url");
+  const v3BookId = Buffer.from(v3OnlyHref, "utf8").toString("base64url");
+
+  // 1. Reading v4 from converting server preserves vCard 4 anniversary and kind.
+  const got = await contactCardGet({ accountId: "7", ids: [v4Id] }, ctx);
+  expect(got.list[0]).toMatchObject({ kind: "org", anniversaries: { w1: { kind: "wedding", date: { month: 6, day: 21 } } } });
+
+  // 2. Editing a note on the v4 card keeps VERSION:4.0, ANNIVERSARY:--0621 and X-CUSTOM-V4.
+  const u4 = await contactCardSet({ accountId: "7", update: { [v4Id]: { notes: { n1: { note: "new4" } } } } }, ctx);
+  expect(u4.notUpdated).toBeNull();
+  const storedV4 = dav.books.get(dualHref)!.resources.get(`${dualHref}v4.vcf`)!.data;
+  expect(storedV4).toContain("VERSION:4.0");
+  expect(storedV4).toContain("ANNIVERSARY:--0621");
+  expect(storedV4).toContain("X-CUSTOM-V4:keep");
+
+  // 3. Editing a note on the stored v3 card in the same dual book keeps VERSION:3.0 and Apple v3 properties.
+  const u3 = await contactCardSet({ accountId: "7", update: { [v3Id]: { notes: { n1: { note: "new3" } } } } }, ctx);
+  expect(u3.notUpdated).toBeNull();
+  const storedV3 = dav.books.get(dualHref)!.resources.get(`${dualHref}v3.vcf`)!.data;
+  expect(storedV3).toContain("VERSION:3.0");
+  expect(storedV3).toContain("X-ABShowAs:COMPANY");
+  expect(storedV3).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+
+  // 4. Creating a new contact in a vCard 3.0-only book writes VERSION:3.0 and succeeds.
+  const created = await contactCardSet(
+    {
+      accountId: "7",
+      create: {
+        c1: {
+          addressBookIds: { [v3BookId]: true },
+          kind: "group",
+          name: { full: "Team" },
+          members: { "urn:uuid:m1": true },
+          media: { m1: { kind: "photo", uri: "data:image/png;base64,QUJD" } },
+        },
+      },
+    },
+    ctx,
+  );
+  expect(created.notCreated).toBeNull();
+  const createdVcf = Array.from(dav.books.get(v3OnlyHref)!.resources.values())[0]!.data;
+  expect(createdVcf).toContain("VERSION:3.0");
+  expect(createdVcf).toContain("X-ADDRESSBOOKSERVER-KIND:group");
+  expect(createdVcf).toContain("PHOTO;ENCODING=b;TYPE=PNG:QUJD");
+});

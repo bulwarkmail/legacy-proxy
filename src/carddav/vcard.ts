@@ -779,6 +779,8 @@ export interface SerializeOpts {
   preserveFrom?: string;
   /** Override REV (defaults to now). Tests pass a fixed value. */
   rev?: string;
+  /** Target vCard version when there is no stored card to preserve from. */
+  version?: "3.0" | "4.0";
 }
 
 interface Line {
@@ -954,7 +956,7 @@ const GROUP_LABEL = /^[^.;:]+\.X-AB(?:LABEL|ADR)[;:]/i;
  * removed entry that says the same: a client may use ids of its own.
  */
 export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
-  const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1];
+  const version = /^VERSION:[ \t]*([\d.]+)/im.exec(opts.preserveFrom ?? "")?.[1] ?? opts.version;
   const v3 = version === "3.0";
   const sameVersion = v3 || version === "4.0";
   const lines: string[] = ["BEGIN:VCARD", `VERSION:${v3 ? "3.0" : "4.0"}`, `PRODID:${escapeValue(PRODID)}`];
