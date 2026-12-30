@@ -860,6 +860,21 @@ describe("session", () => {
   const cfg = { publicUrl: "http://localhost", limits: {} } as unknown as AppConfig;
   const caps = { implementation: "FakeSieve 1.0", extensions: ["fileinto", "include"], notify: [], maxRedirects: 4 };
 
+  it("offers vacation only on accounts with a capable or unprobed Sieve service", () => {
+    const key = "urn:ietf:params:jmap:vacationresponse";
+    const absent = buildSession(cfg, "id", ctx.account, { ...ctx.provider, sieve: null });
+    const unknown = buildSession(cfg, "id", ctx.account, ctx.provider);
+    const unsupported = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
+    const supported = buildSession(cfg, "id", ctx.account, ctx.provider, { ...caps, extensions: ["Vacation"] });
+    for (const session of [absent, unsupported, unknown, supported]) {
+      const expected = session === unknown || session === supported;
+      expect(key in session.capabilities).toBe(expected);
+      expect(key in session.accounts[accountId]!.accountCapabilities).toBe(expected);
+      expect(key in session.primaryAccounts).toBe(expected);
+    }
+    expect(absent.state).not.toBe(unknown.state);
+  });
+
   it("advertises RFC 9661 when the provider has ManageSieve, implementation at the session level only", () => {
     const session = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(session.capabilities["urn:ietf:params:jmap:sieve"]).toEqual({ implementation: "FakeSieve 1.0" });
@@ -878,7 +893,7 @@ describe("session", () => {
     expect(unknown.capabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.accounts[accountId]!.accountCapabilities).not.toHaveProperty("urn:ietf:params:jmap:sieve");
     expect(unknown.primaryAccounts).not.toHaveProperty("urn:ietf:params:jmap:sieve");
-    expect(unknown.state).toBe(`s${accountId}-id`);
+    expect(unknown.state).toBe(`s${accountId}v-id`);
 
     const known = buildSession(cfg, "id", ctx.account, ctx.provider, caps);
     expect(known.state).not.toBe(unknown.state);
