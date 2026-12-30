@@ -1707,7 +1707,11 @@ async function applyEmailUpdatesBatched(
 
   for (const ops of groups.values()) {
     let flagsWritten = false;
-    const wrote = () => { flagsWritten = true; };
+    let moveAttempted = false;
+    const hooks = {
+      wrote: () => { flagsWritten = true; },
+      onMove: () => { moveAttempted = true; },
+    };
     const failed = (op: UpdateOp, err: unknown, copied = false) => {
       if (flagsWritten) {
         out.touchedMailboxes.add(op.srcMbox.id);
@@ -1725,7 +1729,7 @@ async function applyEmailUpdatesBatched(
       }
     };
     try {
-      const result = await runUpdate(ops, ctx, wrote);
+      const result = await runUpdate(ops, ctx, hooks);
       for (const op of ops) done(op, result);
     } catch (err) {
       const { srcMbox, destMbox } = ops[0]!;
@@ -1735,7 +1739,7 @@ async function applyEmailUpdatesBatched(
       // the delete was refused the copies are there, and a retry would add more.
       // A connection lost during a move leaves open whether it was done.
       const lost = ctx.client.usable === false;
-      const copied = destMbox !== null && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
+      const copied = destMbox !== null && moveAttempted && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
       if (forAll || copied || flagsWritten || ops.length === 1) {
         for (const op of ops) failed(op, err, copied);
         if (copied) {
@@ -1748,8 +1752,9 @@ async function applyEmailUpdatesBatched(
       // per-id success/error reporting stays exact.
       for (const op of ops) {
         flagsWritten = false;
+        moveAttempted = false;
         try {
-          const result = await runUpdate([op], ctx, wrote);
+          const result = await runUpdate([op], ctx, hooks);
           if (destMbox && result.gone.has(op.uid)) {
             // A MOVE that failed may have moved some of its messages.
             out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
@@ -1757,7 +1762,7 @@ async function applyEmailUpdatesBatched(
           }
           done(op, result);
         } catch (e) {
-          failed(op, e, destMbox !== null && ctx.client.usable === false);
+          failed(op, e, destMbox !== null && moveAttempted && ctx.client.usable === false);
         }
       }
     }
@@ -1844,7 +1849,11 @@ async function storeFlags(
 }
 
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
-async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx, wrote?: () => void): Promise<UpdateResult> {
+async function runUpdate(
+  ops: Omit<UpdateOp, "id">[],
+  ctx: MailCtx,
+  hooks?: { wrote?: () => void; onMove?: () => void },
+): Promise<UpdateResult> {
   const { srcMbox, uidvalidity, resolved, destMbox } = ops[0]!;
   const idIn = (folder: MailboxLookup, validity: number, uid: number) =>
     encodeEmailId({ accountIdx: ctx.account.id, mailboxIdx: folder.id, uidvalidity: validity, uid });
@@ -1859,22 +1868,25 @@ async function runUpdate(ops: Omit<UpdateOp, "id">[], ctx: MailCtx, wrote?: () =
     // Flag changes precede the move: after MOVE the source UIDs are gone.
     const moving = destMbox !== null;
     if (resolved.keywordSet !== null) {
-      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving, wrote);
+      await storeFlags(ctx.client, "set", uids, Object.keys(resolved.keywordSet), moving, hooks?.wrote);
     } else {
-      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving, wrote);
-      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving, wrote);
+      if (resolved.keywordAdd.size > 0) await storeFlags(ctx.client, "add", uids, [...resolved.keywordAdd], moving, hooks?.wrote);
+      if (resolved.keywordRemove.size > 0) await storeFlags(ctx.client, "remove", uids, [...resolved.keywordRemove], moving, hooks?.wrote);
     }
     if (destMbox) {
       if (!hasImapCapability(ctx.client, "UIDPLUS")) {
         trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
       }
+      hooks?.onMove?.();
       const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
       if (!moved) {
         throw new JmapError(
           "serverFail",
           ctx.client.usable === false
             ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
-            : `MOVE to "${destMbox.name}" failed`,
+            : !hasImapCapability(ctx.client, "MOVE")
+              ? `Move to "${destMbox.name}" could not be finished; a copy may already be in "${destMbox.name}". Refresh the folder before retrying.`
+              : `MOVE to "${destMbox.name}" failed`,
         );
       }
       noteOwnChange(ctx.account.id, destMbox.name, uids.length);
@@ -1959,6 +1971,7 @@ export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
+  hooks?: { onMove?: () => void },
 ): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
@@ -2011,19 +2024,28 @@ export async function applyEmailUpdate(
   }
 
   let flagsWritten = false;
+  let moveAttempted = false;
   let gone: Set<number>;
   try {
     ({ gone } = await runUpdate(
       [{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }],
       ctx,
-      () => { flagsWritten = true; },
+      {
+        wrote: () => { flagsWritten = true; },
+        onMove: () => {
+          moveAttempted = true;
+          hooks?.onMove?.();
+        },
+      },
     ));
   } catch (err) {
-    if (flagsWritten) {
-      const lost = destMbox !== null && ctx.client.usable === false;
+    const forAll = err instanceof JmapError && err.type !== "serverFail";
+    const lost = moveAttempted && ctx.client.usable === false;
+    const copied = destMbox !== null && moveAttempted && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
+    if (flagsWritten || copied) {
       throw new JmapError(
         "serverPartialFail",
-        lost && err instanceof Error
+        copied && err instanceof Error
           ? err.message
           : "Flags changed before the operation failed. Refresh the folder.",
       );

@@ -422,9 +422,10 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
     let mayCopy = false;
     try {
       await pool.withConnection(account, "interactive", async (client) => {
-        // Without MOVE a move is a copy and then a delete: each try after a refused delete would add a copy.
-        mayCopy = !hasImapCapability(client, "MOVE");
-        const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store });
+        // Without MOVE a move is a copy and then a delete: only once COPY has been attempted would another try add a copy.
+        const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store }, {
+          onMove: () => { if (!hasImapCapability(client, "MOVE")) mayCopy = true; },
+        });
         await refreshMailboxCounts(client, account, store, touched);
       });
       log.info({ accountId, emailId }, "submission: finished a mail that was sent before the proxy ended");
