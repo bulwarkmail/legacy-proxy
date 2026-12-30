@@ -107,41 +107,41 @@ function checkTypes(patch: Partial<VacationProps>): void {
 const BLANK: VacationProps = { isEnabled: false, fromDate: null, toDate: null, subject: null, textBody: null, htmlBody: null };
 
 export async function vacationSet(
-  args: { accountId: string; update?: Record<string, Partial<VacationProps>> | null },
+  args: { accountId: string; ifInState?: string | null; update?: Record<string, Partial<VacationProps>> | null },
   ctx: { account: AccountRow; provider: ProviderConfig; creds: Credentials; store: Store },
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   if (!ctx.provider.sieve) throw forbidden();
-  let oldState = vacationState(ctx.store, ctx.account.id);
-  const patch = args.update?.singleton;
-  // There is one VacationResponse, "singleton" (RFC 8621 §8): any other id names nothing.
-  const strangers = Object.keys(args.update ?? {}).filter((id) => id !== "singleton");
-  const notFound = strangers.length ? Object.fromEntries(strangers.map((id) => [id, { type: "notFound" }])) : null;
-  // Nothing asked of the singleton: nothing to write.
-  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-    return { accountId: args.accountId, oldState, newState: oldState, updated: null, ...(notFound ? { notUpdated: notFound } : {}) };
-  }
-  // A value the script can't carry (a date that isn't one, a start after the
-  // end) is a SetError for the singleton. What the patch brings is checked on
-  // its own first, so a value wrong by itself is found before any ManageSieve
-  // session; the patch applied to the stored response is checked again when
-  // it is written. A write is forbidden when scripts another client wrote
-  // hold both of the responder's names.
-  const refused = (e: unknown) =>
-    e instanceof JmapError && (e.type === "invalidProperties" || e.type === "forbidden")
-      ? { accountId: args.accountId, oldState, newState: oldState, updated: null, notUpdated: { ...notFound, singleton: e.toMethodError() } }
-      : null;
-  try {
-    checkTypes(patch);
-    generateScript(patched(BLANK, patch));
-  } catch (e) {
-    const answer = refused(e);
-    if (answer) return answer;
-    throw e;
-  }
   const { sieve } = ctx.provider;
   return inTurn(ctx.account.id, async () => {
-    oldState = vacationState(ctx.store, ctx.account.id);
+    const oldState = vacationState(ctx.store, ctx.account.id);
+    if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
+    const patch = args.update?.singleton;
+    // There is one VacationResponse, "singleton" (RFC 8621 §8): any other id names nothing.
+    const strangers = Object.keys(args.update ?? {}).filter((id) => id !== "singleton");
+    const notFound = strangers.length ? Object.fromEntries(strangers.map((id) => [id, { type: "notFound" }])) : null;
+    // Nothing asked of the singleton: nothing to write.
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return { accountId: args.accountId, oldState, newState: oldState, updated: null, ...(notFound ? { notUpdated: notFound } : {}) };
+    }
+    // A value the script can't carry (a date that isn't one, a start after the
+    // end) is a SetError for the singleton. What the patch brings is checked on
+    // its own first, so a value wrong by itself is found before any ManageSieve
+    // session; the patch applied to the stored response is checked again when
+    // it is written. A write is forbidden when scripts another client wrote
+    // hold both of the responder's names.
+    const refused = (e: unknown) =>
+      e instanceof JmapError && (e.type === "invalidProperties" || e.type === "forbidden")
+        ? { accountId: args.accountId, oldState, newState: oldState, updated: null, notUpdated: { ...notFound, singleton: e.toMethodError() } }
+        : null;
+    try {
+      checkTypes(patch);
+      generateScript(patched(BLANK, patch));
+    } catch (e) {
+      const answer = refused(e);
+      if (answer) return answer;
+      throw e;
+    }
     const c = new SieveClient({ ...sieve, creds: ctx.creds });
     await c.connect();
     try {

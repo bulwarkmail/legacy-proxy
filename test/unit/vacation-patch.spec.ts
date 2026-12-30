@@ -176,6 +176,20 @@ describe("VacationResponse/set as a patch", () => {
     expect(verbs().indexOf("GETSCRIPT")).toBeLessThan(verbs().indexOf("PUTSCRIPT"));
   });
 
+  it("rejects stale vacation updates before validating or connecting", async () => {
+    const { newState } = await vacationSet({ accountId, update: { singleton: AWAY } }, ctx);
+    await set({ isEnabled: false });
+    const sessions = server.sessions;
+    await expect(vacationSet({ accountId, ifInState: newState, update: { singleton: AWAY } }, ctx))
+      .rejects.toMatchObject({ type: "stateMismatch" });
+    await expect(vacationSet({ accountId, ifInState: newState, update: {} }, ctx))
+      .rejects.toMatchObject({ type: "stateMismatch" });
+    await expect(vacationSet({ accountId, ifInState: newState, update: { singleton: { subject: 123 as never } } }, ctx))
+      .rejects.toMatchObject({ type: "stateMismatch" });
+    expect(server.sessions).toBe(sessions);
+    expect(server.active).toBeNull();
+  });
+
   it("keeps both of two changes that arrive together", async () => {
     await set(AWAY);
     await Promise.all([set({ subject: "Out of office" }), set({ textBody: "Back soon." })]);
