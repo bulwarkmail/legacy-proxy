@@ -5,16 +5,14 @@ import { Buffer } from "node:buffer";
 import { CardDavClient, davOptions, resetCardDavCaches } from "../../src/carddav/client.js";
 import { CalDavClient, resetCalDavCaches } from "../../src/caldav/client.js";
 import { resetDavFeatures } from "../../src/carddav/features.js";
-import { KNOWN_CAPABILITIES, PRINCIPALS_CAPABILITY } from "../../src/jmap/capabilities.js";
 import {
   principalChanges, principalGet, principalQuery, principalSet, resetPrincipalCache, shareNotificationChanges, shareNotificationGet, shareNotificationQuery, shareNotificationQueryChanges, shareNotificationSet,
 } from "../../src/jmap/methods/principals.js";
-import { buildSession } from "../../src/jmap/session.js";
 import {
   forgetSharing, parsePrincipals, parseSharees, principalId, principalTransport, principalUriFromHref, principalUriOf, sharesKnown,
 } from "../../src/sharing/owncloud.js";
 import type { AccountRow } from "../../src/state/store.js";
-import type { AppConfig, ProviderConfig, Sharing } from "../../src/util/config.js";
+import type { ProviderConfig, Sharing } from "../../src/util/config.js";
 import { log } from "../../src/util/log.js";
 
 const creds = { mech: "PLAIN" as const, username: "alice", password: "pw" };
@@ -172,17 +170,6 @@ describe("whether a server shares", () => {
     expect(await principalTransport({ ...provider("off", "off"), }, creds)).toBeNull();
     expect(await principalTransport({ ...provider("off"), carddav: null }, creds)).toBeNull();
     expect(asked).toEqual([]);
-  });
-});
-
-describe("the session", () => {
-  it("doesn't name principals yet, and a request may", () => {
-    const cfg = {
-      publicUrl: "http://localhost:8080",
-      limits: { maxConcurrentRequests: 10, maxObjectsInGet: 500, maxObjectsInSet: 500, maxSizeUpload: 1, maxSizeRequest: 1, maxCallsInRequest: 64 },
-    } as unknown as AppConfig;
-    expect(JSON.stringify(buildSession(cfg, "installation", account, provider("owncloud", "owncloud")))).not.toContain(PRINCIPALS_CAPABILITY);
-    expect(KNOWN_CAPABILITIES.has(PRINCIPALS_CAPABILITY)).toBe(true);
   });
 });
 

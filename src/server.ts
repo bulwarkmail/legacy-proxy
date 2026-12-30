@@ -32,6 +32,7 @@ import { finishSendingInTime } from "./jmap/methods/submission.js";
 import { forgetSieveCapabilities, keepSieveCapabilitiesIn, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
+import { keepDavFeaturesIn } from "./carddav/features.js";
 import { forgetSharing } from "./sharing/owncloud.js";
 import { requestBegins } from "./jmap/emailState.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
@@ -68,6 +69,7 @@ openOrExit(() => {
   if (gmailConfig) GmailStore.verifyVaultKey(cfg.dataDir, cfg.vaultKey);
 });
 const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
+keepDavFeaturesIn(store);
 keepSieveCapabilitiesIn(store);
 // The proxy's own page and the admin API (admin/routes.ts). ADMIN_PAGE=off
 // takes the page away, for deployments that are configured by file only.

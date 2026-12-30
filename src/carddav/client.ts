@@ -810,7 +810,7 @@ export class CardDavClient {
   }
 
   /**
-   * A request to another address of the server than its DAV ones, with the
+   * A request no other method makes, to any address of the server, with the
    * user's login. Like every request it stays on the configured origin, and
    * the answer is read within the same bounds. `link` is its Link header.
    */

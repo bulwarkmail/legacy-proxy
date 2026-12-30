@@ -1,4 +1,5 @@
-// Who a calendar can be shared with, against a real Nextcloud or ownCloud.
+// Who a calendar can be shared with, and sharing it, against a real Nextcloud
+// or ownCloud.
 // Skipped unless SHARING_HOST is set. The server needs two users, alice and
 // bob, with the password in SHARING_PASSWORD, and a group staff, e.g. for a
 // throwaway Nextcloud:
@@ -14,6 +15,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { CalDavClient, resetCalDavCaches } from "../../src/caldav/client.js";
 import { davOptions, resetCardDavCaches } from "../../src/carddav/client.js";
+import { calendarGet, calendarSet, type CalendarCtx } from "../../src/jmap/methods/calendars.js";
+import { addressBookGet, addressBookSet } from "../../src/jmap/methods/contacts.js";
 import { principalGet, principalQuery, resetPrincipalCache } from "../../src/jmap/methods/principals.js";
 import { resetDavFeatures } from "../../src/carddav/features.js";
 import { principalId, principalTransport, sharesKnown } from "../../src/sharing/owncloud.js";
@@ -68,5 +71,73 @@ describe.skipIf(!HOST)("principals of a server that shares", () => {
       expect.objectContaining({ id: STAFF, type: "group" }),
     ]);
     expect(notFound).toEqual([principalId("principals/users/nobody-here")]);
+  });
+
+  // The rights Bulwark asks for with "Read" and "Read & write".
+  const CALENDAR = {
+    read: { mayReadFreeBusy: true, mayReadItems: true, mayWriteAll: false, mayWriteOwn: false, mayUpdatePrivate: false, mayRSVP: false, mayShare: false, mayDelete: false },
+    write: { mayReadFreeBusy: true, mayReadItems: true, mayWriteAll: true, mayWriteOwn: true, mayUpdatePrivate: true, mayRSVP: true, mayShare: false, mayDelete: false },
+  };
+  const BOOK = {
+    read: { mayRead: true, mayWrite: false, mayShare: false, mayDelete: false },
+    write: { mayRead: true, mayWrite: true, mayShare: false, mayDelete: false },
+  };
+  type Shared = { id: string; name: string; shareWith: Record<string, object> | null; myRights: { mayShare: boolean; mayWriteAll?: boolean; mayWrite?: boolean } };
+  const as = (username: string) => ({ ...ctx, creds: { ...creds, username } }) as unknown as CalendarCtx;
+  const kinds = [
+    {
+      kind: "calendar",
+      rights: CALENDAR,
+      list: async (user: string) => (await calendarGet({ accountId: "1" }, as(user))).list as unknown as Shared[],
+      set: async (id: string, patch: object) => (await calendarSet({ accountId: "1", update: { [id]: patch as Record<string, unknown> } }, as("alice"))).notUpdated?.[id] ?? null,
+    },
+    {
+      kind: "address book",
+      rights: BOOK,
+      list: async (user: string) => (await addressBookGet({ accountId: "1", ids: null }, as(user) as never)).list as unknown as Shared[],
+      set: async (id: string, patch: object) => (await addressBookSet({ accountId: "1", update: { [id]: patch } } as never, as("alice") as never)).notUpdated?.[id] ?? null,
+    },
+  ];
+
+  it.each(kinds)("shares a $kind, changes the access and takes it back", async ({ rights, list, set }) => {
+    const fresh = async (user: string) => {
+      resetCalDavCaches();
+      resetCardDavCaches();
+      return list(user);
+    };
+    const own = (await fresh("alice")).find((c) => c.myRights.mayShare)!;
+    const mine = async () => (await fresh("alice")).find((c) => c.id === own.id)!.shareWith;
+    const bobs = async () => (await fresh("bob")).filter((c) => c.name.includes("alice")).map((c) => [c.myRights.mayShare, c.myRights.mayWriteAll ?? c.myRights.mayWrite, c.shareWith]);
+    const original = own.shareWith;
+    try {
+      expect(await set(own.id, { shareWith: null })).toBeNull();
+      expect([await mine(), await bobs()]).toEqual([null, []]);
+
+      expect(await set(own.id, { [`shareWith/${BOB}`]: rights.read, [`shareWith/${STAFF}`]: rights.write })).toBeNull();
+      expect(await mine()).toMatchObject({ [BOB]: rights.read, [STAFF]: rights.write });
+      expect(Object.keys((await mine())!)).toHaveLength(2);
+      // What bob has of it is not his to share, and names no one.
+      expect((await bobs()).every(([share, , sharees]) => share === false && sharees === null)).toBe(true);
+      expect((await bobs()).length).toBeGreaterThan(0);
+
+      expect(await set(own.id, { [`shareWith/${BOB}`]: rights.write, [`shareWith/${STAFF}`]: null })).toBeNull();
+      expect(await mine()).toMatchObject({ [BOB]: rights.write });
+      expect(Object.keys((await mine())!)).toEqual([BOB]);
+      expect(await bobs()).toEqual([[false, true, null]]);
+
+      expect(await set(own.id, { [`shareWith/${BOB}`]: rights.read })).toBeNull();
+      expect(await bobs()).toEqual([[false, false, null]]);
+
+      const nobody = principalId("principals/users/nobody-here");
+      expect(await set(own.id, { [`shareWith/${nobody}`]: rights.read })).toMatchObject({ type: "invalidProperties", properties: [`shareWith/${nobody}`] });
+      expect(await set(own.id, { [`shareWith/${principalId("principals/users/alice")}`]: rights.read })).toMatchObject({ type: "invalidProperties" });
+      expect(await set(own.id, { [`shareWith/${BOB}`]: { ...rights.write, mayShare: true } })).toMatchObject({ type: "invalidProperties" });
+
+      expect(await set(own.id, { [`shareWith/${BOB}`]: null })).toBeNull();
+      expect([await mine(), await bobs()]).toEqual([null, []]);
+    } finally {
+      await set(own.id, { shareWith: original });
+    }
+    expect(await mine()).toEqual(original);
   });
 });

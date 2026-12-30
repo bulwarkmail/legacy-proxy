@@ -8,8 +8,9 @@
 
 import type { Credentials } from "../auth/credentials.js";
 import { CalDavClient } from "../caldav/client.js";
-import { CardDavClient, davOptions, extractHref, splitResponses, textOf, type DavSharing } from "../carddav/client.js";
+import { CardDavClient, davOptions, escapeXml, extractHref, splitResponses, textOf, type DavSharing } from "../carddav/client.js";
 import { davFeaturesOf, davServerKey, forgetDavFeatures, type DavService } from "../carddav/features.js";
+import { JmapError } from "../jmap/errors.js";
 import { b64uDecode, b64uEncode } from "../util/base64url.js";
 import type { DavConfig, ProviderConfig } from "../util/config.js";
 import { log } from "../util/log.js";
@@ -90,6 +91,9 @@ export function forgetSharing(provider: ProviderConfig): void {
 
 export type ShareAccess = "read" | "read-write";
 
+const OC_NS = "http://owncloud.org/ns";
+const GROUPS = "principals/groups/";
+
 export interface DavShare {
   /** The sharee as the server names them, "principal:principals/groups/Staff%20Team": the name a change of the share takes. */
   href: string;
@@ -111,7 +115,9 @@ function encodesGroups(service: DavService, dav: DavConfig): boolean {
 /**
  * Who one of the user's own collections is shared with, on a server that
  * shares; null for a collection of someone else's, which ownCloud lists the
- * sharees of as well, and on any other server.
+ * sharees of as well, and on any other server. Only users and groups of the
+ * server are told: a share with a team or with someone on another server is
+ * not shown, and so never changed from here, whatever `shareWith` is set to.
  */
 export function sharesOf(service: DavService, dav: DavConfig | null | undefined, sharing: DavSharing | undefined): DavShare[] | null {
   if (!dav || !sharing?.owned || !sharesKnown(service, dav)) return null;
@@ -132,6 +138,113 @@ export function sharesOf(service: DavService, dav: DavConfig | null | undefined,
     out.push({ href, principal, access: firstElement(user.content, "read-write") ? "read-write" : "read" });
   }
   return out;
+}
+
+/** Whether the user may change who a collection is shared with: it is theirs, and they may change its ACL. */
+export function mayShare(service: DavService, dav: DavConfig | null | undefined, collection: { sharing?: DavSharing; privileges: string[] | null }): boolean {
+  return sharesOf(service, dav, collection.sharing) !== null && (collection.privileges?.some((p) => p === "all" || p === "write-acl") ?? false);
+}
+
+/** One sharee to add or change (`access`) or to take away (null). */
+export interface ShareChange {
+  principal: string;
+  access: ShareAccess | null;
+}
+
+/**
+ * What a /set patch asks of who a collection is shared with, as `shareWith`
+ * whole or as `shareWith/<Principal id>` (RFC 8620 §5.3), and the patch
+ * without it. `current` is who it is shared with now; what is so already is
+ * no change, so a client may send `shareWith` back as it got it. `accessOf`
+ * gives the access the rights of the collection's kind amount to, or says
+ * why the server has none for them.
+ */
+export function shareChangesIn(
+  patch: Record<string, unknown>,
+  current: DavShare[] | null,
+  accessOf: (rights: Record<string, unknown>) => ShareAccess | string,
+): { changes: ShareChange[]; rest: Record<string, unknown> } {
+  const has = new Map((current ?? []).map((s) => [s.principal, s.access]));
+  const wanted = new Map<string, ShareAccess | null>();
+  const rest: Record<string, unknown> = {};
+  const want = (key: string, id: string, rights: unknown) => {
+    const principal = principalUriOf(id);
+    if (rights === null) {
+      if (principal) wanted.set(principal, null);
+      return;
+    }
+    const access = !principal ? "no such user or group" : typeof rights !== "object" || Array.isArray(rights) ? "the rights must be an object" : accessOf(rights as Record<string, unknown>);
+    if (access !== "read" && access !== "read-write") throw new JmapError("invalidProperties", access, { properties: [key] });
+    wanted.set(principal!, access);
+  };
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === "shareWith") {
+      if (value !== null && (typeof value !== "object" || Array.isArray(value))) throw new JmapError("invalidProperties", "shareWith must be an object or null", { properties: [key] });
+      for (const principal of has.keys()) wanted.set(principal, null);
+      for (const [id, rights] of Object.entries(value ?? {})) want(key, id, rights);
+    } else if (key.startsWith("shareWith/")) {
+      want(key, key.slice("shareWith/".length), value);
+    } else {
+      rest[key] = value;
+    }
+  }
+  const changes = [...wanted].filter(([principal, access]) => (has.get(principal) ?? null) !== access).map(([principal, access]) => ({ principal, access }));
+  return { changes, rest };
+}
+
+/** Nextcloud takes no more set and remove elements in one request. */
+const MAX_SHARE_ELEMENTS = 10;
+
+/**
+ * Has the server change who a collection is shared with, and reads it back:
+ * both servers answer 200 for a sharee they don't know or don't share with
+ * (the user themselves), and share with the others.
+ */
+export async function writeShares(
+  service: DavService,
+  dav: DavConfig | null | undefined,
+  client: Pick<DavTransport, "onOrigin">,
+  collection: { href: string; sharing?: DavSharing; privileges: string[] | null },
+  changes: ShareChange[],
+): Promise<void> {
+  if (changes.length === 0) return;
+  if (!dav || !mayShare(service, dav, collection)) throw new JmapError("forbidden", "this account can't share it: that takes its owner, on a server that shares the way ownCloud and Nextcloud do");
+  const current = sharesOf(service, dav, collection.sharing) ?? [];
+  const encoded = encodesGroups(service, dav);
+  // A sharee is named as the server names them; a new one the way the server writes names.
+  const hrefOf = (principal: string) =>
+    current.find((s) => s.principal === principal)?.href ??
+    `principal:${encoded && principal.startsWith(GROUPS) ? GROUPS + encodeURIComponent(principal.slice(GROUPS.length)) : principal}`;
+  const elementsOf = changes.map((c) => {
+    const href = `<D:href>${escapeXml(hrefOf(c.principal))}</D:href>`;
+    return c.access === null ? `<O:remove>${href}</O:remove>` : `<O:set>${href}${c.access === "read-write" ? "<O:read-write/>" : ""}</O:set>`;
+  });
+  const xml = { "Content-Type": "application/xml; charset=utf-8" };
+  const ask = (method: string, body: string, headers: Record<string, string>) =>
+    client.onOrigin(method, collection.href, body, headers).catch((e: Error) => {
+      log.warn({ err: e.message, href: collection.href }, "the server could not be asked to share");
+      throw new JmapError("serverFail", "the calendar or contact server didn't answer; try again later");
+    });
+  const refused = (what: string, status: number) =>
+    status === 401 || status === 403
+      ? new JmapError("forbidden", `the server doesn't let this account ${what}`)
+      : new JmapError("serverFail", `the server didn't ${what} (status ${status})`);
+  for (let i = 0; i < elementsOf.length; i += MAX_SHARE_ELEMENTS) {
+    const body = `<?xml version="1.0" encoding="utf-8"?>\n<O:share xmlns:D="DAV:" xmlns:O="${OC_NS}">${elementsOf.slice(i, i + MAX_SHARE_ELEMENTS).join("")}</O:share>`;
+    const res = await ask("POST", body, xml);
+    if (res.status < 200 || res.status >= 300) throw refused("change who it is shared with", res.status);
+  }
+  const read = await ask("PROPFIND", `<?xml version="1.0" encoding="utf-8"?>\n<D:propfind xmlns:D="DAV:" xmlns:O="${OC_NS}"><D:prop><O:invite/></D:prop></D:propfind>`, { ...xml, Depth: "0" });
+  if (read.status < 200 || read.status >= 300) throw refused("say who it is shared with now", read.status);
+  const invite = [...elements(read.text, "invite")].find((e) => e.content.trim())?.content ?? null;
+  const now = new Map((sharesOf(service, dav, { invite, owned: true }) ?? []).map((s) => [s.principal, s.access]));
+  const left = changes.filter((c) => (now.get(c.principal) ?? null) !== c.access);
+  if (left.length > 0) {
+    const names = left.map((c) => c.principal.slice(c.principal.lastIndexOf("/") + 1)).join(", ");
+    throw new JmapError("invalidProperties", `the server didn't take the change for ${names}: it knows no such user or group, or doesn't share with them`, {
+      properties: left.map((c) => `shareWith/${principalId(c.principal)}`),
+    });
+  }
 }
 
 /** JMAP's `shareWith`: the rights of each sharee by Principal id, null when there is none. */

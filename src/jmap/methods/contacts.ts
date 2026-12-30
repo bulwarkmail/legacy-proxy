@@ -20,7 +20,7 @@ import { normalizeHref } from "../../caldav/client.js";
 import { parseVCards, settleAddresses, settleDates, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { DavConfig, ProviderConfig } from "../../util/config.js";
-import { shareWith, sharesOf, type ShareAccess } from "../../sharing/owncloud.js";
+import { mayShare, shareChangesIn, shareWith, sharesOf, writeShares, type ShareAccess } from "../../sharing/owncloud.js";
 import type { AccountRow } from "../../state/store.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 import { resolveQueryStart } from "./_shared.js";
@@ -54,6 +54,13 @@ interface AddressBookJson {
 
 /** What a sharee may do: ownCloud and Nextcloud know reading, and reading and writing. */
 const shareeRights = (access: ShareAccess) => ({ mayRead: true, mayWrite: access === "read-write", mayShare: false, mayDelete: false });
+
+/** The access the rights asked for a sharee amount to, or why the server has no such share. */
+function shareAccess(asked: Record<string, unknown>): ShareAccess | string {
+  if (asked.mayShare === true || asked.mayDelete === true) return "the server has no share that lets someone share or delete the address book";
+  if (asked.mayRead !== true) return "the server has no share without reading";
+  return asked.mayWrite === true ? "read-write" : "read";
+}
 
 interface ContactCardJson extends Omit<JsContact, "uid"> {
   id: string;
@@ -142,7 +149,7 @@ function projectAddressBook(b: AddressBookInfo, isDefault: boolean, dav: DavConf
     isDefault,
     isSubscribed: true,
     shareWith: shareWith(sharesOf("carddav", dav, b.sharing), shareeRights),
-    myRights: { mayRead: true, mayWrite: canWriteContent(b.privileges), mayShare: false, mayDelete: canWriteContent(b.privileges) },
+    myRights: { mayRead: true, mayWrite: canWriteContent(b.privileges), mayShare: mayShare("carddav", dav, b), mayDelete: canWriteContent(b.privileges) },
   };
 }
 
@@ -842,7 +849,8 @@ export async function addressBookSet(
         (out.notCreated ??= {})[tempId] = setError("invalidProperties", "name is required", ["name"]);
         continue;
       }
-      const unknown = Object.keys(raw).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k));
+      // A new book is shared with no one, which a client may say.
+      const unknown = Object.keys(raw).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k) && !(k === "shareWith" && raw[k] === null));
       if (unknown.length > 0) {
         (out.notCreated ??= {})[tempId] = setError("invalidProperties", `unsupported: ${unknown.join(", ")}`, unknown);
         continue;
@@ -871,9 +879,9 @@ export async function addressBookSet(
         continue;
       }
       if (!patch || typeof patch !== "object") throw new JmapError("invalidPatch", "update entry must be an object");
-      // Who the book is shared with now may come back as it is.
-      const shared = JSON.stringify(shareWith(sharesOf("carddav", ctx.provider.carddav, book.sharing), shareeRights));
-      const unknown = Object.keys(patch).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k) && !(k === "shareWith" && JSON.stringify(patch[k]) === shared));
+      const dav = ctx.provider.carddav;
+      const { changes, rest } = shareChangesIn(patch, sharesOf("carddav", dav, book.sharing), shareAccess);
+      const unknown = Object.keys(rest).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k));
       if (unknown.length > 0) {
         (out.notUpdated ??= {})[id] = setError("invalidProperties", `unsupported: ${unknown.join(", ")}`, unknown);
         continue;
@@ -891,6 +899,7 @@ export async function addressBookSet(
         const d = patch["description"];
         props.description = typeof d === "string" && d ? d : null;
       }
+      await writeShares("carddav", dav, client, book, changes);
       await client.updateAddressBookProps(book.href, props);
       (out.updated ??= {})[id] = null;
     } catch (e) {

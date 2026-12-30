@@ -17,7 +17,7 @@ import { mapWithConcurrency } from "../../util/concurrency.js";
 import { log } from "../../util/log.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { DavConfig, InvitationSender, ProviderConfig } from "../../util/config.js";
-import { shareWith, sharesOf, type ShareAccess } from "../../sharing/owncloud.js";
+import { mayShare, shareChangesIn, shareWith, sharesOf, writeShares, type ShareAccess } from "../../sharing/owncloud.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, peopleOf, type Person, type StoredEvent } from "../../caldav/itip.js";
@@ -45,9 +45,10 @@ export interface CalendarCtx {
 }
 
 // Events and calendars can be created, changed and deleted, unless the server
-// reports the calendar as read-only. Sharing is not offered (mayAdmin), CalDAV
-// has no portable way to manage it.
-const rights = (writable: boolean) => ({
+// reports the calendar as read-only. CalDAV has no portable way to share one:
+// `share` is for the user's own on a server that shares the way ownCloud and
+// Nextcloud do (sharing/owncloud.ts).
+const rights = (writable: boolean, share = false) => ({
   mayReadFreeBusy: true,
   mayReadItems: true,
   mayWriteAll: writable,
@@ -55,11 +56,20 @@ const rights = (writable: boolean) => ({
   mayUpdatePrivate: writable,
   mayRSVP: writable,
   mayAdmin: false,
+  mayShare: share,
   mayDelete: writable,
 });
 
 /** What a sharee may do: ownCloud and Nextcloud know reading, and reading and writing. */
-const shareeRights = (access: ShareAccess) => ({ ...rights(access === "read-write"), mayShare: false, mayDelete: false });
+const shareeRights = (access: ShareAccess) => ({ ...rights(access === "read-write"), mayDelete: false });
+
+/** The access the rights asked for a sharee amount to, or why the server has no such share. */
+function shareAccess(asked: Record<string, unknown>): ShareAccess | string {
+  if (asked.mayShare === true || asked.mayDelete === true || asked.mayAdmin === true) return "the server has no share that lets someone share or delete the calendar";
+  if (asked.mayReadItems !== true) return "the server has no share for free and busy times alone";
+  if (!["mayWriteAll", "mayWriteOwn", "mayUpdatePrivate", "mayRSVP"].some((k) => asked[k] === true)) return "read";
+  return asked.mayWriteAll === true ? "read-write" : "the server shares a calendar for reading, or for reading and writing all of it";
+}
 
 export function calendarsAvailable(provider: ProviderConfig): boolean {
   return provider.caldav != null;
@@ -178,7 +188,7 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[], dav: 
     defaultAlertsWithoutTime: null,
     timeZone: null,
     shareWith: shareWith(sharesOf("caldav", dav, c.sharing), shareeRights),
-    myRights: rights(canWriteContent(c.privileges)),
+    myRights: rights(canWriteContent(c.privileges), mayShare("caldav", dav, c)),
   };
 }
 
@@ -202,7 +212,7 @@ export async function calendarGet(args: { accountId: string; ids?: string[] | nu
 const CALENDAR_WRITABLE = new Set(["name", "description", "color", "sortOrder"]);
 // Properties Calendar/get reports with a fixed value. A client may send them
 // back (Bulwark's settings form sends the whole calendar); a different value
-// can't be kept and is refused.
+// can't be kept and is refused. `shareWith` is so for a new calendar only.
 const CALENDAR_FIXED: Record<string, unknown> = {
   isSubscribed: true,
   isVisible: true,
@@ -214,13 +224,11 @@ const CALENDAR_FIXED: Record<string, unknown> = {
 };
 const CALENDAR_SERVER_SET = new Set(["id", "isDefault", "myRights"]);
 
-/** `shared`: who the calendar is shared with now, which a client may send back as it is. */
-function calendarPropsFrom(patch: Record<string, unknown>, creating: boolean, shared: unknown = null): CalendarProps {
-  const fixed: Record<string, unknown> = { ...CALENDAR_FIXED, shareWith: shared };
+function calendarPropsFrom(patch: Record<string, unknown>, creating: boolean): CalendarProps {
   const bad = Object.keys(patch).filter((k) => {
     if (CALENDAR_WRITABLE.has(k)) return false;
     if (CALENDAR_SERVER_SET.has(k)) return creating;
-    return !(k in fixed) || JSON.stringify(patch[k]) !== JSON.stringify(fixed[k]);
+    return !(k in CALENDAR_FIXED) || JSON.stringify(patch[k]) !== JSON.stringify(CALENDAR_FIXED[k]);
   });
   if (bad.length) throw new JmapError("invalidProperties", `can't be set on this server: ${bad.join(", ")}`, { properties: bad });
   const props: CalendarProps = {};
@@ -322,8 +330,14 @@ export async function calendarSet(
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
       }
-      const shared = shareWith(sharesOf("caldav", ctx.provider.caldav, cal.sharing), shareeRights);
-      await client.updateCalendarProps(cal.href, calendarPropsFrom(patch ?? {}, false, shared));
+      const dav = ctx.provider.caldav;
+      const { changes, rest } = shareChangesIn(patch ?? {}, sharesOf("caldav", dav, cal.sharing), shareAccess);
+      const props = calendarPropsFrom(rest, false);
+      // Before, so that no listing under way is kept, and after, also when it
+      // failed: the server may have taken a part of it.
+      client.forgetCalendars();
+      await writeShares("caldav", dav, client, cal, changes).finally(() => client.forgetCalendars());
+      await client.updateCalendarProps(cal.href, props);
       requested.set(id, patch ?? {});
       (out.updated ??= {})[id] = null;
     } catch (e) {

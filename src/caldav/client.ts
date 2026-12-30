@@ -158,6 +158,11 @@ export class CalDavClient extends CardDavClient {
     }
   }
 
+  /** Around a change the list holds and no ctag tells: who a calendar is shared with. */
+  forgetCalendars(): void {
+    this.wroteCal();
+  }
+
   async updateCalendarProps(href: string, props: CalendarProps): Promise<void> {
     const set = calendarPropsXml(props);
     const remove = props.description === null ? [`<C:calendar-description/>`] : [];

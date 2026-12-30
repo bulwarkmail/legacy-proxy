@@ -45,8 +45,8 @@ export const EMAIL_PUSH_CAPABILITY = "urn:ietf:params:jmap:emailpush";
 // contacts was once missing here, so clients that saw it on the session
 // object got a 400 unknownCapability back on their first request (issue #3).
 // Keywords and EmailPush are Gmail's (gmail/backend.ts has a list of its own).
-// Principals is taken here though no session names it: its methods answer a
-// request that does.
+// A session has Principals once a server said it shares; its methods answer a
+// request that names it before that too.
 export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
