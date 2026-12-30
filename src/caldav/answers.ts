@@ -187,6 +187,7 @@ export function* takeAnswer(
     const target = key === null ? master : day ?? (slots.has(key) ? master : undefined);
     const line = target ? lineIn(target) : null;
     const note = `${said.sequence}/${stampText(said.stamp)}`;
+    const sameAnswer = line && statusOn(line) === said.status && commentOn(line) === said.comment;
     const outcome = ((): AnswerOutcome => {
       const isTheirs = same(sender, guest.email) || [line, found].some((p) => p?.params["SENT-BY"]?.some((a) => same(a.replace(/^mailto:/i, ""), sender)));
       if (!isTheirs) return "notFromGuest";
@@ -194,12 +195,12 @@ export function* takeAnswer(
       if (!target || isCancelled(target)) return "dayGone";
       if (!line) return "notInvited";
       if (said.status === "DELEGATED") return "delegated";
-      if (statusOn(line) === said.status && commentOn(line) === said.comment) return "current";
       // A day without an answer of its own has the one to the series.
       const last = noteOn(line) ?? (day && master && lineIn(master) ? noteOn(lineIn(master)!) : null);
       // Also when the meeting is back at the time this answer is to.
       if (last && isFromBefore(said, last)) return "olderVersion";
       if (last && !last.asked && said.stamp > 0 && last.stamp <= Date.now() + MAX_AHEAD_MS && (said.sequence < last.sequence || (said.sequence === last.sequence && said.stamp < last.stamp))) return "olderAnswer";
+      if (sameAnswer && (!last || !said.stamp || said.stamp > Date.now() + MAX_AHEAD_MS || (said.sequence === last.sequence && said.stamp === last.stamp))) return "current";
       return isToThisTime(said, target, key !== null && !day ? whenOfSlot(target, key) : whenOf(target)) ? "newer" : "olderVersion";
     })();
     answers.push({ recurrenceId: key, status: said.status.toLowerCase(), oldStatus: line ? statusOn(line).toLowerCase() : null, comment: said.comment, outcome });
@@ -211,7 +212,7 @@ export function* takeAnswer(
       added.set(key, answered(own, said, note));
       continue;
     }
-    if (key === null) {
+    if (key === null && !sameAnswer) {
       // Changed days where the guest answered as for the series go along, unless they were moved after the version the answer is to.
       const before = statusOn(line!);
       /** The day has an answer of its own, or the guest was asked again for it after this one. */
