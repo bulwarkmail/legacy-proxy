@@ -1125,6 +1125,10 @@ export async function calendarEventSet(
         const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
         const current = res && (await icalToEventInSlices(res.data, id, calId));
         if (!res || !current) throw new JmapError("notFound", "no such event");
+        if ((await componentsInSlices(res.data)).some((c) => c.children.some((v) =>
+          v.type === "VEVENT" && v.props.some((p) => p.name === "RECURRENCE-ID" && /^THISAND(?:FUTURE|PRIOR)$/i.test(p.params.RANGE?.[0] ?? ""))))) {
+          throw new JmapError("forbidden", "Edit this series in a calendar that supports this and future dates");
+        }
 
         const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !EVENT_READ_ONLY.has(k.split("/")[0]!) && !ORGANIZER_COPIES.has(k.split("/")[0]!)));
         // Compared after patching, so a path like "calendarIds/<id>" is caught too.

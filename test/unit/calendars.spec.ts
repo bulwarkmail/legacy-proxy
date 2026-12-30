@@ -830,3 +830,16 @@ it("refuses to delete a detached invitation when another date shares its file", 
   expect(result.notDestroyed?.[id!]?.type).toBe("forbidden");
   expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
 });
+
+it("refuses to edit a series with a RANGE=THISANDFUTURE occurrence", async () => {
+  const ctx = plainCtx();
+  const data = EVENT.replace("END:VEVENT", [
+    "RRULE:FREQ=WEEKLY", "END:VEVENT", "BEGIN:VEVENT", "UID:u1",
+    "RECURRENCE-ID;RANGE=THISANDFUTURE:20261014T120000Z", "DTSTART:20261014T130000Z", "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const result = await calendarEventSet({ accountId: "1", update: { [id!]: { title: "New" } } }, ctx);
+  expect(result.notUpdated?.[id!]?.type).toBe("forbidden");
+  expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
+});
