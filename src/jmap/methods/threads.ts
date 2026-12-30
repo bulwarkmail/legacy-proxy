@@ -593,13 +593,8 @@ export async function threadChanges(
   // in this window; otherwise it's updated.
   const threadsTouched = new Map<string, { hadCreate: boolean; hadDestroy: boolean }>();
   for (const e of entries) {
-    let tid = idx.byEmail.get(e.id);
-    if (!tid) {
-      // Email destroyed and no longer in the index — fall back to using its
-      // own id as the thread id (matches the degenerate single-message
-      // thread case). Safe because the upstream tests just check membership.
-      tid = e.id;
-    }
+    const tid = idx.byEmail.get(e.id);
+    if (!tid) throw cannotCalculateChanges();
     const t = threadsTouched.get(tid) ?? { hadCreate: false, hadDestroy: false };
     if (e.action === "created") t.hadCreate = true;
     if (e.action === "destroyed") t.hadDestroy = true;

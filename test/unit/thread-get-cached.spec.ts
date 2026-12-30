@@ -8,7 +8,8 @@ import path from "node:path";
 import type { ImapFlow } from "imapflow";
 import { Store } from "../../src/state/store.js";
 import { listMailboxes, resetMailboxListCache } from "../../src/jmap/methods/mailbox.js";
-import { threadGet } from "../../src/jmap/methods/threads.js";
+import { threadChanges, threadGet } from "../../src/jmap/methods/threads.js";
+import { encodeEmailState } from "../../src/state/states.js";
 import { encodeEmailId } from "../../src/mapping/ids.js";
 
 let dir: string;
@@ -37,6 +38,15 @@ const folder = (name: string, specialUse: string, status: { messages: number; ui
   subscribed: true,
   specialUse,
   status: { ...status, unseen: 0, uidValidity: 1n },
+});
+
+it("requests a fresh thread list when the deleted message has no known thread", async () => {
+  const account = store.upsertAccount({ slug: "a", kind: "generic", host: "h", username: "u", vault: Buffer.from("v") });
+  const sinceState = encodeEmailState({ uidvalidity: 0, modseq: store.getState(account.id, "email") });
+  store.recordChanges(account.id, "email", { destroyed: ["removed"] });
+  const client = { list: async () => [folder("INBOX", "\\Inbox", { messages: 0, uidNext: 2 })] } as unknown as ImapFlow;
+  await expect(threadChanges({ accountId: String(account.id), sinceState }, { account, client, store }))
+    .rejects.toMatchObject({ type: "cannotCalculateChanges" });
 });
 
 it("answers a stored thread without listing folders", async () => {
