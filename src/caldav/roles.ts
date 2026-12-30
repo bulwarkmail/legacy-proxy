@@ -12,7 +12,7 @@ const people = (ev: Record<string, unknown> | null | undefined) => (ev?.particip
 const overridesOf = (ev: JsEvent | null) => (ev?.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown> | null>;
 
 /** The one `role` of `roles`, in the order an ATTENDEE line's ROLE is chosen; undefined for a plain attendee. */
-function roleOf(roles: Roles | null | undefined): string | undefined {
+export function roleOf(roles: Roles | null | undefined): string | undefined {
   if (roles?.chair) return "chair";
   if (roles?.optional) return "optional";
   return roles?.informational && !roles.attendee ? "informational" : undefined;

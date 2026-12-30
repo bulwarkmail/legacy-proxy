@@ -7,6 +7,7 @@
 // and comparing them finds real differences only.
 
 import crypto from "node:crypto";
+import { roleOf } from "./roles.js";
 import { fold, type ParsedLine } from "../carddav/vcard.js";
 import { JmapError } from "../jmap/errors.js";
 import { isPlainAddress } from "../mapping/buildMime.js";
@@ -25,6 +26,7 @@ export interface Person {
   calendarAddress?: string;
   owner: boolean;
   attendee: boolean;
+  role?: string;
   /** participationStatus */
   status: string;
   /** scheduleAgent, "none" when nobody is to write to them. */
@@ -94,6 +96,7 @@ export function peopleOf(participants: unknown): Person[] {
       calendarAddress: typeof p.calendarAddress === "string" ? p.calendarAddress : "",
       owner: roles.owner === true,
       attendee: !roles.owner || !!(roles.attendee || roles.chair || roles.optional || roles.informational),
+      role: roleOf(roles),
       status: String(p.participationStatus ?? "needs-action"),
       agent: typeof p.scheduleAgent === "string" ? p.scheduleAgent : null,
     };
@@ -284,7 +287,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
       if (!keys || keys.length) add(p, { method: "CANCEL", keys, without: [], fresh: false, last: false });
       continue;
     }
-    if (isIn && (!wasIn || changed)) {
+    if (isIn && (!wasIn || changed || wasGuests.get(email)?.role !== p.role)) {
       const without = [...own].filter(([key, s]) => !s.is.has(email) && !isGone(isDays[key])).map(([key]) => key).sort();
       add(p, { method: "REQUEST", keys: null, without, fresh: !wasIn, last: false });
       continue;
@@ -296,7 +299,7 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     for (const [key, s] of own) {
       const a = oursIn(s.was, email) && !(wasIn && !isIn);
       const b = oursIn(s.is, email);
-      if (b && (!a || changedDays.has(key))) ask.push(key);
+      if (b && (!a || changedDays.has(key) || s.was.get(email)?.role !== s.is.get(email)?.role)) ask.push(key);
       else if (a && !b) cancel.push(key);
     }
     if (ask.length) add(p, { method: "REQUEST", keys: ask.sort(), without: [], fresh: !wasIn && ![...own.values()].some((s) => oursIn(s.was, email)), last: wasIn && !isIn });
@@ -369,7 +372,7 @@ const sha = (...parts: unknown[]) => crypto.createHash("sha256").update(JSON.str
 
 /** Everything an event tells its people, written the same way each time. */
 function digest(ev: JsEvent): string {
-  const people = (list: unknown) => peopleOf(list).map((p) => [lower(p.email), p.name, p.owner, p.attendee, p.status]).sort();
+  const people = (list: unknown) => peopleOf(list).map((p) => [lower(p.email), p.name, p.owner, p.attendee, p.role, p.status]).sort();
   const days = Object.entries(overridesOf(ev)).sort(([a], [b]) => (a < b ? -1 : 1));
   return sha(
     seriesTold(ev), ev.recurrenceId ?? null, people(ev.participants),

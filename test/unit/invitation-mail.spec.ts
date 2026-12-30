@@ -958,3 +958,16 @@ it("cancels only the dates a one-day guest attended when the whole series is del
   expect(ics).not.toContain("mailto:" + BEN);
   expect((await read(mails.find((m) => m.to.includes(BEN))!)).ics).not.toContain("RECURRENCE-ID");
 });
+
+it("notifies only the affected guest when their role changes on a series or one date", async () => {
+  await create(meeting([BEN, CARA], { recurrenceRule: { frequency: "weekly", count: 5 } }));
+  mails.length = 0;
+  await update({ [`participants/${participantId(BEN)}/role`]: "optional" });
+  expect(mails.map((m) => m.to)).toEqual([[BEN]]);
+  expect((await read(mails[0]!)).ics).toContain("ROLE=OPT-PARTICIPANT");
+  await update({ "recurrenceOverrides/2027-01-11T10:00:00": { [`participants/${participantId(BEN)}/role`]: "chair" } });
+  expect(mails.map((m) => m.to)).toEqual([[BEN], [BEN]]);
+  const { ics } = await read(mails[1]!);
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("ROLE=CHAIR");
+});
