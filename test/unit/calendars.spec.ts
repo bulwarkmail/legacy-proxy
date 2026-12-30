@@ -874,3 +874,14 @@ it("creates events inside calendars listed without a trailing slash", async () =
   expect(res.notCreated).toBeNull();
   expect(store.has("/cal/u/work/inside.ics")).toBe(true);
 });
+
+it("finds a guest invited only to one occurrence", async () => {
+  const data = EVENT.replace("END:VEVENT", [
+    "RRULE:FREQ=WEEKLY", "END:VEVENT", "BEGIN:VEVENT", "UID:u1", "RECURRENCE-ID:20261014T120000Z",
+    "DTSTART:20261014T120000Z", "ATTENDEE;CN=Cara:mailto:cara@example.org", "END:VEVENT",
+  ].join("\r\n"));
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  for (const filter of [{ attendee: "cara@example.org" }, { text: "Cara" }]) {
+    expect((await calendarEventQuery({ accountId: "1", filter }, plainCtx())).ids).toHaveLength(1);
+  }
+});

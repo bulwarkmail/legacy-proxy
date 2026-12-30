@@ -544,19 +544,18 @@ async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: strin
 function textFields(ev: JsEvent, key: TextKey): string[] {
   const versions: Record<string, unknown>[] = [ev, ...Object.values((ev.recurrenceOverrides ?? {}) as Record<string, Record<string, unknown>>)];
   const out: string[] = [];
-  const people = (role: "owner" | "attendee") =>
-    Object.values((ev.participants ?? {}) as Record<string, { name?: string | null; email?: string; roles?: Record<string, boolean> }>)
-      .filter((p) => p.roles?.[role])
-      .flatMap((p) => [p.name ?? "", p.email ?? ""]);
   for (const v of versions) {
+    if (key === "owner" || key === "attendee" || key === "text") {
+      for (const p of peopleOf(v.participants)) {
+        if (key === "text" || p[key]) out.push(p.name, p.email);
+      }
+    }
     if (key === "title" || key === "text") out.push(String(v.title ?? ""));
     if (key === "description" || key === "text") out.push(String(v.description ?? ""));
     if (key === "location" || key === "text") {
       for (const l of Object.values((v.locations ?? {}) as Record<string, { name?: string }>)) out.push(l?.name ?? "");
     }
   }
-  if (key === "owner" || key === "text") out.push(...people("owner"));
-  if (key === "attendee" || key === "text") out.push(...people("attendee"));
   return out;
 }
 
