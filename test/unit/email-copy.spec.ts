@@ -60,3 +60,19 @@ it("refuses a keyword IMAP can't hold before it copies", async () => {
   expect(res.notCreated?.c).toMatchObject({ type: "invalidProperties" });
   expect(f.calls).toEqual([]);
 });
+
+it("preserves the original when only the delete condition is stale", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX");
+  const { oldState } = await emailSet({ accountId: f.accountId, update: { [id]: { "keywords/$seen": true } } }, f.ctx);
+  const res = await emailCopy({
+    accountId: f.accountId,
+    fromAccountId: f.accountId,
+    create: { c: { id, mailboxIds: f.in("Archive") } },
+    onSuccessDestroyOriginal: true,
+    destroyFromIfInState: oldState,
+  }, f.ctx);
+  expect(res.created?.c?.id).toBe(f.emailId("Archive", 1));
+  expect(res[SIDE_RESPONSES]?.[0]).toMatchObject(["error", { type: "stateMismatch" }, ""]);
+  expect(f.folders.INBOX!.messages).toHaveLength(1);
+});

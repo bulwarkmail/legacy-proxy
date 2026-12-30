@@ -2571,7 +2571,11 @@ export async function emailCopy(
   const destroyed: string[] = [];
   const destroyedNow: string[] = [];
   const notDestroyed: Record<string, SetError> = {};
-  if (args.onSuccessDestroyOriginal === true) {
+  const staleDelete =
+    args.onSuccessDestroyOriginal === true &&
+    args.destroyFromIfInState != null &&
+    args.destroyFromIfInState !== accountEmailState(ctx.store, ctx.account.id);
+  if (args.onSuccessDestroyOriginal === true && !staleDelete) {
     for (const id of new Set(successfulOriginals)) {
       try {
         const { currentId } = locateEmail(id, ctx);
@@ -2605,7 +2609,9 @@ export async function emailCopy(
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
   };
-  if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
+  if (staleDelete && successfulOriginals.length > 0) {
+    response[SIDE_RESPONSES] = [["error", { type: "stateMismatch", description: "destroyFromIfInState does not match current Email state" }, ""]];
+  } else if (args.onSuccessDestroyOriginal === true && successfulOriginals.length > 0) {
     // RFC 8620 §5.4: the implicit Email/set gets a response of its own. The
     // dispatch loop fills in the call id.
     const implicitSet: EmailSetResponse = {
