@@ -1062,7 +1062,9 @@ function* icalSteps(ev: JsEvent, original: string | undefined, opts: WriteOption
     if (isRdate(k, o)) rdates.push(dateLine("RDATE", k, tz, allDay, masterCustomTz));
   }
   const origParts = participantLines(masterOrig);
-  const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, tz, allDay)}`] : [];
+  // An unknown VTIMEZONE TZID still takes a UTC UNTIL, read without conversion.
+  const ruleZone = tz ?? (masterCustomTz ? "Etc/UTC" : null);
+  const rule = ev.recurrenceRule ? [`RRULE:${rruleString(ev.recurrenceRule as Record<string, unknown>, ruleZone, allDay)}`] : [];
   const instanceCustomTz = !instanceTz && !allDay ? customZone(masterOrig, "RECURRENCE-ID") ?? masterCustomTz : null;
   const instanceLine = instance === null ? undefined : dateLine("RECURRENCE-ID", instance, instanceTz, allDay, instanceCustomTz);
   const stampOf = (c: Component | undefined) => (c && opts.keepStamp ? utcStamp(prop(c, "DTSTAMP")) : null);
@@ -1197,7 +1199,7 @@ function rruleString(r: Record<string, unknown>, tz: string | null, allDay: bool
   if (r.count) parts.push(`COUNT=${r.count}`);
   if (typeof r.until === "string") {
     const until = r.until.slice(0, 19);
-    parts.push(`UNTIL=${allDay ? until.slice(0, 10).replace(/-/g, "") : compactUtc(localToUtc(until, tz ?? "Etc/UTC"))}`);
+    parts.push(`UNTIL=${allDay ? until.slice(0, 10).replace(/-/g, "") : tz ? compactUtc(localToUtc(until, tz)) : until.replace(/[-:]/g, "")}`);
   }
   const days = r.byDay as Array<{ day: string; nthOfPeriod?: number }> | null | undefined;
   if (days?.length) parts.push(`BYDAY=${days.map((d) => `${d.nthOfPeriod ?? ""}${d.day.toUpperCase()}`).join(",")}`);

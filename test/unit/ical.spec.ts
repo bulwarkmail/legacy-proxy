@@ -871,3 +871,17 @@ it("uses the first repeated hour and the pre-transition offset for missing times
   expect(localToUtc("2026-10-25T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-10-25T00:30:00Z"));
   expect(localToUtc("2026-03-29T02:30:00", "Europe/Berlin")).toBe(Date.parse("2026-03-29T01:30:00Z"));
 });
+
+it("keeps a floating recurrence UNTIL in local time while keeping UTC UNTIL for custom zones", () => {
+  const floating = [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "DTSTART:20270104T090000",
+    "RRULE:FREQ=WEEKLY;UNTIL=20270125T090000", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  expect(eventToIcal(icalToEvent(floating, "e", "c")!, floating)).toMatch(/UNTIL=20270125T090000$/m);
+
+  const custom = [
+    "BEGIN:VCALENDAR", "BEGIN:VTIMEZONE", "TZID:OfficeClock", "END:VTIMEZONE", "BEGIN:VEVENT", "UID:a",
+    "DTSTART;TZID=OfficeClock:20270104T090000", "RRULE:FREQ=WEEKLY;UNTIL=20270125T090000Z", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  expect(eventToIcal(icalToEvent(custom, "e", "c")!, custom)).toMatch(/UNTIL=20270125T090000Z$/m);
+});
