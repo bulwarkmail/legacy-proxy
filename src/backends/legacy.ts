@@ -66,6 +66,18 @@ import {
 } from "../jmap/methods/calendars.js";
 import { threadGet, threadChanges } from "../jmap/methods/threads.js";
 import { pushSubscriptionGet, pushSubscriptionSet } from "../jmap/methods/push.js";
+import {
+  type PrincipalCtx,
+  principalChanges,
+  principalGet,
+  principalQuery,
+  principalSet,
+  shareNotificationChanges,
+  shareNotificationGet,
+  shareNotificationQuery,
+  shareNotificationQueryChanges,
+  shareNotificationSet,
+} from "../jmap/methods/principals.js";
 import { resolveProvider } from "../auth/providers.js";
 import { storedLogin } from "../auth/storedLogin.js";
 import { EmailStateView } from "../jmap/emailState.js";
@@ -91,6 +103,11 @@ type Handler = (args: Record<string, unknown>, ctx: RequestContext) => Promise<u
 // mail credentials (davOptions picks a separate DAV login from them).
 async function calendarCtx(c: LegacyContext): Promise<CalendarCtx> {
   return { account: c.account, ...storedLogin(c.cfg, c.account), store: c.store, pool: c.pool, invitationsPerHour: c.cfg.limits?.maxInvitationsPerHour };
+}
+
+// What the handlers of sharing need.
+function principalCtx(c: LegacyContext): PrincipalCtx {
+  return { account: c.account, ...storedLogin(c.cfg, c.account), maxObjectsInGet: c.cfg.limits?.maxObjectsInGet };
 }
 
 // What the ManageSieve-backed handlers need.
@@ -222,6 +239,16 @@ function makeMethodTable(): Record<string, Handler> {
     "CalendarEvent/takeOver": async (a, c) => calendarEventTakeOver(a as never, { ...(await calendarCtx(c)), store: c.store, pool: c.pool }),
     "CalendarEventNotification/query": async (a, c) => calendarEventNotificationQuery(a as never, c.account),
     "CalendarEventNotification/get": async (a, c) => calendarEventNotificationGet(a as never, c.account),
+    "Principal/get": async (a, c) => principalGet(a as never, principalCtx(c)),
+    "Principal/query": async (a, c) => principalQuery(a as never, principalCtx(c)),
+    "Principal/changes": async (a, c) => principalChanges(a as never, principalCtx(c)),
+    "Principal/queryChanges": async (a, c) => principalChanges(a as never, principalCtx(c)),
+    "Principal/set": async (a, c) => principalSet(a as never, principalCtx(c)),
+    "ShareNotification/get": async (a, c) => shareNotificationGet(a as never, principalCtx(c)),
+    "ShareNotification/query": async (a, c) => shareNotificationQuery(a as never, principalCtx(c)),
+    "ShareNotification/changes": async (a, c) => shareNotificationChanges(a as never, principalCtx(c)),
+    "ShareNotification/queryChanges": async (a, c) => shareNotificationQueryChanges(a as never, principalCtx(c)),
+    "ShareNotification/set": async (a, c) => shareNotificationSet(a as never, principalCtx(c)),
     "ParticipantIdentity/get": async (a, c) =>
       participantIdentityGet(a as never, { account: c.account, store: c.store }, await schedulingAddresses(c)),
     "ParticipantIdentity/set": async (a, c) =>

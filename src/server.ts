@@ -32,6 +32,7 @@ import { finishSendingInTime } from "./jmap/methods/submission.js";
 import { forgetSieveCapabilities, keepSieveCapabilitiesIn, knownSieveCapabilities, sieveCapabilities } from "./sieve/capabilities.js";
 import { fetchScriptBlob, scriptNameFromBlobId } from "./jmap/methods/sieve.js";
 import { KNOWN_CAPABILITIES } from "./jmap/capabilities.js";
+import { forgetSharing } from "./sharing/owncloud.js";
 import { requestBegins } from "./jmap/emailState.js";
 import { dispatch, isRequestEnvelope, NOT_REQUEST_PROBLEM } from "./jmap/router.js";
 import { makeLegacyMethods } from "./backends/legacy.js";
@@ -299,6 +300,7 @@ function disconnect(accountId: number): void {
  */
 function dropAccounts(kind: string, before: ProviderConfig): void {
   forgetSieveCapabilities(before);
+  forgetSharing(before);
   for (const { id } of store.accountsOfKind(kind)) {
     checks.close(id);
     store.deleteAccount(id);
@@ -313,6 +315,7 @@ function dropAccounts(kind: string, before: ProviderConfig): void {
  */
 function serverGone(kind: string, before: ProviderConfig): void {
   forgetSieveCapabilities(before);
+  forgetSharing(before);
   const accounts = store.accountsOfKind(kind);
   log.warn({ server: kind, accounts: accounts.length }, "a mail server disappeared from the settings; its accounts are signed out and kept for now");
   for (const { id } of accounts) disconnect(id);
@@ -328,6 +331,8 @@ function serverGone(kind: string, before: ProviderConfig): void {
 function serverChanged(kind: string, before: ProviderConfig, after: ProviderConfig): number {
   forgetSieveCapabilities(before);
   forgetSieveCapabilities(after);
+  forgetSharing(before);
+  forgetSharing(after);
   if (!mustSignInAgain(before, after)) tieAccounts(kind, loginTargets(before), after);
   const moved = mailMoved(before, after);
   let erased = 0;

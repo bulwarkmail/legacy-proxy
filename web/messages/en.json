@@ -85,6 +85,7 @@
   "field.path": "The path must start with / and have no spaces.",
   "field.login": "Choose the sign-in name.",
   "field.invitations": "Choose who sends invitations.",
+  "field.sharing": "Choose how calendars and address books are shared.",
   "field.domain": "This is not a domain, or another server has it.",
   "field.address_blocked": "The proxy never connects to this address.",
 
@@ -148,6 +149,10 @@
   "ui.settings.invitations_auto": "Automatic",
   "ui.settings.invitations_proxy": "This proxy",
   "ui.settings.invitations_server": "The calendar server",
+  "ui.settings.sharing": "Sharing with other users",
+  "ui.settings.sharing_auto": "Automatic",
+  "ui.settings.sharing_owncloud": "As ownCloud and Nextcloud do",
+  "ui.settings.sharing_off": "Off",
   "ui.settings.summary": "{host}, port {port}, {security}",
   "ui.settings.off": "Off",
   "ui.security.tls": "TLS",

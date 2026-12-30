@@ -25,7 +25,18 @@ export interface DavConfig {
   forUser?: string;
   /** caldav only; missing means "auto". */
   invitations?: InvitationSender;
+  /** Missing means "auto". */
+  sharing?: Sharing;
 }
+
+/**
+ * How calendars and address books are shared with other users of the server:
+ * - `auto`: the way the server names in its DAV header, else not at all.
+ * - `owncloud`: the way of ownCloud and Nextcloud, whatever the server says.
+ * - `off`: not at all.
+ */
+export const SHARINGS = ["auto", "owncloud", "off"] as const;
+export type Sharing = (typeof SHARINGS)[number];
 
 /**
  * Who sends invitations and answers for the events of a calendar server:

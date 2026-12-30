@@ -85,6 +85,7 @@
   "field.path": "Der Pfad muss mit / beginnen und darf keine Leerzeichen enthalten.",
   "field.login": "Wählen Sie den Anmeldenamen.",
   "field.invitations": "Wählen Sie, wer Einladungen verschickt.",
+  "field.sharing": "Wählen Sie, wie Kalender und Adressbücher geteilt werden.",
   "field.domain": "Das ist keine Domain, oder ein anderer Server hat sie schon.",
   "field.address_blocked": "Mit dieser Adresse verbindet sich der Proxy nie.",
 
@@ -147,6 +148,10 @@
   "ui.settings.invitations_auto": "Automatisch",
   "ui.settings.invitations_proxy": "Dieser Proxy",
   "ui.settings.invitations_server": "Der Kalenderserver",
+  "ui.settings.sharing": "Teilen mit anderen Benutzern",
+  "ui.settings.sharing_auto": "Automatisch",
+  "ui.settings.sharing_owncloud": "Wie ownCloud und Nextcloud",
+  "ui.settings.sharing_off": "Aus",
   "ui.settings.summary": "{host}, Port {port}, {security}",
   "ui.settings.off": "Aus",
   "ui.security.none": "Keine Verschlüsselung",

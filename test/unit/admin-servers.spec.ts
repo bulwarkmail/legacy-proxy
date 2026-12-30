@@ -53,6 +53,19 @@ describe("a mail server typed on the page", () => {
     expect(() => validateProviders({ x: wrong })).toThrow(/caldav: "invitations" must be one of/);
   });
 
+  it("keeps how calendars and address books are shared", () => {
+    const raw = { ...typed(), caldav: { ...typed().caldav, sharing: "owncloud" }, carddav: { ...typed().carddav, sharing: "off" } };
+    const server = parsed(raw);
+    expect([server.caldav?.sharing, server.carddav?.sharing]).toEqual(["owncloud", "off"]);
+    const provider = toProvider(server);
+    expect([provider.caldav?.sharing, provider.carddav?.sharing]).toEqual(["owncloud", "off"]);
+    expect(fromProvider("x", provider, server.domains)).toEqual({ id: "x", ...server });
+    expect(parsed({ ...raw, caldav: { ...raw.caldav, sharing: "auto" } }).caldav).not.toHaveProperty("sharing");
+    expect(fields({ ...raw, carddav: { ...raw.carddav, sharing: "nextcloud" } })).toEqual(["carddav.sharing sharing"]);
+    const wrong = { ...provider, carddav: { ...provider.carddav!, sharing: "on" as never } };
+    expect(() => validateProviders({ x: wrong })).toThrow(/carddav: "sharing" must be one of/);
+  });
+
   it("is refused with the field that is wrong", () => {
     expect(fields({})).toEqual(["imap.host required", "smtp.host required"]);
     expect(fields({ ...typed(), imap: { host: "mail example", port: 70000, security: "ssl", login: "x" } })).toEqual([

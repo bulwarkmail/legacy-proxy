@@ -18,6 +18,7 @@ import { JmapError } from "../jmap/errors.js";
 import { loginName } from "../auth/providers.js";
 import type { DavConfig } from "../util/config.js";
 import { checkedFetch } from "../util/checkedFetch.js";
+import { davFeaturesSeen, davServerKey } from "./features.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import { log } from "../util/log.js";
 import { elements, firstElement, replaceSections } from "../util/xml.js";
@@ -285,6 +286,8 @@ export class CardDavClient {
   private readonly authHeader: string;
   /** Cache identity: same server, same user => same discovery + book list. */
   protected readonly cacheKey: string;
+  /** The server's name in features.ts and in the log. */
+  readonly serverKey: string;
   /** The version (ctag) the server names for each book, as of the last list of them. */
   private readonly versions = new Map<string, string | null>();
   /** The vCard versions each book advertises, as of the last list of them. */
@@ -296,6 +299,7 @@ export class CardDavClient {
     this.origin = `${proto}://${opts.host}:${opts.port}`;
     this.authHeader = buildAuth(opts.creds);
     this.cacheKey = `${this.origin}|${opts.creds.username}|${opts.basePath ?? ""}|${opts.principalPath ?? ""}${opts.caldav ? "|cal" : ""}`;
+    this.serverKey = davServerKey(opts.caldav ? "caldav" : "carddav", opts);
   }
 
   /** Find the principal URL via /.well-known/carddav (RFC 6764 §6). */
@@ -750,6 +754,40 @@ export class CardDavClient {
 
   // -- low-level ----------------------------------------------------------
 
+  /** Whether `url` is the home collection, as far as it is known. */
+  private isHome(url: string): boolean {
+    const home = discoveryCache.get(this.cacheKey)?.home;
+    try {
+      return home !== undefined && url === absolutise(this.origin, home);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Asks the server what it can do, for when no answer of its has said so yet
+   * for its home collection (features.ts): the names in the DAV header of an
+   * OPTIONS answer on it, in small letters. Throws when the server doesn't
+   * answer or sends no such header.
+   */
+  async davFeatures(): Promise<string[]> {
+    const res = await this.raw("OPTIONS", await this.addressBookHome(), null);
+    await res.body?.cancel().catch(() => {});
+    const dav = res.headers.get("dav");
+    if (!res.ok || !dav) throw new Error(`DAV OPTIONS ${res.status}: ${dav ? "refused" : "no DAV header"}`);
+    return davFeaturesSeen(this.serverKey, dav);
+  }
+
+  /**
+   * A request to another address of the server than its DAV ones, with the
+   * user's login. Like every request it stays on the configured origin, and
+   * the answer is read within the same bounds. `link` is its Link header.
+   */
+  async onOrigin(method: string, path: string, body: string | null, headers: Record<string, string> = {}): Promise<{ status: number; text: string; link: string | null }> {
+    const res = await this.raw(method, path, body, headers);
+    return { status: res.status, link: res.headers.get("link"), text: await readText(res) };
+  }
+
   protected async raw(
     method: string,
     path: string,
@@ -782,6 +820,7 @@ export class CardDavClient {
     headers: Record<string, string>,
   ): Promise<Response> {
     let url = absolutise(this.origin, path);
+    const asked = url;
     // Redirects are followed here rather than by fetch, so every hop goes
     // through absolutise: the request and its Authorization header stay on
     // the configured origin, which also rules out a switch from https to http.
@@ -798,7 +837,11 @@ export class CardDavClient {
       }, this.opts.checked);
       log.debug({ method, url, status: res.status }, "carddav request");
       const location = REDIRECT_STATUSES.has(res.status) ? res.headers.get("location") : null;
-      if (!location) return res;
+      if (!location) {
+        const dav = res.ok ? res.headers.get("dav") : null;
+        if (dav && this.isHome(asked)) davFeaturesSeen(this.serverKey, dav);
+        return res;
+      }
       await res.body?.cancel().catch(() => {});
       if (hop >= MAX_REDIRECTS) throw new Error("CardDAV: too many redirects");
       url = this.redirectTarget(url, location);
