@@ -2518,7 +2518,7 @@ export interface EmailCopyArgs {
   accountId: string;
   ifFromInState?: string | null;
   ifInState?: string | null;
-  create: Record<string, { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> }>;
+  create: Record<string, { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> | null }>;
   onSuccessDestroyOriginal?: boolean;
   destroyFromIfInState?: string | null;
 }
@@ -2631,7 +2631,7 @@ export async function emailCopy(
 }
 
 async function applyEmailCopy(
-  payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> },
+  payload: { id: string; mailboxIds: Record<string, boolean>; keywords?: Record<string, boolean> | null },
   ctx: MailCtx,
   verifyDest = false,
 ): Promise<{ id: string; blobId: string; threadId: string; size: number }> {
@@ -2689,13 +2689,13 @@ async function applyEmailCopy(
   // destination folder still has the same UIDVALIDITY before deleting the
   // original. As with a create or an import, a flag the folder doesn't keep is
   // left out: the copy is made, and a client told that it failed would make another.
-  if (flags.length > 0 || verifyDest) {
+  if (payload.keywords != null || verifyDest) {
     await withMailbox(ctx.client, target.name, async () => {
       const box = ctx.client.mailbox;
       if (!box || !uidvalidity || Number(box.uidValidity) !== uidvalidity) {
         throw new Error("Copy destination changed");
       }
-      if (flags.length > 0) await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
+      if (payload.keywords != null) await ctx.client.messageFlagsSet([newUid], flags, { uid: true });
     }).catch(() => reconcileStore(ctx));
   }
 

@@ -98,3 +98,19 @@ it.each([{}, { keywords: { $seen: true } }])("protects the original and a replac
   expect(f.folders.INBOX!.messages).toHaveLength(1);
   expect(f.folders.Archive!.messages[0]!.flags.size).toBe(0);
 });
+
+it("clears inherited flags when copying with empty keywords", async () => {
+  const f = fakeFolders(["INBOX", "Archive"]);
+  const id = f.add("INBOX", "<m1@example.org>", new Date("2026-12-14T10:00:00Z"), ["\\Seen", "\\Flagged"]);
+  const res = await emailCopy({
+    accountId: f.accountId,
+    fromAccountId: f.accountId,
+    create: {
+      cleared: { id, mailboxIds: f.in("Archive"), keywords: {} },
+      kept: { id, mailboxIds: f.in("Archive") },
+    },
+  }, f.ctx);
+  expect(res.created?.cleared?.id).toBe(f.emailId("Archive", 1));
+  expect([...f.folders.Archive!.messages[0]!.flags]).toEqual([]);
+  expect([...f.folders.Archive!.messages[1]!.flags].sort()).toEqual(["\\Flagged", "\\Seen"]);
+});
