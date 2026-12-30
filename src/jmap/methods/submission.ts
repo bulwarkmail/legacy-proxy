@@ -21,6 +21,30 @@ import { log } from "../../util/log.js";
 import { accountTurns } from "../../sieve/turns.js";
 
 const submissionTurns = accountTurns();
+const pendingCounters = new WeakMap<Store, Map<number, Set<string>>>();
+
+function notePendingCounter(store: Store, accountId: number, kind: string): void {
+  let byAccount = pendingCounters.get(store);
+  if (!byAccount) pendingCounters.set(store, (byAccount = new Map()));
+  let kinds = byAccount.get(accountId);
+  if (!kinds) byAccount.set(accountId, (kinds = new Set()));
+  kinds.add(kind);
+}
+
+function flushPendingCounters(store: Store, accountId: number): void {
+  const byAccount = pendingCounters.get(store);
+  const kinds = byAccount?.get(accountId);
+  if (!kinds) return;
+  for (const kind of [...kinds]) {
+    try {
+      store.bumpState(accountId, kind);
+      kinds.delete(kind);
+    } catch {
+      // Still unavailable; try again on the next request.
+    }
+  }
+  if (kinds.size === 0) byAccount!.delete(accountId);
+}
 
 interface SetError {
   type: string;
@@ -461,6 +485,7 @@ async function sendOnce(
   }
   const { creds } = login;
 
+  flushPendingCounters(ctx.store, ctx.account.id);
   const oldState = stateString(ctx.store.getState(ctx.account.id, "submission"));
   if (args.ifInState != null && args.ifInState !== oldState) {
     throw new JmapError("stateMismatch", "ifInState does not match current EmailSubmission state");
@@ -627,19 +652,40 @@ async function sendOnce(
   for (const { emailId } of successByTempId.values()) quietly(() => ctx.store.dropSending(ctx.account.id, emailId));
 
   if (Object.keys(created).length > 0) {
-    ctx.store.bumpState(ctx.account.id, "submission");
-    changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email"));
+    const bump = (kind: string, write = () => ctx.store.bumpState(ctx.account.id, kind)) => {
+      try {
+        write();
+      } catch (e) {
+        notePendingCounter(ctx.store, ctx.account.id, kind);
+        log.error({ err: (e as Error).message, kind }, "submission: state counter could not be updated after send");
+      }
+    };
+    bump("submission");
+    bump("email", () => changeEmailState(ctx, () => ctx.store.bumpState(ctx.account.id, "email")));
     // The onSuccessUpdateEmail / onSuccessDestroyEmail hooks move the draft
     // into Sent or destroy it, both of which shift folder counts. Bump
     // Mailbox too so caches drop the now-wrong unread/total numbers.
-    ctx.store.bumpState(ctx.account.id, "mailbox");
-    if (touched.size > 0) await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
+    bump("mailbox");
+    if (touched.size > 0) {
+      try {
+        await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touched]);
+      } catch (e) {
+        log.warn({ err: (e as Error).message }, "submission: mailbox counts could not be refreshed after send");
+      }
+    }
+  }
+
+  let newSubmissionState = oldState;
+  try {
+    newSubmissionState = stateString(ctx.store.getState(ctx.account.id, "submission"));
+  } catch {
+    // Keep oldState if SQLite cannot be read right after send.
   }
 
   const primary: EmailSubmissionSetResponse & { [SIDE_RESPONSES]?: MethodCall[] } = {
     accountId: args.accountId,
     oldState,
-    newState: stateString(ctx.store.getState(ctx.account.id, "submission")),
+    newState: newSubmissionState,
     created: Object.keys(created).length ? created : null,
     notCreated: Object.keys(notCreated).length ? notCreated : null,
     updated: null,
@@ -654,10 +700,16 @@ async function sendOnce(
     implicitDestroyed.length > 0 ||
     Object.keys(implicitNotDestroyed).length > 0;
   if (hasImplicit) {
+    let newEmailState = oldEmailState;
+    try {
+      newEmailState = reportedEmailState(ctx);
+    } catch {
+      // Keep oldEmailState if SQLite cannot be read right after send.
+    }
     const implicitEmailSet: Record<string, unknown> = {
       accountId: args.accountId,
       oldState: encodeEmailState({ uidvalidity: 0, modseq: oldEmailState }),
-      newState: encodeEmailState({ uidvalidity: 0, modseq: reportedEmailState(ctx) }),
+      newState: encodeEmailState({ uidvalidity: 0, modseq: newEmailState }),
       created: null,
       notCreated: null,
       updated: Object.keys(implicitUpdated).length ? implicitUpdated : null,
@@ -683,6 +735,7 @@ export async function emailSubmissionGet(
   ctx: { account: AccountRow; store: Store },
 ): Promise<{ accountId: string; state: string; list: SubmissionResult[]; notFound: string[] }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   const list: SubmissionResult[] = [];
   const notFound: string[] = [];
   if (args.ids == null) {
@@ -716,6 +769,7 @@ export async function emailSubmissionQuery(
   ids: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   return {
     accountId: args.accountId,
     queryState: stateString(ctx.store.getState(ctx.account.id, "submission")),
@@ -739,6 +793,7 @@ export async function emailSubmissionChanges(
   destroyed: string[];
 }> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
+  flushPendingCounters(ctx.store, ctx.account.id);
   const cur = stateString(ctx.store.getState(ctx.account.id, "submission"));
   // We don't persist submissions, so the only `sinceState` we can answer for
   // is the current one (no changes since). Anything else means the client

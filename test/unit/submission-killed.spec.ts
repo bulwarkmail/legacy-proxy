@@ -156,6 +156,31 @@ describe("a proxy that ends while it sends", () => {
     expect((await f.send({ onSuccessDestroyEmail: ["#s"] })).notCreated).toHaveProperty("s");
   });
 
+  it("still reports an accepted mail when state bumps or folder count refreshes fail", async () => {
+    const f = setup();
+    vi.mocked(submit).mockReset().mockResolvedValue(accepted as never);
+    const realBump = f.ctx.store.bumpState.bind(f.ctx.store);
+    const ifInState = "sub-" + f.ctx.store.getState(f.account.id, "submission");
+    let failDb = true;
+    f.ctx.store.bumpState = ((...a: Parameters<typeof realBump>) => {
+      if (failDb) throw new Error("database is locked");
+      return realBump(...a);
+    }) as typeof realBump;
+    f.ctx.client.status = async () => {
+      throw new Error("connection closed");
+    };
+
+    const res = await f.send({ ifInState, onSuccessUpdateEmail: { "#s": { mailboxIds: f.in("Sent") } } });
+    expect(res.created?.s?.emailId).toBe(f.draft);
+    expect(res.notCreated).toBeNull();
+    expect(f.where()).toEqual(["Sent"]);
+
+    // Once the database recovers, the deferred submission state bump runs so a stale retry is refused.
+    failDb = false;
+    await expect(f.send({ ifInState })).rejects.toMatchObject({ type: "stateMismatch" });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it("deletes the draft on Gmail, which files the sent mail itself", async () => {
     const f = setup("gmail");
     let noted: unknown;
