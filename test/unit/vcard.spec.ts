@@ -663,3 +663,31 @@ describe("long lines", () => {
     expect(out).toContain("\r\nLANG:changed\r\n");
   });
 });
+
+it("keeps translated FN and N variants when editing a note or the displayed name", () => {
+  const text = [
+    "BEGIN:VCARD",
+    "VERSION:4.0",
+    "UID:1",
+    "FN;ALTID=1;LANGUAGE=ja:Yamada Taro",
+    "FN;ALTID=1;LANGUAGE=en:Taro Yamada",
+    "N;ALTID=1;LANGUAGE=en:Yamada;Taro;;;",
+    "N;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th",
+    "NOTE:old",
+    "END:VCARD",
+  ].join("\r\n");
+  const card = parseVCards(text)[0]!;
+  expect(card.name?.full).toBe("Taro Yamada");
+  expect(card.name?.components).toEqual([{ kind: "surname", value: "Yamada" }, { kind: "given", value: "Taro" }]);
+
+  const noteEdit = serializeVCard({ ...card, notes: { n1: { note: "new" } } }, { preserveFrom: text });
+  expect(noteEdit).toContain("FN;ALTID=1;LANGUAGE=ja:Yamada Taro\r\nFN;ALTID=1;LANGUAGE=en:Taro Yamada\r\n");
+  expect(noteEdit).toContain("N;ALTID=1;LANGUAGE=en:Yamada;Taro;;;\r\nN;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th\r\n");
+
+  const nameEdit = serializeVCard(
+    { ...card, name: { full: "Taro Sato", components: [{ kind: "surname", value: "Sato" }, { kind: "given", value: "Taro" }] } },
+    { preserveFrom: text },
+  );
+  expect(nameEdit).toContain("FN;ALTID=1;LANGUAGE=ja:Yamada Taro\r\nFN;ALTID=1;LANGUAGE=en:Taro Sato\r\n");
+  expect(nameEdit).toContain("N;ALTID=1;LANGUAGE=en:Sato;Taro;;;\r\nN;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th\r\n");
+});

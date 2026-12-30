@@ -951,11 +951,23 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
   const stored = opts.preserveFrom ? storedLines(opts.preserveFrom, v3) : [];
   const labelled = new Set(stored.map((s) => groupOf(s.raw).toLowerCase()));
   const byKey = new Map(stored.map((s) => [s.key, s]));
+  // FN shows the last variant; N shows the last one with any of the 5 standard name components.
+  const shown = stored.filter((s) => s.key === "N" && splitValue(parseLine(s.raw, true)!.value, ";").slice(0, 5).some(Boolean)).at(-1);
+  if (shown) byKey.set("N", shown);
   const managed = managedLines(c, v3);
   const present = new Set(managed.map((l) => l.key));
   const removed = lastFirst([...byKey.values()].filter((s) => !present.has(s.key)).map((s) => [s.text, s]));
+  if (sameVersion && !present.has("N")) {
+    for (const alt of stored) if (alt.key === "N" && alt !== shown) lines.push(alt.raw);
+  }
   for (const { key, text } of managed) {
     const own = byKey.get(key) ?? removed.get(text)?.pop();
+    if (own && sameVersion && (key === "FN" || key === "N")) {
+      const old = parseLine(own.raw, true)!;
+      const rewritten = own.text === text ? own.raw : own.raw.slice(0, own.raw.length - old.value.length) + text.slice(text.indexOf(":") + 1);
+      for (const s of stored) if (s.key === key) lines.push(s === own ? rewritten : s.raw);
+      continue;
+    }
     lines.push(own && sameVersion && own.text === text ? own.raw : (own ? groupOf(own.raw) : "") + text);
   }
 
