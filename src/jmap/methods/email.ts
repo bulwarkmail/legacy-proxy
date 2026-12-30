@@ -681,28 +681,30 @@ async function postFilterByReceivedAt(
   if (ids.length === 0) return ids;
   if (after !== null && before !== null && after >= before) return [];
   const matches = (ms: number) => (after === null || ms >= after) && (before === null || ms < before);
-  const groups = new Map<number, string[]>();
+  const groups = new Map<string, { mailboxIdx: number; uidvalidity: number; ids: string[] }>();
   for (const id of ids) {
     let parts;
     try { parts = decodeEmailId(id); } catch { continue; }
     if (parts.accountIdx !== ctx.account.id) continue;
-    const arr = groups.get(parts.mailboxIdx) ?? [];
-    arr.push(id);
-    groups.set(parts.mailboxIdx, arr);
+    const key = `${parts.mailboxIdx}|${parts.uidvalidity}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { mailboxIdx: parts.mailboxIdx, uidvalidity: parts.uidvalidity, ids: [] };
+      groups.set(key, g);
+    }
+    g.ids.push(id);
   }
   const keep = new Set<string>();
-  for (const [mailboxIdx, gids] of groups) {
+  for (const { mailboxIdx, uidvalidity, ids: gids } of groups.values()) {
     const row = ctx.store
       .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
       .get(mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
     if (!row) continue;
     const uidByEid = new Map<number, string>();
-    let uidvalidity = 0;
     for (const id of gids) {
       try {
         const parts = decodeEmailId(id);
         uidByEid.set(parts.uid, id);
-        uidvalidity = parts.uidvalidity;
       } catch { /* skip */ }
     }
     if (uidByEid.size === 0) continue;
@@ -724,6 +726,7 @@ async function postFilterByReceivedAt(
       ctx,
       row.name,
       async (client) => {
+        if (!isFolderOf(client, uidvalidity)) return;
         const upserts: EmailCacheUpsert[] = [];
         for await (const msg of fetchByUid(client, missingUids, { uid: true, internalDate: true })) {
           const uid = Number(msg.uid);
@@ -758,28 +761,30 @@ async function postFilterByHasAttachment(
   want: boolean,
 ): Promise<string[]> {
   if (ids.length === 0) return ids;
-  const groups = new Map<number, string[]>();
+  const groups = new Map<string, { mailboxIdx: number; uidvalidity: number; ids: string[] }>();
   for (const id of ids) {
     let parts;
     try { parts = decodeEmailId(id); } catch { continue; }
     if (parts.accountIdx !== ctx.account.id) continue;
-    const arr = groups.get(parts.mailboxIdx) ?? [];
-    arr.push(id);
-    groups.set(parts.mailboxIdx, arr);
+    const key = `${parts.mailboxIdx}|${parts.uidvalidity}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { mailboxIdx: parts.mailboxIdx, uidvalidity: parts.uidvalidity, ids: [] };
+      groups.set(key, g);
+    }
+    g.ids.push(id);
   }
   const keep = new Set<string>();
-  for (const [mailboxIdx, gids] of groups) {
+  for (const { mailboxIdx, uidvalidity, ids: gids } of groups.values()) {
     const row = ctx.store
       .prep(`SELECT id, name FROM mailbox WHERE id = ? AND account_id = ?`)
       .get(mailboxIdx, ctx.account.id) as { id: number; name: string } | undefined;
     if (!row) continue;
     const uidByEid = new Map<number, string>();
-    let uidvalidity = 0;
     for (const id of gids) {
       try {
         const parts = decodeEmailId(id);
         uidByEid.set(parts.uid, id);
-        uidvalidity = parts.uidvalidity;
       } catch { /* skip */ }
     }
     if (uidByEid.size === 0) continue;
@@ -807,6 +812,7 @@ async function postFilterByHasAttachment(
       ctx,
       row.name,
       async (client) => {
+        if (!isFolderOf(client, uidvalidity)) return;
         const upserts: EmailCacheUpsert[] = [];
         const judged = new Set<number>();
         for await (const msg of fetchByUid(client, missingUids, { uid: true, bodyStructure: true })) {
@@ -1906,7 +1912,12 @@ async function runUpdate(
           );
         }
         movedAny = true;
-        for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
+        const movedValidity = moved.uidValidity != null ? Number(moved.uidValidity) : 0;
+        if (movedValidity > 0) {
+          for (const [uid, newUid] of moved.uidMap ?? []) {
+            if (newUid > 0) newIds.set(uid, idIn(destMbox, movedValidity, newUid));
+          }
+        }
       }
       noteOwnChange(ctx.account.id, destMbox.name, uids.length);
       noteOwnRemoval(ctx.account.id, srcMbox.name);
@@ -2359,6 +2370,7 @@ async function applyEmailDestroy(
     await deleteMessages(ctx.client, [parts.uid]);
     noteOwnRemoval(ctx.account.id, mbox.name);
   });
+  ctx.store.deleteEmailCacheUids(ctx.account.id, mbox.id, [parts.uid]);
   return mbox.id;
 }
 
