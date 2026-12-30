@@ -474,6 +474,8 @@ export async function refreshMailboxCounts(
       if (!row) continue;
       noteOwnChange(account.id, row.name);
       const isOurs = ownRemovals.delete(`${account.id}|${row.name}`);
+      const selectedPath = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.path : "";
+      if (selectedPath === row.name && typeof client.noop === "function") await client.noop();
       const st = await client.status(row.name, { messages: true, unseen: true });
       if (st === false) {
         invalidateListCache(account.id);

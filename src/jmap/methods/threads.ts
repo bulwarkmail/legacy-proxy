@@ -126,11 +126,15 @@ async function syncMailboxScan(
   account: AccountRow,
   mailboxId: number,
   store: Store,
+  opts: { knownUidNext?: number; alreadyOpen?: boolean } = {},
 ): Promise<void> {
   const mb = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
   if (!mb) return;
   const uidvalidity = Number((mb as { uidValidity?: number | bigint }).uidValidity ?? 0);
-  const uidNext = Number((mb as { uidNext?: number | bigint }).uidNext ?? 0);
+  const uidNext = Math.max(
+    Number((mb as { uidNext?: number | bigint }).uidNext ?? 0),
+    opts.knownUidNext ?? 0,
+  );
   const exists = Number((mb as { exists?: number }).exists ?? 0);
 
   const scan = store.getMailboxScan(account.id, mailboxId);
@@ -140,7 +144,14 @@ async function syncMailboxScan(
       .prep(`DELETE FROM email_cache WHERE account_id = ? AND mailbox_id = ? AND uidvalidity <> ?`)
       .run(account.id, mailboxId, uidvalidity);
   }
-  if (scan && scan.uidvalidity === uidvalidity && scan.uidnext === uidNext && scan.messages === exists) {
+  const preCachedUids = store.getEmailCacheUids(account.id, mailboxId);
+  if (
+    scan &&
+    scan.uidvalidity === uidvalidity &&
+    scan.uidnext === uidNext &&
+    scan.messages === exists &&
+    !shouldReconcileUidsBySearch(exists, preCachedUids.length)
+  ) {
     return; // nothing arrived, nothing expunged
   }
 
@@ -154,10 +165,11 @@ async function syncMailboxScan(
 
   const hasPriorScan = scan != null && scan.uidvalidity === uidvalidity;
   const plan = incrementalScan(exists, startUid, uidNext, hasPriorScan);
+  let maxLiveUid = 0;
   if (exists > 0) {
     for (const range of plan.ranges) {
       if (range.end != null && range.end < range.start) continue;
-      if (range.end == null && uidNext <= range.start) continue;
+      if (range.end == null && uidNext <= range.start && !opts.alreadyOpen) continue;
       const spec = range.end == null ? `${range.start}:*` : `${range.start}:${range.end}`;
       const upserts: EmailCacheUpsert[] = [];
       for await (const msg of client.fetch(
@@ -176,6 +188,7 @@ async function syncMailboxScan(
         ) {
           continue;
         }
+        if (msg.uid > maxLiveUid) maxLiveUid = msg.uid;
         const hb =
           typeof msg.headers === "string" || Buffer.isBuffer(msg.headers) ? msg.headers : "";
         const headers = parseHeaderBlock(hb);
@@ -214,6 +227,9 @@ async function syncMailboxScan(
     const answered = Array.isArray(searchResult);
     if (!answered) messages = cachedUids.length;
     const live = new Set(answered ? (searchResult as number[]) : cachedUids);
+    if (answered) {
+      for (const uid of live) if (uid > maxLiveUid) maxLiveUid = uid;
+    }
     const stale = answered ? store.getEmailCacheUids(account.id, mailboxId, true).filter((uid) => !live.has(uid)) : [];
     store.deleteEmailCacheUids(account.id, mailboxId, stale);
     const cachedSet = new Set(cachedUids);
@@ -252,7 +268,7 @@ async function syncMailboxScan(
     account_id: account.id,
     mailbox_id: mailboxId,
     uidvalidity,
-    uidnext: plan.uidnext,
+    uidnext: plan.uidnext < uidNext ? plan.uidnext : Math.max(plan.uidnext, maxLiveUid > 0 ? maxLiveUid + 1 : 0),
     messages,
     scanned_at: Date.now(),
   });
@@ -381,7 +397,9 @@ async function rebuildThreadIndex(
         continue;
       }
       const scanFolder = async (client: ImapFlow): Promise<true> => {
-        await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store);
+        await syncMailboxScan(client, ctx.account, mailboxIdx, ctx.store, {
+          knownUidNext: live?.uidNext,
+        });
         if (wantFlags) {
           const mb = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
           const uidvalidity = Number(
@@ -591,12 +609,6 @@ export async function folderThreadCounts(
   let scan = ctx.store.getMailboxScan(ctx.account.id, mailboxId);
   const canOpen =
     typeof ctx.client.getMailboxLock === "function" && typeof ctx.client.fetch === "function";
-  const current =
-    live !== undefined && scan !== undefined && sameAsLastScan(live, scan) && scan.messages === total;
-  const syncBudgetOk =
-    scan && live && scan.uidvalidity === live.uidValidity
-      ? Math.max(0, live.uidNext - scan.uidnext) <= MAX_INLINE_THREAD_COUNT_MESSAGES
-      : total <= MAX_INLINE_THREAD_COUNT_MESSAGES;
 
   const readDistinct = (uidvalidity: number): { totalThreads: number; cachedRows: number } => {
     const row = ctx.store
@@ -607,6 +619,18 @@ export async function folderThreadCounts(
       .get(ctx.account.id, mailboxId, uidvalidity) as { threads: number; rows: number };
     return { totalThreads: row.threads, cachedRows: row.rows };
   };
+
+  const preCached = scan ? readDistinct(scan.uidvalidity).cachedRows : 0;
+  const current =
+    live !== undefined &&
+    scan !== undefined &&
+    sameAsLastScan(live, scan) &&
+    scan.messages === total &&
+    !shouldReconcileUidsBySearch(total, preCached);
+  const syncBudgetOk =
+    scan && live && scan.uidvalidity === live.uidValidity
+      ? Math.max(0, live.uidNext - scan.uidnext) <= MAX_INLINE_THREAD_COUNT_MESSAGES
+      : total <= MAX_INLINE_THREAD_COUNT_MESSAGES;
 
   const countUnreadFromUids = (uidvalidity: number, uids: number[], totalThreads: number): number => {
     if (uids.length === 0) return 0;
@@ -633,8 +657,16 @@ export async function folderThreadCounts(
   let unseenUids: number[] | null = null;
   if (!current && canOpen && syncBudgetOk) {
     try {
+      const wasOpen =
+        ctx.client.mailbox &&
+        typeof ctx.client.mailbox === "object" &&
+        ctx.client.mailbox.path === name;
       await withMailbox(ctx.client, name, async () => {
-        await syncMailboxScan(ctx.client, ctx.account, mailboxId, ctx.store);
+        if (wasOpen && typeof ctx.client.noop === "function") await ctx.client.noop();
+        await syncMailboxScan(ctx.client, ctx.account, mailboxId, ctx.store, {
+          knownUidNext: live?.uidNext,
+          alreadyOpen: Boolean(wasOpen),
+        });
         scan = ctx.store.getMailboxScan(ctx.account.id, mailboxId);
         if (!scan) return;
         const { totalThreads, cachedRows } = readDistinct(scan.uidvalidity);
@@ -663,7 +695,12 @@ export async function folderThreadCounts(
 
   if (unseenUids === null && canOpen && typeof ctx.client.search === "function") {
     try {
+      const wasOpen =
+        ctx.client.mailbox &&
+        typeof ctx.client.mailbox === "object" &&
+        ctx.client.mailbox.path === name;
       await withMailbox(ctx.client, name, async () => {
+        if (wasOpen && typeof ctx.client.noop === "function") await ctx.client.noop();
         const found = await ctx.client.search({ seen: false }, { uid: true });
         if (Array.isArray(found)) unseenUids = found as number[];
       });
