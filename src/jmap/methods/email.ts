@@ -1739,11 +1739,13 @@ async function applyEmailUpdatesBatched(
       // the delete was refused the copies are there, and a retry would add more.
       // A connection lost during a move leaves open whether it was done.
       const lost = ctx.client.usable === false;
+      const partial = err instanceof JmapError && err.type === "serverPartialFail";
       const copied = destMbox !== null && moveAttempted && !forAll && (lost || !hasImapCapability(ctx.client, "MOVE"));
-      if (forAll || copied || flagsWritten || ops.length === 1) {
+      if (forAll || copied || flagsWritten || lost || ops.length === 1) {
         for (const op of ops) failed(op, err, copied);
-        if (copied) {
-          out.touchedMailboxes.add(srcMbox.id).add(destMbox.id);
+        if (copied || partial) {
+          out.touchedMailboxes.add(srcMbox.id);
+          if (destMbox) out.touchedMailboxes.add(destMbox.id);
           out.changes.incomplete = true;
         }
         continue;
@@ -1801,6 +1803,10 @@ async function missingUids(client: ImapFlow, uids: number[], synced: boolean): P
   return missing;
 }
 
+function boundedUidRanges(uids: number[]): (number[] | string)[] {
+  return uids.join(",").length > 4000 ? uidSets(uids) : [uids];
+}
+
 /**
  * Changes keywords in the open folder and fails when they aren't stored.
  * imapflow answers false when the server refused the STORE, and leaves out
@@ -1834,18 +1840,20 @@ async function storeFlags(
       if (flags.length === 0 && action !== "set") return;
     }
   }
-  const stored =
-    action === "set"
-      ? await client.messageFlagsSet(uids, flags, { uid: true })
-      : action === "add"
-        ? await client.messageFlagsAdd(uids, flags, { uid: true })
-        : await client.messageFlagsRemove(uids, flags, { uid: true });
-  if (stored) {
-    wrote?.();
-    return;
+  for (const range of boundedUidRanges(uids)) {
+    const stored =
+      action === "set"
+        ? await client.messageFlagsSet(range, flags, { uid: true })
+        : action === "add"
+          ? await client.messageFlagsAdd(range, flags, { uid: true })
+          : await client.messageFlagsRemove(range, flags, { uid: true });
+    if (stored) {
+      wrote?.();
+      continue;
+    }
+    if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+    throw new JmapError("serverFail", "the mail server refused to change the message's flags");
   }
-  if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
-  throw new JmapError("serverFail", "the mail server refused to change the message's flags");
 }
 
 /** Runs one flag change and move, the same for all `ops`, which are in the same folder and of one UIDVALIDITY. */
@@ -1877,21 +1885,31 @@ async function runUpdate(
       if (!hasImapCapability(ctx.client, "UIDPLUS")) {
         trace = await traceBeforeMove(ctx.client, uids, destMbox.name).catch(() => null);
       }
-      hooks?.onMove?.();
-      const moved = await ctx.client.messageMove(uids, destMbox.name, { uid: true });
-      if (!moved) {
-        throw new JmapError(
-          "serverFail",
-          ctx.client.usable === false
-            ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
-            : !hasImapCapability(ctx.client, "MOVE")
-              ? `Move to "${destMbox.name}" could not be finished; a copy may already be in "${destMbox.name}". Refresh the folder before retrying.`
-              : `MOVE to "${destMbox.name}" failed`,
-        );
+      let movedAny = false;
+      for (const range of boundedUidRanges(uids)) {
+        hooks?.onMove?.();
+        const moved = await ctx.client.messageMove(range, destMbox.name, { uid: true });
+        if (!moved) {
+          if (movedAny) {
+            throw new JmapError(
+              "serverPartialFail",
+              `Some messages were moved to "${destMbox.name}" before the operation failed. Refresh the folder.`,
+            );
+          }
+          throw new JmapError(
+            "serverFail",
+            ctx.client.usable === false
+              ? `the connection to the mail server was lost during the move to "${destMbox.name}"; the message may have been moved`
+              : !hasImapCapability(ctx.client, "MOVE")
+                ? `Move to "${destMbox.name}" could not be finished; a copy may already be in "${destMbox.name}". Refresh the folder before retrying.`
+                : `MOVE to "${destMbox.name}" failed`,
+          );
+        }
+        movedAny = true;
+        for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
       }
       noteOwnChange(ctx.account.id, destMbox.name, uids.length);
       noteOwnRemoval(ctx.account.id, srcMbox.name);
-      for (const [uid, newUid] of moved.uidMap ?? []) newIds.set(uid, idIn(destMbox, Number(moved.uidValidity ?? 0n), newUid));
     }
     return gone;
   });
@@ -1951,15 +1969,59 @@ async function applyEmailDestroysBatched(
         out.changes.destroyed.push(e.currentId);
       }
       out.touchedMailboxes.add(g.mbox.id);
-    } catch {
+    } catch (err) {
+      const forAll = err instanceof JmapError && err.type !== "serverFail";
+      const lost = ctx.client.usable === false;
+      const partial = lost || (err instanceof JmapError && err.type === "serverPartialFail");
+      if (forAll || lost || g.entries.length === 1) {
+        if (partial) {
+          ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
+          out.touchedMailboxes.add(g.mbox.id);
+          out.changes.incomplete = true;
+        }
+        for (const e of g.entries) {
+          out.notDestroyed[e.id] =
+            lost && !(err instanceof JmapError && err.type === "serverPartialFail")
+              ? {
+                  type: "serverPartialFail",
+                  description:
+                    err instanceof Error
+                      ? err.message
+                      : "the connection to the mail server was lost while deleting the message; refresh the folder",
+                }
+              : toSetError(err);
+        }
+        continue;
+      }
+      let connectionLost: JmapError | null = null;
       for (const e of g.entries) {
+        if (connectionLost !== null) {
+          out.notDestroyed[e.id] = toSetError(connectionLost);
+          continue;
+        }
         try {
           await applyEmailDestroy(e.id, ctx);
           out.destroyed.push(e.id);
           out.changes.destroyed.push(e.currentId);
           out.touchedMailboxes.add(g.mbox.id);
-        } catch (err) {
-          out.notDestroyed[e.id] = toSetError(err);
+        } catch (inner) {
+          if (ctx.client.usable === false) {
+            connectionLost =
+              inner instanceof JmapError && inner.type === "serverPartialFail"
+                ? inner
+                : new JmapError(
+                    "serverPartialFail",
+                    inner instanceof Error
+                      ? inner.message
+                      : "the connection to the mail server was lost while deleting the message; refresh the folder",
+                  );
+            ctx.store.deleteEmailCacheUids(ctx.account.id, g.mbox.id, uids);
+            out.touchedMailboxes.add(g.mbox.id);
+            out.changes.incomplete = true;
+            out.notDestroyed[e.id] = toSetError(connectionLost);
+          } else {
+            out.notDestroyed[e.id] = toSetError(inner);
+          }
         }
       }
     }
@@ -2259,9 +2321,29 @@ async function applyEmailCreate(
 // imapflow answers false both when the server refused the STORE or EXPUNGE and
 // when the folder is empty, where the messages are gone already.
 async function deleteMessages(client: ImapFlow, uids: number[]): Promise<void> {
-  const deleted = await client.messageDelete(uids, { uid: true });
-  const exists = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : null;
-  if (deleted === false && exists !== 0) throw new JmapError("serverFail", "the mail server refused to delete the message");
+  let deletedAny = false;
+  for (const range of boundedUidRanges(uids)) {
+    const deleted = await client.messageDelete(range, { uid: true });
+    const folder = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
+    const exists = folder ? folder.exists : null;
+    if (deleted === false && exists !== 0) {
+      if (folder?.readOnly) throw new JmapError("forbidden", "this folder is read-only");
+      if (client.usable === false) {
+        throw new JmapError(
+          "serverPartialFail",
+          "the connection to the mail server was lost while deleting the message; refresh the folder",
+        );
+      }
+      if (deletedAny) {
+        throw new JmapError(
+          "serverPartialFail",
+          "Some messages were deleted before the mail server refused the rest. Refresh the folder.",
+        );
+      }
+      throw new JmapError("serverFail", "the mail server refused to delete the message");
+    }
+    deletedAny = true;
+  }
 }
 
 /** Answers with the folder it was in. */

@@ -132,3 +132,75 @@ it("treats MOVE and UIDPLUS as present on an IMAP4rev2 session", async () => {
   // refreshMailboxCounts still calls STATUS on INBOX and Archive (2 calls), not a 3rd pre-move STATUS.
   expect(statusCalls).toBe(2);
 });
+
+it("reports serverPartialFail once and advances state when the connection drops during delete", async () => {
+  const f = fakeFolders(["INBOX"]);
+  const [first, second] = [f.add("INBOX"), f.add("INBOX")];
+  const mboxId = f.ctx.store.prep("SELECT id FROM mailbox WHERE name = 'INBOX'").get() as { id: number };
+  f.ctx.store.upsertEmailCacheRows([
+    { accountId: f.ctx.account.id, mailboxId: mboxId.id, uidvalidity: 100, uid: 1, internaldate: 1000, size: 10 },
+    { accountId: f.ctx.account.id, mailboxId: mboxId.id, uidvalidity: 100, uid: 2, internaldate: 2000, size: 10 },
+  ]);
+  const { newState } = await emailSet({ accountId: f.accountId, update: { [first]: { "keywords/$seen": true } } }, f.ctx);
+  let deletes = 0;
+  f.ctx.client.messageDelete = async () => {
+    deletes++;
+    Object.assign(f.ctx.client, { usable: false });
+    return false;
+  };
+
+  const res = await emailSet({ accountId: f.accountId, destroy: [first, second] }, f.ctx);
+  expect(deletes).toBe(1);
+  expect(res.notDestroyed?.[first]).toMatchObject({ type: "serverPartialFail", description: expect.stringContaining("connection") });
+  expect(res.notDestroyed?.[second]).toMatchObject({ type: "serverPartialFail", description: expect.stringContaining("connection") });
+  expect(res.newState).not.toBe(res.oldState);
+  expect(f.ctx.store.getEmailCacheRows(f.ctx.account.id, mboxId.id, 100, [1, 2]).size).toBe(0);
+  await expect(emailChanges({ accountId: f.accountId, sinceState: newState }, f.ctx)).rejects.toMatchObject({
+    type: "cannotCalculateChanges",
+  });
+});
+
+it("reports forbidden without retrying per message when deleting in a read-only folder", async () => {
+  const f = fakeFolders(["Shared"]);
+  const [first, second] = [f.add("Shared"), f.add("Shared")];
+  const origLock = f.ctx.client.getMailboxLock.bind(f.ctx.client);
+  f.ctx.client.getMailboxLock = (async (path: string) => {
+    const lock = await origLock(path);
+    Object.assign(f.ctx.client.mailbox as object, { readOnly: true });
+    return lock;
+  }) as typeof origLock;
+  let deletes = 0;
+  f.ctx.client.messageDelete = async () => {
+    deletes++;
+    return false;
+  };
+
+  const res = await emailSet({ accountId: f.accountId, destroy: [first, second] }, f.ctx);
+  expect(deletes).toBe(1);
+  expect(res.notDestroyed?.[first]).toMatchObject({ type: "forbidden" });
+  expect(res.notDestroyed?.[second]).toMatchObject({ type: "forbidden" });
+});
+
+it("splits oversized non-contiguous delete batches into bounded IMAP UID sets", async () => {
+  const f = fakeFolders(["INBOX"]);
+  const ids: string[] = [];
+  // 700 non-contiguous 6-digit UIDs produce ~4900 bytes if sent uncompressed.
+  for (let i = 0; i < 700; i++) {
+    const uid = 100_000 + i * 2;
+    f.folders.INBOX!.messages.push({ uid, flags: new Set(), messageId: `<${uid}@test>`, headers: `Message-ID: <${uid}@test>\r\n\r\n` });
+    ids.push(f.emailId("INBOX", uid));
+  }
+  const seenRanges: (number[] | string)[] = [];
+  f.ctx.client.messageDelete = async (range) => {
+    seenRanges.push(range as number[] | string);
+    return true;
+  };
+
+  const res = await emailSet({ accountId: f.accountId, destroy: ids }, f.ctx);
+  expect(res.destroyed).toHaveLength(700);
+  expect(seenRanges.length).toBeGreaterThan(1);
+  for (const r of seenRanges) {
+    expect(typeof r).toBe("string");
+    expect((r as string).length).toBeLessThanOrEqual(4000);
+  }
+});
