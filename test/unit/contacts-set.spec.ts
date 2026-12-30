@@ -6,9 +6,12 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  addressBookChanges,
   addressBookGet,
   addressBookSet,
+  contactCardChanges,
   contactCardGet,
+  contactCardQueryChanges,
   contactCardSet,
   contactCardQuery,
   applyPatch,
@@ -1190,4 +1193,26 @@ it("rejects custom labels on phone and email entries that serializeVCard cannot 
   expect(created.notCreated?.c).toMatchObject({ type: "invalidProperties", properties: ["phones"] });
   expect(updated.notUpdated?.[id!]).toMatchObject({ type: "invalidProperties", properties: ["emails"] });
   expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+});
+
+it("sees remote CardDAV changes immediately in /changes, ifInState, and ContactCard/set updates", async () => {
+  const href = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const first = await contactCardGet({ accountId: "7", ids: null }, ctx);
+  const id = first.list[0]!.id;
+  // Another device edits Alice on the server right away (within the 15s list cache TTL).
+  const card = dav.books.get(href)!.resources.get(href + "alice.vcf")!;
+  card.data = card.data.replace("X-CUSTOM-THING:keep me", "X-CUSTOM-THING:remote edit");
+  card.etag = dav.nextEtag();
+
+  await expect(addressBookChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(contactCardChanges({ accountId: "7", sinceState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(contactCardQueryChanges({ accountId: "7", sinceQueryState: first.state }, ctx)).rejects.toMatchObject({ type: "cannotCalculateChanges" });
+  await expect(
+    contactCardSet({ accountId: "7", ifInState: first.state, update: { [id]: { "name/full": "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+
+  // Without ifInState, updating Alice must fetch the server's latest body and etag rather than cached data.
+  const updated = await contactCardSet({ accountId: "7", update: { [id]: { "name/full": "Local" } } }, ctx);
+  expect(updated.notUpdated).toBeNull();
+  expect(dav.books.get(href)!.resources.get(href + "alice.vcf")!.data).toContain("X-CUSTOM-THING:remote edit");
 });

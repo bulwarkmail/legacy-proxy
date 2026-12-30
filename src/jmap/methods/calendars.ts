@@ -1026,9 +1026,9 @@ export async function calendarEventSet(
 ) {
   checkAccount(args.accountId, ctx);
   const client = makeClient(ctx);
-  const cals = await client.listCalendars();
+  const cals = await client.listCalendars(true);
   const oldState = eventState(cals);
-  if (args.ifInState && args.ifInState !== oldState) throw new JmapError("stateMismatch", "ifInState does not match");
+  if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch", "ifInState does not match");
 
   const created: Record<string, { id: string; uid: string }> = {};
   const notCreated: Record<string, SetError> = {};

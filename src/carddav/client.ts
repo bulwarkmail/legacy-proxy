@@ -365,11 +365,12 @@ export class CardDavClient {
 
   /**
    * From a principal URL, locate the addressbook-home-set, then enumerate
-   * every addressbook collection beneath it.
+   * every addressbook collection beneath it. `fresh` bypasses the short-lived
+   * list cache for change detection and writes.
    */
-  async listAddressBooks(): Promise<AddressBookInfo[]> {
-    const cached = freshEntry(bookListCache.get(this.cacheKey), BOOK_LIST_TTL_MS);
-    const { books, versions } = cached ?? (await askOnce(this.question("books"), () => this.readAddressBooks()));
+  async listAddressBooks(fresh = false): Promise<AddressBookInfo[]> {
+    const cached = fresh ? null : freshEntry(bookListCache.get(this.cacheKey), BOOK_LIST_TTL_MS);
+    const { books, versions } = cached ?? (await askOnce(this.question(fresh ? "books:fresh" : "books"), () => this.readAddressBooks()));
     this.versions.clear();
     for (const [href, version] of versions) this.versions.set(href, version);
     return books;
@@ -445,14 +446,14 @@ export class CardDavClient {
     return kept && (kept.version === null || this.isCurrent(bookHref, kept)) ? kept : null;
   }
 
-  /** List the .vcf resources in a single address-book collection. */
-  async listResources(bookHref: string): Promise<Array<{ href: string; etag: string | null }>> {
-    const kept = this.keptListing(bookHref);
+  /** List the .vcf resources in a single address-book collection. `fresh` bypasses the listing cache. */
+  async listResources(bookHref: string, fresh = false): Promise<Array<{ href: string; etag: string | null }>> {
+    const kept = fresh ? null : this.keptListing(bookHref);
     if (kept) return kept.resources;
     // The version from before the listing: one that is newer than the listing
     // would have it pass for what the book holds.
     const version = this.versions.get(bookHref) ?? null;
-    return askOnce(this.question(`cards ${version} ${bookHref}`), () => this.readResources(bookHref, version));
+    return askOnce(this.question(`cards ${fresh ? "fresh " : ""}${version} ${bookHref}`), () => this.readResources(bookHref, version));
   }
 
   private async readResources(bookHref: string, version: string | null): Promise<Array<{ href: string; etag: string | null }>> {
@@ -614,6 +615,11 @@ export class CardDavClient {
       }
     }
     return out;
+  }
+
+  /** Fetch vCard bodies from the server, bypassing the cache (writes need the live body and ETag). */
+  async fetchCards(bookHref: string, hrefs: string[]): Promise<VCardResource[]> {
+    return this.readCards(bookHref, hrefs);
   }
 
   /** Fetch a vCard body and its ETag directly via GET. */

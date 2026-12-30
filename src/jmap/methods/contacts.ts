@@ -516,7 +516,7 @@ export async function contactCardSet(
 ): Promise<SetResponse<{ id: string; uid?: string }>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  let books = await client.listAddressBooks();
+  let books = await client.listAddressBooks(true);
   const oldState = combinedState(books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
 
@@ -594,7 +594,7 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = updateDenied;
         continue;
       }
-      let [existing] = await client.multiGet(book.href, [parts.resourceHref]);
+      let [existing] = await client.fetchCards(book.href, [parts.resourceHref]);
       if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref);
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
@@ -761,7 +761,7 @@ export async function addressBookSet(
 ): Promise<SetResponse<Omit<AddressBookJson, "name">>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  let books = await client.listAddressBooks();
+  let books = await client.listAddressBooks(true);
   const oldState = combinedState(books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
   // CardDAV has no way to change which address book is the default.
@@ -855,7 +855,7 @@ export async function addressBookSet(
         continue;
       }
       if (!args.onDestroyRemoveContents) {
-        const contents = await client.listResources(book.href);
+        const contents = await client.listResources(book.href, true);
         if (contents.length > 0) {
           (out.notDestroyed ??= {})[id] = setError("addressBookHasContents");
           continue;
@@ -910,7 +910,7 @@ export async function addressBookChanges(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  const books = await client.listAddressBooks();
+  const books = await client.listAddressBooks(true);
   const cur = combinedState(books);
   if (args.sinceState !== cur) throw new JmapError("cannotCalculateChanges");
   return {
@@ -937,7 +937,7 @@ export async function contactCardQueryChanges(
 ) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
-  const books = await client.listAddressBooks();
+  const books = await client.listAddressBooks(true);
   const cur = combinedState(books);
   if (args.sinceQueryState !== cur) throw new JmapError("cannotCalculateChanges");
   return {

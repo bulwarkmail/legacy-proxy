@@ -885,3 +885,17 @@ it("finds a guest invited only to one occurrence", async () => {
     expect((await calendarEventQuery({ accountId: "1", filter }, plainCtx())).ids).toHaveLength(1);
   }
 });
+
+it("checks live calendar state for CalendarEvent/set ifInState, including empty state strings", async () => {
+  const ctx = plainCtx();
+  const { state, list } = await calendarEventGet({ accountId: "1" }, ctx);
+  // Another device edits the calendar within the 15s list cache TTL.
+  store.set("/cal/u/work/1.ics", { data: EVENT.replace("Standup", "Remote"), etag: '"99"' });
+  logChange("/cal/u/work/1.ics", false);
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: state, update: { [list[0]!.id]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+  await expect(
+    calendarEventSet({ accountId: "1", ifInState: "", update: { [list[0]!.id]: { title: "Local" } } }, ctx),
+  ).rejects.toMatchObject({ type: "stateMismatch" });
+});
