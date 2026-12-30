@@ -691,3 +691,17 @@ it("keeps translated FN and N variants when editing a note or the displayed name
   expect(nameEdit).toContain("FN;ALTID=1;LANGUAGE=ja:Yamada Taro\r\nFN;ALTID=1;LANGUAGE=en:Taro Sato\r\n");
   expect(nameEdit).toContain("N;ALTID=1;LANGUAGE=en:Sato;Taro;;;\r\nN;ALTID=1;LANGUAGE=ja:;;;;;ignored-6th\r\n");
 });
+
+it("treats Apple X-ABShowAs:COMPANY as kind=org and drops it when changed to another kind", () => {
+  const company = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:1\r\nFN:Acme\r\nORG:Acme\r\nX-ABShowAs:COMPANY\r\nEND:VCARD";
+  const card = parseVCards(company)[0]!;
+  expect(card.kind).toBe("org");
+
+  // Explicit KIND wins over X-ABShowAs:COMPANY.
+  const explicit = company.replace("END:VCARD", "KIND:group\r\nEND:VCARD");
+  expect(parseVCards(explicit)[0]!.kind).toBe("group");
+
+  const asPerson = serializeVCard({ ...card, kind: "individual" }, { preserveFrom: company });
+  expect(asPerson).not.toMatch(/X-ABShowAs/i);
+  expect(parseVCards(asPerson)[0]!.kind).toBe("individual");
+});

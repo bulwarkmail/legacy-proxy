@@ -510,6 +510,11 @@ export function unstoredProps(card: Record<string, unknown>): string[] {
     .map(([prop]) => prop);
 }
 
+/** Apple Contacts marks company cards with X-ABShowAs:COMPANY instead of KIND:org. */
+function isAppleCompany(p: ParsedLine): boolean {
+  return p.name === "X-ABSHOWAS" && unescapeValue(p.value).trim().toUpperCase() === "COMPANY";
+}
+
 function toJsContact(props: ParsedLine[]): JsContact {
   const c: JsContact = { uid: "" };
   const emailIdxByCount: { i: number } = { i: 0 };
@@ -720,7 +725,7 @@ function toJsContact(props: ParsedLine[]): JsContact {
     const seed = (c.name?.full ?? "") + "|" + (c.emails ? Object.values(c.emails)[0]?.address ?? "" : "");
     c.uid = `urn:vcard:${hashString(seed)}`;
   }
-  c.kind = c.kind ?? "individual";
+  c.kind = c.kind ?? (props.some(isAppleCompany) ? "org" : "individual");
   return c;
 }
 
@@ -999,6 +1004,7 @@ export function serializeVCard(c: JsContact, opts: SerializeOpts = {}): string {
     const byId = new Map(all.map((a) => [a.id, a]));
     const added = lastFirst(all.filter((a) => !storedIds.has(a.id)).map((a) => [a.says, a.e]));
     for (const { raw, line } of old) {
+      if (!line && c.kind !== "org" && isAppleCompany(parseLine(raw, true)!)) continue;
       if (line?.entries.length) {
         labelled.add(groupOf(raw).toLowerCase());
         if (line.prop === "keywords" && !sameKeywords) continue;
