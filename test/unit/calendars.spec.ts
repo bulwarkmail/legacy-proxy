@@ -162,6 +162,8 @@ beforeEach(() => {
       return new Response(null, { status: existing ? 204 : 201, headers: { etag } });
     }
     if (init.method === "DELETE") {
+      const existing = store.get(path);
+      if (headers["If-Match"] && headers["If-Match"] !== existing?.etag) return new Response("", { status: 412 });
       const existed = store.delete(path);
       if (existed) logChange(path, true);
       return new Response(null, { status: existed ? 204 : 404 });
@@ -816,4 +818,15 @@ it.each([false, true])("protects tasks when deleting a calendar (remove events: 
   const result = await calendarSet({ accountId: "1", destroy: [work!.id], onDestroyRemoveEvents }, ctx);
   expect(result.notDestroyed?.[work!.id]?.type).toBe("forbidden");
   expect(store.has("/cal/u/work/1.ics")).toBe(true);
+});
+
+it("refuses to delete a detached invitation when another date shares its file", async () => {
+  const ctx = plainCtx();
+  const day = (date: string) => `BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:${date}T120000Z\r\nDTSTART:${date}T120000Z\r\nEND:VEVENT`;
+  const data = ["BEGIN:VCALENDAR", day("20261005"), day("20261009"), "END:VCALENDAR"].join("\r\n");
+  store.set("/cal/u/work/1.ics", { data, etag: '"2"' });
+  const [id] = (await calendarEventQuery({ accountId: "1" }, ctx)).ids;
+  const result = await calendarEventSet({ accountId: "1", destroy: [id!] }, ctx);
+  expect(result.notDestroyed?.[id!]?.type).toBe("forbidden");
+  expect(store.get("/cal/u/work/1.ics")?.data).toBe(data);
 });

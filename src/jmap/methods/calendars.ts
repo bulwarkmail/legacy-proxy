@@ -1179,9 +1179,14 @@ export async function calendarEventSet(
       if (!parts || !calById.has(encodeId(parts.calHref)) || !isEventHref(client, parts)) throw new JmapError("notFound", "no such event");
       await turn(parts.href, async () => {
         const file = normalizeHref(parts.href).split("/").pop()!.replace(/\.ics$/, "");
-        const [res] = args.sendSchedulingMessages ? await client.fetchEvents(parts.calHref, [parts.href]) : [];
-        const event = res && (await readEvent(res.data, id, encodeId(parts.calHref)));
-        const remove = () => client.deleteEvent(parts.href);
+        const [res] = await client.fetchEvents(parts.calHref, [parts.href]);
+        if (!res) throw new JmapError("notFound", "no such event");
+        const rows = (await componentsInSlices(res.data)).flatMap((c) => c.children).filter((c) => c.type === "VEVENT");
+        if (rows.length > 1 && rows.every((v) => v.props.some((p) => p.name === "RECURRENCE-ID"))) {
+          throw new JmapError("forbidden", "This file contains several separate invitations. Remove the date in a calendar that shows them all.");
+        }
+        const event = args.sendSchedulingMessages && (await readEvent(res.data, id, encodeId(parts.calHref)));
+        const remove = () => client.deleteEvent(parts.href, res.etag);
         if (event) {
           const sequence = (await highestSequenceInSlices(res.data)) + 1;
           note(id, await scheduling.tell(calById.get(encodeId(parts.calHref))!, String(event.uid), { before: { ics: res.data, event }, after: null, sequence }, remove, { savesAnyway: isOldClient }));
