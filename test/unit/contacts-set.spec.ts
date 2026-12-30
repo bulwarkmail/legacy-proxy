@@ -1175,3 +1175,19 @@ it.each(['"fresh"', null])("updates a card missing its multiget etag using GET b
   expect(put.headers["if-match"]).toBe(tag ?? undefined);
   expect(dav.books.get(path)!.resources.get(path + "alice.vcf")!.data).toContain("X-CUSTOM-THING:latest");
 });
+
+it("rejects custom labels on phone and email entries that serializeVCard cannot store", async () => {
+  dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const [id] = (await ids()).cardIds;
+  const created = await contactCardSet(
+    { accountId: "7", create: { c: { name: { full: "Bob" }, phones: { p1: { number: "+49 30 1", label: "Direct" } } } } },
+    ctx,
+  );
+  const updated = await contactCardSet(
+    { accountId: "7", update: { [id!]: { "emails/e1/label": "Billing" } } },
+    ctx,
+  );
+  expect(created.notCreated?.c).toMatchObject({ type: "invalidProperties", properties: ["phones"] });
+  expect(updated.notUpdated?.[id!]).toMatchObject({ type: "invalidProperties", properties: ["emails"] });
+  expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+});

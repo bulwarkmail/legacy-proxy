@@ -491,12 +491,18 @@ const STORED_PROPS = new Set([
   // About the card itself: written anew each time, or without a use here.
   "updated", "prodId", "created", "version",
 ]);
+// Managed map properties whose entries serializeVCard doesn't write a custom label for.
+const UNLABELLED_MAPS = new Set(["nicknames", "emails", "phones", "organizations", "titles", "addresses", "notes", "links", "anniversaries"]);
 
 /** The properties of a card that serializeVCard has no way to write. */
 export function unstoredProps(card: Record<string, unknown>): string[] {
   return Object.entries(card)
     .filter(([prop, value]) => {
-      if (value == null || STORED_PROPS.has(prop)) return false;
+      if (value == null) return false;
+      if (UNLABELLED_MAPS.has(prop)) {
+        return typeof value === "object" && Object.values(value).some((e) => e && typeof e === "object" && (e as { label?: unknown }).label != null && (e as { label?: unknown }).label !== "");
+      }
+      if (STORED_PROPS.has(prop)) return false;
       if (!Object.hasOwn(EXTRAS, prop)) return typeof value !== "object" || Object.keys(value).length > 0;
       const entries = entriesOf(prop, value);
       return !entries || EXTRAS[prop]!.write(entries) === null;
