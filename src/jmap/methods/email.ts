@@ -1859,7 +1859,7 @@ function referencedBlobIds(create: JmapEmailCreate): Map<string, number> {
     p.subParts?.forEach(walk);
   };
   if (create.bodyStructure) walk(create.bodyStructure);
-  else create.attachments?.forEach(walk);
+  else for (const list of [create.textBody, create.htmlBody, create.attachments]) list?.forEach(walk);
   return out;
 }
 
