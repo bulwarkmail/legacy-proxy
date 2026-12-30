@@ -616,6 +616,14 @@ export class CardDavClient {
     return out;
   }
 
+  /** Fetch a vCard body and its ETag directly via GET. */
+  async currentCard(href: string): Promise<VCardResource> {
+    const res = await this.raw("GET", href, null);
+    if (res.status === 404) throw new JmapError("notFound", "no such resource");
+    if (!res.ok) throw await httpError("GET", href, res);
+    return { href, etag: res.headers.get("etag"), data: await readText(res) };
+  }
+
   // -- writes ---------------------------------------------------------------
 
   /**

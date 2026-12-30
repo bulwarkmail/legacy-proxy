@@ -594,7 +594,8 @@ export async function contactCardSet(
         (out.notUpdated ??= {})[id] = updateDenied;
         continue;
       }
-      const [existing] = await client.multiGet(book.href, [parts.resourceHref]);
+      let [existing] = await client.multiGet(book.href, [parts.resourceHref]);
+      if (existing?.data && !existing.etag) existing = await client.currentCard(parts.resourceHref);
       if (!existing) {
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
@@ -639,7 +640,7 @@ export async function contactCardSet(
         continue;
       }
       const vcard = serializeVCard(draft as unknown as JsContact, { preserveFrom: existing.data });
-      await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag });
+      await client.putResource(parts.resourceHref, vcard, { ifMatch: existing.etag, overwrite: true });
       (out.updated ??= {})[id] = rekeyedProps(cleaned, draft, parseVCards(vcard)[0]);
     } catch (e) {
       log.warn({ err: (e as Error).message, id }, "ContactCard/set update failed");

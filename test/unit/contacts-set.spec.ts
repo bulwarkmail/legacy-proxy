@@ -1153,3 +1153,25 @@ it("creates contacts inside a book listed without a trailing slash", async () =>
   expect(created.notCreated).toBeNull();
   expect(dav.calls.find((c) => c.method === "PUT")!.path.startsWith(path)).toBe(true);
 });
+
+it.each(['"fresh"', null])("updates a card missing its multiget etag using GET body and etag %s", async (tag) => {
+  const path = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+  const resource = dav.books.get(path)!.resources.get(path + "alice.vcf")!;
+  resource.etag = "";
+  const [id] = (await ids()).cardIds;
+  const handle = dav.handle.bind(dav);
+  dav.handle = (method, url, headers, body) => {
+    if (method === "GET") {
+      resource.etag = tag ?? "";
+      resource.data = ALICE.replace("keep me", "latest");
+      return new Response(resource.data, { headers: tag ? { etag: tag } : {} });
+    }
+    return handle(method, url, headers, body);
+  };
+  const result = await contactCardSet({ accountId: "7", update: { [id!]: { "name/full": "Ana" } } }, ctx);
+  expect(result.notUpdated).toBeNull();
+  const put = dav.calls.find((c) => c.method === "PUT")!;
+  expect(put.headers["if-none-match"]).toBeUndefined();
+  expect(put.headers["if-match"]).toBe(tag ?? undefined);
+  expect(dav.books.get(path)!.resources.get(path + "alice.vcf")!.data).toContain("X-CUSTOM-THING:latest");
+});
