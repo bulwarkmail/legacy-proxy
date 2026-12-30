@@ -280,7 +280,8 @@ function draftsForGuests(before: JsEvent | null, after: JsEvent | null, organize
     const isIn = oursIn(isGuests, email);
     if (!is) {
       // Off altogether, also for those who came on some days only.
-      add(p, { method: "CANCEL", keys: null, without: [], fresh: false, last: false });
+      const keys = wasIn ? null : [...own].filter(([, day]) => oursIn(day.was, email)).map(([key]) => key).sort();
+      if (!keys || keys.length) add(p, { method: "CANCEL", keys, without: [], fresh: false, last: false });
       continue;
     }
     if (isIn && (!wasIn || changed)) {
@@ -441,7 +442,7 @@ export function messagesToGuests(before: StoredEvent | null, after: StoredEvent 
     // after some of them were told has to make the same messages.
     const isNews = d.fresh || !to.some((p) => reach.invited(p.email));
     const kind = d.method === "CANCEL" ? "cancellation" : isNews ? "invitation" : "update";
-    const off = d.method === "CANCEL" && !d.keys ? to.map((p) => p.email).filter((email) => !staying.has(lower(email))) : [];
+    const off = d.method === "CANCEL" && (over || !d.keys) ? to.map((p) => p.email).filter((email) => !staying.has(lower(email))) : [];
     return make({ method: d.method, from: organizer, to, kind, sequence, ends, courtesy: after === null, off, build }, [digests.get(src), d.keys, d.without]);
   });
   return { messages, ...others };

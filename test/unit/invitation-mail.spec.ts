@@ -942,3 +942,19 @@ it("tells a guest on one date when an inherited series field changes", async () 
   expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
   expect(ics).toContain("LOCATION:Second");
 });
+
+it("cancels only the dates a one-day guest attended when the whole series is deleted", async () => {
+  const day = "2027-01-11T10:00:00";
+  await create(meeting([BEN], {
+    recurrenceRule: { frequency: "weekly", count: 5 },
+    recurrenceOverrides: { [day]: withGuests([BEN, CARA]) },
+  }));
+  mails.length = 0;
+  await set({ destroy: [idOf("m1")] });
+  const { ics } = await read(mails.find((m) => m.to.includes(CARA))!);
+  expect(ics).toContain("METHOD:CANCEL");
+  expect(ics).toContain("RECURRENCE-ID;TZID=Europe/Berlin:20270111T100000");
+  expect(ics).toContain("mailto:" + CARA);
+  expect(ics).not.toContain("mailto:" + BEN);
+  expect((await read(mails.find((m) => m.to.includes(BEN))!)).ics).not.toContain("RECURRENCE-ID");
+});
