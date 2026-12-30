@@ -562,3 +562,23 @@ describe("an invitation added without its version", () => {
     expect(stored("m1")).toContain("SEQUENCE:1\r\n");
   });
 });
+
+it.each([true, false])("keeps a newer day when an older series update includes it: %s", async (included) => {
+  const weekly = (seq: number) => [...version(seq), ...at("09"), "RRULE:FREQ=WEEKLY;COUNT=4", ...people("ACCEPTED")];
+  const day = (seq: number, hour: string) => [...version(seq), "RECURRENCE-ID:20270111T090000Z",
+    "DTSTART:20270111T" + hour + "0000Z", "DTEND:20270111T" + hour + "3000Z", ...people("ACCEPTED")];
+  keep("m1", file(null, weekly(1)));
+  expect(await open(file("REQUEST", day(3, "15")))).toBe("updated");
+  expect(await open(file("REQUEST", weekly(2), ...(included ? [day(2, "12")] : [])))).toBe("updated");
+  expect(stored("m1")).toContain("SEQUENCE:2");
+  expect(stored("m1")).toContain("DTSTART:20270111T150000Z");
+});
+
+it("applies a series update's same-sequence day when the stored day is not newer", async () => {
+  const weekly = (seq: number, title: string) => [...version(seq), `SUMMARY:${title}`, ...at("09"), "RRULE:FREQ=WEEKLY;COUNT=4", ...people("ACCEPTED")];
+  const day = (seq: number, title: string) => [...version(seq), `SUMMARY:${title}`, "RECURRENCE-ID:20270111T090000Z",
+    "DTSTART:20270111T120000Z", "DTEND:20270111T123000Z", ...people("ACCEPTED")];
+  keep("m1", file(null, weekly(1, "Old"), day(1, "Old day")));
+  expect(await open(file("REQUEST", weekly(2, "New"), day(1, "New day")))).toBe("updated");
+  expect(stored("m1")).toContain("SUMMARY:New day");
+});

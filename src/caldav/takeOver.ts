@@ -216,7 +216,13 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
     if (removed.has(key)) continue;
     const before = byKey.get(key);
     const base = before ?? master;
-    if (!base || !(takesMaster || isNewer(v, base))) continue;
+    if (!base) continue;
+    // A series update can be newer than the master but older than a stored day.
+    if (takesMaster && before && isNewer(before, v)) {
+      out.set(key, before);
+      continue;
+    }
+    if (!takesMaster && !isNewer(v, base)) continue;
     yield;
     const usual = before ? whenOf(before) : whenOfSlot(master!, key);
     out.set(key, merge(v, base, mine, whenOf(v) !== usual));
@@ -238,6 +244,10 @@ export function* takeOver(stored: Component[], sent: Component[], mine: Set<stri
       yield;
       if (days.has(key)) {
         out.set(key, following(key, v));
+        continue;
+      }
+      if (!takenOut.has(key) && isNewer(v, newMaster)) {
+        out.set(key, v);
         continue;
       }
       // The new version has no such day. One the organizer had changed is a
@@ -363,6 +373,9 @@ function* withDays(series: Component, newMaster: Component, days: Map<string, bo
   const { slots } = yield* daysOfSeries(newMaster, new Set([...days.keys(), ...out.keys()]));
   for (const [key, v] of out) if (!days.has(key) && !slots.has(key) && isCancelled(v)) out.delete(key);
   const extra = new Set([...days.keys()].filter((key) => !slots.has(key)));
+  for (const [key, v] of out) {
+    if (!slots.has(key) && !isCancelled(v) && isNewer(v, newMaster)) extra.add(key);
+  }
   const props: ParsedLine[] = [];
   for (const p of series.props) {
     if (p.name === KEPT || p.name === KEPT_EXCLUDED) continue;
