@@ -899,3 +899,28 @@ it("checks live calendar state for CalendarEvent/set ifInState, including empty 
     calendarEventSet({ accountId: "1", ifInState: "", update: { [list[0]!.id]: { title: "Local" } } }, ctx),
   ).rejects.toMatchObject({ type: "stateMismatch" });
 });
+
+it("keeps UTC and offset filter bounds exact instead of shifting them by timeZone", async () => {
+  const ctx = plainCtx();
+  await calendarEventQuery(
+    { accountId: "1", filter: { after: "2026-10-01T00:00:00Z", before: "2026-11-01T00:00:00Z" }, timeZone: "Europe/Berlin" },
+    ctx,
+  );
+  expect(reports[0]).toContain(`start="20261001T000000Z" end="20261101T000000Z"`);
+
+  await calendarEventQuery(
+    {
+      accountId: "1",
+      filter: {
+        operator: "AND",
+        conditions: [
+          { after: "2026-10-01T00:00:00Z", before: "2026-11-01T00:00:00+02:00" },
+          { after: "2026-10-01T01:00:00+02:00", before: "2026-10-31T23:00:00Z" },
+        ],
+      },
+      timeZone: "Europe/Berlin",
+    },
+    ctx,
+  );
+  expect(reports[1]).toContain(`start="20261001T000000Z" end="20261031T220000Z"`);
+});

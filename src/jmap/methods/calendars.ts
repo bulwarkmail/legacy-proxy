@@ -423,11 +423,19 @@ const FILTER_KEYS = new Set<string>(["inCalendar", "inCalendars", "after", "befo
 interface EventQueryPlan {
   /** Calendar ids the event must be in; null = any. */
   calendars: Set<string> | null;
-  after?: string;
-  before?: string;
+  after?: number;
+  before?: number;
   uid?: string;
   /** Text conditions; all must match. */
   texts: { key: TextKey; value: string }[];
+}
+
+function boundToUtc(value: string, zone: string): number {
+  const trimmed = value.trim();
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return Date.parse(trimmed.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  }
+  return localToUtc(trimmed.slice(0, 19), zone);
 }
 
 // Answering a filter we can't evaluate with every event is worse than failing:
@@ -440,20 +448,20 @@ interface EventQueryPlan {
 // §5.5), nested ANDs flatten, and an OR is fine as long as it only picks
 // calendars - that is how a client sends "this range, in these calendars".
 // Anything else (NOT, an OR over ranges or uids) is refused.
-function planFilter(f: EventFilter | undefined): EventQueryPlan {
+function planFilter(f: EventFilter | undefined, zone = "Etc/UTC"): EventQueryPlan {
   const plan: EventQueryPlan = { calendars: null, texts: [] };
-  if (f) addToPlan(f, plan);
+  if (f) addToPlan(f, plan, zone);
   return plan;
 }
 
-function addToPlan(f: EventFilter, plan: EventQueryPlan): void {
+function addToPlan(f: EventFilter, plan: EventQueryPlan, zone: string): void {
   const unknown = Object.keys(f).filter((k) => !FILTER_KEYS.has(k));
   if (unknown.length) throw unsupportedFilter(`unsupported CalendarEvent filter: ${unknown.join(", ")}`);
 
   if (f.operator !== undefined) {
     const conditions = f.conditions ?? [];
     if (f.operator === "AND") {
-      for (const c of conditions) addToPlan(c, plan);
+      for (const c of conditions) addToPlan(c, plan, zone);
     } else if (f.operator === "OR") {
       const ids = conditions.map(calendarIdsOnly);
       if (ids.some((x) => x === null)) throw unsupportedFilter("only calendar conditions are supported inside OR");
@@ -466,10 +474,15 @@ function addToPlan(f: EventFilter, plan: EventQueryPlan): void {
 
   if (f.inCalendar !== undefined) restrictCalendars(plan, new Set([f.inCalendar]));
   if (f.inCalendars !== undefined) restrictCalendars(plan, new Set(f.inCalendars));
-  // Several bounds in one AND: the narrowest wins. LocalDateTimes of the same
-  // zone compare as strings.
-  if (f.after !== undefined && (plan.after === undefined || f.after > plan.after)) plan.after = f.after;
-  if (f.before !== undefined && (plan.before === undefined || f.before < plan.before)) plan.before = f.before;
+  // Several bounds in one AND: the narrowest UTC instant wins.
+  if (f.after) {
+    const ms = boundToUtc(f.after, zone);
+    if (!Number.isNaN(ms) && (plan.after === undefined || ms > plan.after)) plan.after = ms;
+  }
+  if (f.before) {
+    const ms = boundToUtc(f.before, zone);
+    if (!Number.isNaN(ms) && (plan.before === undefined || ms < plan.before)) plan.before = ms;
+  }
   for (const key of TEXT_KEYS) {
     const value = f[key];
     if (typeof value === "string" && value.trim()) plan.texts.push({ key, value: value.trim().toLowerCase() });
@@ -512,14 +525,12 @@ async function readEvent(data: string, id: string, calendarId: string): Promise<
 async function queryAll(ctx: CalendarCtx, filter?: EventFilter, timeZone?: string): Promise<{ ids: string[]; state: string }> {
   const client = makeClient(ctx);
   const cals = await client.listCalendars();
-  const plan = planFilter(filter);
-  const wanted = plan.calendars;
-  // after/before are LocalDateTimes in the request's time zone (UTC by default).
+  // Floating after/before are LocalDateTimes in the request's time zone (UTC by default);
+  // UTCDate / offset bounds keep their exact instant.
   const zone = timeZone ?? "Etc/UTC";
-  const range = {
-    after: plan.after ? localToUtc(plan.after.slice(0, 19), zone) : undefined,
-    before: plan.before ? localToUtc(plan.before.slice(0, 19), zone) : undefined,
-  };
+  const plan = planFilter(filter, zone);
+  const wanted = plan.calendars;
+  const range = { after: plan.after, before: plan.before };
   const targets = cals.filter((c) => !wanted || wanted.has(encodeId(c.href)));
   const perCal = await mapWithConcurrency(targets, 4, async (c) => {
     let hrefs = await client.queryEvents(c.href, range);
