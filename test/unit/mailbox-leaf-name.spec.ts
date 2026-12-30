@@ -34,10 +34,10 @@ function fakeServer(delimiter: string, paths: string[], specialUse: Record<strin
   const client = {
     list: async () =>
       folders.map((p) => {
-        const cut = p.lastIndexOf(delimiter);
+        const cut = delimiter ? p.lastIndexOf(delimiter) : -1;
         return {
           path: p,
-          name: cut >= 0 ? p.slice(cut + 1) : p,
+          name: cut >= 0 ? p.slice(cut + delimiter.length) : p,
           parentPath: cut >= 0 ? p.slice(0, cut) : undefined,
           delimiter,
           subscribed: true,
@@ -52,11 +52,12 @@ function fakeServer(delimiter: string, paths: string[], specialUse: Record<strin
       return { path: full, created: true };
     },
     mailboxSubscribe: async () => true,
+    mailboxUnsubscribe: async () => true,
     mailboxRename: async (from: string, asked: string) => {
       const to = prefixed(asked);
       renames.push([from, to]);
       folders.forEach((p, i) => {
-        if (p === from || p.startsWith(from + delimiter)) folders[i] = to + p.slice(from.length);
+        if (p === from || (delimiter && p.startsWith(from + delimiter))) folders[i] = to + p.slice(from.length);
       });
       return { path: from, newPath: to };
     },
@@ -185,4 +186,68 @@ it("deletes a folder and the one it was in with one call", async () => {
   const result = await mailboxSet({ accountId: String(acc.id), destroy: ids, onDestroyRemoveEmails: true }, { account: acc, client, store });
   expect(result.notDestroyed).toBeNull();
   expect(result.destroyed).toEqual(ids);
+});
+
+it("refuses moving a folder into itself or a descendant, duplicate renames, and control characters", async () => {
+  const acc = account();
+  const { client, renames } = fakeServer("/", ["INBOX", "Projects", "Projects/Sub", "Bills"]);
+  const boxes = await listMailboxes(client, acc, store);
+  const id = (name: string) => boxes.find((m) => m.name === name)!.id;
+  const ctx = { account: acc, client, store };
+  const accountId = String(acc.id);
+
+  const bad = await mailboxSet(
+    {
+      accountId,
+      create: { c1: { name: "Bad\r\nName" } },
+      update: {
+        [id("Projects")]: { parentId: id("Sub") },
+        [id("Sub")]: { parentId: id("Sub") },
+        [id("Bills")]: { name: "Projects" },
+      },
+    },
+    ctx,
+  );
+  expect(bad.notCreated?.c1).toMatchObject({ type: "invalidProperties", properties: ["name"] });
+  expect(bad.notUpdated?.[id("Projects")]).toMatchObject({ type: "invalidProperties", properties: ["parentId"] });
+  expect(bad.notUpdated?.[id("Sub")]).toMatchObject({ type: "invalidProperties", properties: ["parentId"] });
+  expect(bad.notUpdated?.[id("Bills")]).toMatchObject({ type: "alreadyExists", existingId: id("Projects") });
+  expect(renames).toEqual([]);
+});
+
+it("handles flat-namespace servers with an empty hierarchy delimiter", async () => {
+  const acc = account();
+  const { client, renames, deletes } = fakeServer("", ["INBOX", "Work", "Work2", "Work/Notes"]);
+  const unsubscribed: string[] = [];
+  client.mailboxUnsubscribe = (async (p: string) => {
+    unsubscribed.push(p);
+    return true;
+  }) as typeof client.mailboxUnsubscribe;
+  const boxes = await listMailboxes(client, acc, store);
+  const id = (name: string) => boxes.find((m) => m.name === name)!.id;
+  expect(boxes.find((m) => m.name === "Work")!.myRights.mayCreateChild).toBe(false);
+  const ctx = { account: acc, client, store };
+  const accountId = String(acc.id);
+
+  const created = await mailboxSet(
+    {
+      accountId,
+      create: {
+        flat: { name: "Büro/Steuer 2026" },
+        nested: { name: "Child", parentId: id("Work") },
+      },
+    },
+    ctx,
+  );
+  expect(created.created?.flat).toMatchObject({ name: "Büro/Steuer 2026", parentId: null });
+  expect(created.notCreated?.nested).toMatchObject({ type: "invalidProperties", properties: ["parentId"] });
+
+  const renamed = await mailboxSet({ accountId, update: { [id("Work")]: { name: "Archiv/2026" } } }, ctx);
+  expect(renamed.notUpdated).toBeNull();
+  expect(renames).toEqual([["Work", "Archiv/2026"]]);
+  expect(unsubscribed).toEqual(["Work"]);
+
+  const destroyed = await mailboxSet({ accountId, destroy: [id("Work")], onDestroyRemoveEmails: true }, ctx);
+  expect(destroyed.notDestroyed).toBeNull();
+  expect(deletes).toEqual(["Archiv/2026"]);
 });

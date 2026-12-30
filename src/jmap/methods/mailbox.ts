@@ -409,7 +409,7 @@ function projectMailboxes(account: AccountRow, store: Store): MailboxJson[] {
       mayRemoveItems: r.noselect !== 1,
       maySetSeen: r.noselect !== 1,
       maySetKeywords: r.noselect !== 1,
-      mayCreateChild: true,
+      mayCreateChild: r.delim !== "",
       mayRename: r.role == null,
       mayDelete: r.role == null,
       maySubmit: r.noselect !== 1,
@@ -844,7 +844,12 @@ function checkedLeaf(value: unknown, delim: string): string {
   if (!name) {
     throw new JmapError("invalidProperties", "name is required", { properties: ["name"] });
   }
-  if (name.includes(delim)) {
+  if (/[\u0000-\u001f\u007f]/.test(name)) {
+    throw new JmapError("invalidProperties", "a folder name cannot contain control characters", {
+      properties: ["name"],
+    });
+  }
+  if (delim && name.includes(delim)) {
     throw new JmapError("invalidProperties", `a folder name can't contain "${delim}" on this mail server`, {
       properties: ["name"],
     });
@@ -863,6 +868,12 @@ async function subscribe(client: ImapFlow, path: string, want: boolean): Promise
 
 /** The folder at `path` and the ones below it that are subscribed. */
 function subscribedFrom(store: Store, accountId: number, path: string, delim: string): string[] {
+  if (!delim) {
+    const rows = store
+      .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND name = ?`)
+      .all(accountId, path) as { name: string }[];
+    return rows.map((r) => r.name);
+  }
   const below = path + delim;
   const rows = store
     .prep(`SELECT name FROM mailbox WHERE account_id = ? AND subscribed = 1 AND (name = ? OR substr(name, 1, length(?)) = ?)`)
@@ -915,14 +926,19 @@ async function applyMailboxCreate(
     if (!parent) {
       throw new JmapError("invalidProperties", "unknown parentId", { properties: ["parentId"] });
     }
-    delim = parent.delim || "/";
+    if (parent.delim === "") {
+      throw new JmapError("invalidProperties", "this mail server does not support nested folders", {
+        properties: ["parentId"],
+      });
+    }
+    delim = parent.delim ?? "/";
     parentPath = parent.name;
   } else {
     // Use any existing mailbox's delimiter as the personal-namespace separator.
     const any = ctx.store
       .prep(`SELECT delim FROM mailbox WHERE account_id = ? LIMIT 1`)
-      .get(ctx.account.id) as { delim: string } | undefined;
-    if (any?.delim) delim = any.delim;
+      .get(ctx.account.id) as { delim: string | null } | undefined;
+    if (any && any.delim !== null) delim = any.delim;
   }
   let fullPath = joinPath(parentPath, checkedLeaf(payload.name, delim), delim);
 
@@ -993,7 +1009,7 @@ async function applyMailboxUpdate(
   if (!row) throw notFound();
 
   // Where a name or parentId change takes the folder.
-  const delim = row.delim || "/";
+  const delim = row.delim ?? "/";
   const renameName = patch.name == null ? undefined : checkedLeaf(patch.name, delim);
   // The parent it is shown under is no move, also where that isn't its place on the server (listMailboxes).
   const shownParent = row.parent_id ? encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: row.parent_id }) : null;
@@ -1009,11 +1025,21 @@ async function applyMailboxUpdate(
         if (!parent) {
           throw new JmapError("invalidProperties", "unknown parentId", { properties: ["parentId"] });
         }
+        if (parent.delim === "") {
+          throw new JmapError("invalidProperties", "this mail server does not support nested folders", {
+            properties: ["parentId"],
+          });
+        }
+        if (parent.id === row.id || (delim && parent.name.startsWith(row.name + delim))) {
+          throw new JmapError("invalidProperties", "a folder cannot be moved into itself or one of its subfolders", {
+            properties: ["parentId"],
+          });
+        }
         nextParentPath = parent.name;
       }
     } else {
       // keep current parent
-      const cut = row.name.lastIndexOf(delim);
+      const cut = delim ? row.name.lastIndexOf(delim) : -1;
       nextParentPath = cut >= 0 ? row.name.slice(0, cut) : "";
     }
     nextPath = joinPath(nextParentPath, nextLeaf, delim);
@@ -1021,6 +1047,16 @@ async function applyMailboxUpdate(
   // As myRights.mayRename says.
   if (nextPath !== row.name && row.role !== null) {
     throw new JmapError("forbidden", `the ${row.role} folder can't be renamed or moved`);
+  }
+  if (nextPath !== row.name) {
+    const existing = ctx.store
+      .prep(`SELECT id FROM mailbox WHERE account_id = ? AND name = ? AND id <> ?`)
+      .get(ctx.account.id, nextPath, row.id) as { id: number } | undefined;
+    if (existing) {
+      throw new JmapError("alreadyExists", `mailbox "${nextPath}" already exists`, {
+        existingId: encodeMailboxId({ accountIdx: ctx.account.id, mailboxIdx: existing.id }),
+      });
+    }
   }
 
   // Subscription change (cheap, do it first so a later RENAME can fail without
@@ -1094,12 +1130,15 @@ async function applyMailboxDestroy(
   // §2.5: refuse if the mailbox has child mailboxes — `onDestroyRemoveEmails`
   // covers messages, not the descendant tree. By path, as a system folder can
   // show elsewhere than below its parent.
-  const below = row.name + (row.delim || "/");
-  const child = ctx.store
-    .prep(`SELECT id FROM mailbox WHERE account_id = ? AND substr(name, 1, length(?)) = ? LIMIT 1`)
-    .get(ctx.account.id, below, below) as { id: number } | undefined;
-  if (child) {
-    throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
+  const delim = row.delim ?? "/";
+  if (delim) {
+    const below = row.name + delim;
+    const child = ctx.store
+      .prep(`SELECT id FROM mailbox WHERE account_id = ? AND substr(name, 1, length(?)) = ? LIMIT 1`)
+      .get(ctx.account.id, below, below) as { id: number } | undefined;
+    if (child) {
+      throw new JmapError("mailboxHasChild", "mailbox has descendant mailboxes");
+    }
   }
   // Counted now, not taken from the list, which may not know. A folder that
   // only holds others has no mail and can't be asked.
