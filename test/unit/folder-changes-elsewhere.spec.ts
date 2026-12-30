@@ -3,8 +3,9 @@
 // has to move the states, or no client asks. What the proxy did is no news.
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { emailCopy, emailSet } from "../../src/jmap/methods/email.js";
+import { emailCopy, emailQuery, emailSet } from "../../src/jmap/methods/email.js";
 import { listMailboxes, mailboxGet, mailboxSet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { buildThreadIndex } from "../../src/jmap/methods/threads.js";
 import { fileInSent } from "../../src/jmap/methods/scheduling.js";
 import { fakeFolders } from "./fake-folders.js";
 
@@ -96,6 +97,18 @@ describe("a LIST", () => {
     const res = await mailboxSet({ accountId: f.accountId, destroy: [id], onDestroyRemoveEmails: true }, f.ctx);
     expect(res.destroyed).toEqual([id]);
     expect(f.ctx.store.getState(f.account.id, "email")).toBeGreaterThan(before);
+  });
+
+  it("searches and scans selectable folders without STATUS and notices when counts return", async () => {
+    const f = setup();
+    const list = f.ctx.client.list;
+    f.ctx.client.list = async () => (await list()).map((row) => (row.path === "Lists" ? { ...row, status: undefined } : row));
+    await f.list();
+    expect((await emailQuery({ accountId: f.accountId }, f.ctx)).ids).toEqual([f.id]);
+    expect((await buildThreadIndex(f.ctx)).byEmail.has(f.id)).toBe(true);
+    f.ctx.client.list = list;
+    expect(await f.list()).toEqual(BOTH);
+    expect(await f.list()).toEqual([]);
   });
 
   it("moves the Mailbox state alone for a folder that came or went", async () => {

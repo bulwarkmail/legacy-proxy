@@ -361,7 +361,8 @@ async function rebuildThreadIndex(
       const row = rowById.get(mailboxIdx);
       if (!row) continue;
       const scan = ctx.store.getMailboxScan(ctx.account.id, mailboxIdx);
-      if (m.totalEmails === 0 && (scan?.messages ?? 0) === 0) continue;
+      if (!m.myRights.mayReadItems) continue;
+      if (m.totalEmails === 0 && liveMailboxStatus(ctx.account.id, row.name)?.messages === 0 && (scan?.messages ?? 0) === 0) continue;
       // Flags are mutable and not in the scan, so a flags build still reads them.
       const live = liveMailboxStatus(ctx.account.id, row.name);
       if (!wantFlags && live && scan && sameAsLastScan(live, scan)) {
@@ -462,12 +463,13 @@ function accountHasBeenScanned(ctx: ThreadCtx): boolean {
 async function foldersAsScanned(ctx: ThreadCtx): Promise<boolean> {
   await listMailboxes(ctx.client, ctx.account, ctx.store, { matchEmailState: true });
   const rows = ctx.store
-    .prep(`SELECT id, name, total FROM mailbox WHERE account_id = ?`)
-    .all(ctx.account.id) as { id: number; name: string; total: number }[];
+    .prep(`SELECT id, name, total, noselect FROM mailbox WHERE account_id = ?`)
+    .all(ctx.account.id) as { id: number; name: string; total: number; noselect: number }[];
   return rows.every((row) => {
+    if (row.noselect === 1) return true;
     const scan = ctx.store.getMailboxScan(ctx.account.id, row.id);
-    if (row.total === 0 && (scan?.messages ?? 0) === 0) return true;
     const live = liveMailboxStatus(ctx.account.id, row.name);
+    if (live?.messages === 0 && row.total === 0 && (scan?.messages ?? 0) === 0) return true;
     return live !== undefined && scan !== undefined && sameAsLastScan(live, scan);
   });
 }

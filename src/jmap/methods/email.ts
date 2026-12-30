@@ -918,9 +918,9 @@ async function emailQueryAccountWideFull(
     // An empty folder can't contribute matches; skip the SELECT + SEARCH
     // round trips. The count comes from the cached LIST STATUS (<=30s stale,
     // the same window the search cache already tolerates).
-    if (m.totalEmails === 0) continue;
+    if (!m.myRights.mayReadItems) continue;
     const row = rowById.get(idx);
-    if (!row) continue;
+    if (!row || (m.totalEmails === 0 && liveMailboxStatus(ctx.account.id, row.name)?.messages === 0)) continue;
     targets.push({ idx, row });
   }
 

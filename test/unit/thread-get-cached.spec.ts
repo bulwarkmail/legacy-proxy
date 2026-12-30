@@ -128,6 +128,7 @@ it("answers a stored Gmail thread with one copy of each message", async () => {
   const client = {
     list: async () => [
       folder("INBOX", "\\Inbox", { messages: 1, uidNext: 5 }),
+      { path: "[Gmail]", name: "[Gmail]", delimiter: "/", subscribed: true, flags: new Set(["\\Noselect"]) },
       folder("[Gmail]/All Mail", "\\All", { messages: 1, uidNext: 91 }),
     ],
   };

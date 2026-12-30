@@ -286,7 +286,16 @@ export async function listMailboxes(
     );
   const mailMoved = removedElsewhere.delete(account.id) || lostMail || (!!statusBefore && list.some((it) => {
     const [was, now, row] = [statusBefore.get(it.path), statusByPath.get(it.path), known.get(it.path)];
-    if (!was) return !row && (it.status?.messages ?? 0) > 0 && !own.has(it.path);
+    if (!was) {
+      // A folder without STATUS may be populated even when we had no count to display.
+      const total = it.status?.messages;
+      const unseen = it.status?.unseen;
+      return (
+        ((total !== undefined && total !== (row?.total ?? 0)) ||
+          (unseen !== undefined && unseen !== (row?.unread ?? 0))) &&
+        !own.has(it.path)
+      );
+    }
     if (!now || (it.path.toUpperCase() === "INBOX" && watchedInbox.has(account.id))) return false;
     if (now.uidValidity !== was.uidValidity || now.uidNext - was.uidNext > (own.get(it.path) ?? 0)) return true;
     // On Gmail a change in one label shows in the others that have the message.
