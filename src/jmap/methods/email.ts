@@ -3,7 +3,7 @@ import type { AccountRow, Store, EmailCacheUpsert } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { decodeEmailId, decodeMailboxId, encodeBlobId, encodeEmailId, encodeMailboxId, type EmailIdParts } from "../../mapping/ids.js";
 import { encodeEmailState } from "../../state/states.js";
-import { buildPreview, dateMs, fetchEmailsBatch, isoDate, type JmapEmail } from "../../imap/fetcher.js";
+import { buildPreview, dateMs, fetchEmailsBatch, isoDate, THREAD_HEADER_FIELDS, type JmapEmail } from "../../imap/fetcher.js";
 import { isFolderOf, withMailbox } from "../../imap/client.js";
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
@@ -15,7 +15,7 @@ import { changeEmailState, reportedEmailStateString, type EmailStateView } from 
 import { withMailLineEnds } from "../../mapping/lineEnds.js";
 import { readFolder } from "../../imap/readFolder.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
-import { asMessageIds, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
+import { asMessageIds, computeThreadIdFromHeaders, headersToEmailHeaders, parseHeaderBlock, projectHeaderProp } from "../../imap/headers.js";
 import { buildThreadIndex } from "./threads.js";
 import { keywordToFlag } from "../../mapping/flags.js";
 import { selectBodies, structureToBodyParts } from "../../mapping/structure.js";
@@ -2039,6 +2039,10 @@ function referencedBlobIds(create: JmapEmailCreate): Map<string, number> {
   return out;
 }
 
+function threadIdFromRaw(raw: Buffer, fallbackEmailId: string): string {
+  return computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(raw))) ?? fallbackEmailId;
+}
+
 interface CreatedEmailResult {
   id: string;
   blobId: string;
@@ -2214,7 +2218,7 @@ async function applyEmailCreate(
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
-    threadId: emailId,
+    threadId: threadIdFromRaw(mime, emailId),
     size: mime.length,
   };
 }
@@ -2561,7 +2565,7 @@ async function applyEmailImport(
   return {
     id: emailId,
     blobId: encodeBlobId(emailId),
-    threadId: emailId,
+    threadId: threadIdFromRaw(raw, emailId),
     size: raw.length,
   };
 }
@@ -2841,9 +2845,30 @@ async function applyEmailCopy(
     }
   }
 
+  const cached = ctx.store
+    .getEmailCacheRows(ctx.account.id, srcMbox.id, srcParts.uidvalidity, [srcParts.uid])
+    .get(srcParts.uid);
+  let threadId: string | null = cached?.thread_id ?? null;
+
   const fence = await beforeStore(ctx, target);
   const copied = await withMailbox<{ uid: number; uidvalidity: number } | { raw: Buffer }>(ctx.client, srcMbox.name, async () => {
     if (!isFolderOf(ctx.client, srcParts.uidvalidity)) throw notFound();
+    if (!threadId && typeof ctx.client.fetchOne === "function") {
+      const meta = await ctx.client.fetchOne(
+        String(srcParts.uid),
+        { uid: true, headers: THREAD_HEADER_FIELDS, envelope: true },
+        { uid: true },
+      );
+      if (!meta) throw notFound();
+      const rawHeaders =
+        typeof meta.headers === "string" || Buffer.isBuffer(meta.headers)
+          ? meta.headers
+          : meta.source
+            ? headerBlockOf(meta.source)
+            : "";
+      const env = meta.envelope as { messageId?: string } | undefined;
+      threadId = computeThreadIdFromHeaders(parseHeaderBlock(rawHeaders), env?.messageId ?? null);
+    }
     const res = await ctx.client.messageCopy(`${srcParts.uid}`, target.name, { uid: true });
     if (!res) throw new JmapError("serverFail", `COPY to "${target.name}" failed`);
     noteOwnChange(ctx.account.id, target.name, 1);
@@ -2881,10 +2906,14 @@ async function applyEmailCopy(
     uidvalidity,
     uid: newUid,
   });
+  if (!threadId && "raw" in copied) {
+    threadId = computeThreadIdFromHeaders(parseHeaderBlock(headerBlockOf(copied.raw)));
+  }
+
   // Without fetching the MIME we don't know the size; report 0 rather than
   // the source size (which may differ if server adds trailing markers).
   // Clients that need size will issue Email/get on the new id.
-  return { id: newId, blobId: encodeBlobId(newId), threadId: newId, size: 0 };
+  return { id: newId, blobId: encodeBlobId(newId), threadId: threadId ?? newId, size: 0 };
 }
 
 // Test surface — kept private from production code paths but exposed under a
