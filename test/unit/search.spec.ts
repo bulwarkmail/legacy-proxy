@@ -40,6 +40,19 @@ describe("Email/query filter compiler", () => {
       }),
     ).toEqual({ from: "alice@example.com", flagged: true });
   });
+  it.each(["OR", "NOT"] as const)("refuses %s when a branch needs a local predicate", (operator) => {
+    const conditions = [{ from: "alice", hasAttachment: true }, { subject: "invoice" }];
+    expect(() => compileFilter({ operator, conditions })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions }, { dialect: "gmail" })).not.toThrow();
+    const thread = { from: "alice", noneInThreadHaveKeyword: "$seen" };
+    expect(() => compileFilter({ operator, conditions: [thread, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ inMailbox: "m1" }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ operator, conditions: [{ inMailboxOtherThan: ["m1"] }, { subject: "invoice" }] })).toThrow(UnsupportedFilter);
+  });
+  it("refuses unsupported thread keyword filters", () => {
+    expect(() => compileFilter({ someInThreadHaveKeyword: "$flagged" })).toThrow(UnsupportedFilter);
+    expect(() => compileFilter({ allInThreadHaveKeyword: "$seen" })).toThrow(UnsupportedFilter);
+  });
   it("compiles OR", () => {
     const r = compileFilter({
       operator: "OR",

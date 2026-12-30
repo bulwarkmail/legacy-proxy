@@ -20,6 +20,9 @@ export interface FilterCondition {
   after?: string;
   minSize?: number;
   maxSize?: number;
+  allInThreadHaveKeyword?: string;
+  someInThreadHaveKeyword?: string;
+  noneInThreadHaveKeyword?: string;
   hasKeyword?: string;
   notKeyword?: string;
   hasAttachment?: boolean;
@@ -48,8 +51,21 @@ export interface CompileOpts {
   dialect?: "gmail" | "generic";
 }
 
+function needsLocal(f: Filter, opts: CompileOpts): boolean {
+  if ("operator" in f) return f.conditions.some((c) => needsLocal(c, opts));
+  return (
+    (opts.dialect !== "gmail" && f.hasAttachment != null) ||
+    f.noneInThreadHaveKeyword != null ||
+    f.inMailbox != null ||
+    f.inMailboxOtherThan != null
+  );
+}
+
 export function compileFilter(filter: Filter, opts: CompileOpts = {}): ImapSearch {
   if ("operator" in filter) {
+    if (filter.operator !== "AND" && needsLocal(filter, opts)) {
+      throw new UnsupportedFilter("Cannot apply attachment, mailbox, or thread conditions inside OR or NOT");
+    }
     if (filter.operator === "AND") {
       return mergeAnd(filter.conditions.map((c) => compileFilter(c, opts)));
     }
@@ -98,6 +114,9 @@ function mergeAnd(parts: ImapSearch[]): ImapSearch {
 }
 
 function compileLeaf(c: FilterCondition, opts: CompileOpts): ImapSearch {
+  if (c.allInThreadHaveKeyword != null || c.someInThreadHaveKeyword != null) {
+    throw new UnsupportedFilter("allInThreadHaveKeyword and someInThreadHaveKeyword are not supported");
+  }
   const out: ImapSearch = {};
   const gmail = opts.dialect === "gmail";
   if (c.before) out.before = new Date(c.before);
