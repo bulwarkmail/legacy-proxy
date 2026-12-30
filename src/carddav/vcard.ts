@@ -1144,9 +1144,9 @@ function toVersion3({ name, params = {}, value }: OutLine): OutLine {
   const rest = { ...params, TYPE: types, PREF: first ? undefined : params["PREF"] };
   if (!Object.hasOwn(INLINE_PROPS, name) || !HAS_SCHEME.test(value)) return { name, params: rest, value };
   const comma = value.indexOf(",");
-  const mediaType = /^data:([^;,]*);base64$/i.exec(value.slice(0, Math.max(0, comma)))?.[1];
-  const data = value.slice(comma + 1);
-  if (mediaType === undefined || /[^A-Za-z0-9+/=]/.test(data)) return { name, params: { ...rest, VALUE: ["uri"] }, value };
+  const mediaType = /^data:([^;,]*)(?:;[^;,]*)*;base64$/i.exec(value.slice(0, Math.max(0, comma)))?.[1]?.trim();
+  const data = value.slice(comma + 1).replace(/[ \t\r\n]+/g, "");
+  if (mediaType === undefined || !data || /[^A-Za-z0-9+/=]/.test(data)) return { name, params: { ...rest, VALUE: ["uri"] }, value };
   return { name, params: { ENCODING: ["b"], ...rest, TYPE: [...fileType(name, mediaType), ...types] }, value: data };
 }
 
