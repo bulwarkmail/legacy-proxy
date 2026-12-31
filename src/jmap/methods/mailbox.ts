@@ -87,12 +87,44 @@ export function liveMailboxStatus(accountId: number, path: string): LiveMailboxS
 // What the proxy itself changed in a folder since the last LIST, by account and
 // path: how many messages it put there, 0 when it only changed or removed some.
 // Clients know of that already, so a LIST that shows it is no news.
-const ownChanges = new Map<number, Map<string, number>>();
+interface OwnChange {
+  added: number;
+  consumed: number;
+  consumedRevision: number;
+  revision: number;
+}
+const ownChanges = new Map<number, Map<string, OwnChange>>();
 
 export function noteOwnChange(accountId: number, path: string, added = 0): void {
   let own = ownChanges.get(accountId);
   if (!own) ownChanges.set(accountId, (own = new Map()));
-  own.set(path, (own.get(path) ?? 0) + added);
+  const change = own.get(path) ?? { added: 0, consumed: 0, consumedRevision: 0, revision: 0 };
+  change.added += added;
+  change.revision++;
+  own.set(path, change);
+}
+
+// Two connections may list the same account in parallel. The first *answer*
+// needs the moves since the previous snapshot, even if its LIST started last.
+// Keep the high-water mark from before I/O so a later write (including a
+// flags-only change) remains for the next LIST. Failed reads consume nothing.
+function ownChangesBeforeList(accountId: number) {
+  const pending = ownChanges.get(accountId);
+  const snapshot = Array.from(pending ?? [], ([path, change]) =>
+    ({ path, change, added: change.added, revision: change.revision }));
+  return () => {
+    const own = new Map<string, number>();
+    if (!pending || pending !== ownChanges.get(accountId)) return own;
+    for (const { path, change, added, revision } of snapshot) {
+      if (pending.get(path) !== change || revision <= change.consumedRevision) continue;
+      own.set(path, added - change.consumed);
+      change.consumed = added;
+      change.consumedRevision = revision;
+      if (change.revision === revision) pending.delete(path);
+    }
+    if (!pending.size) ownChanges.delete(accountId);
+    return own;
+  };
 }
 
 /** Folders the proxy took mail out of since their counts were read, as `account|path`. */
@@ -224,8 +256,7 @@ export async function listMailboxes(
   const emailState = store.getState(account.id, "email");
   const writes = writesOf(account.id);
   const endedBefore = writes.ended;
-  const own = ownChanges.get(account.id) ?? new Map<string, number>();
-  ownChanges.delete(account.id);
+  const takeOwnChanges = ownChangesBeforeList(account.id);
   const list = withoutDeleted(
     await (async () => {
       // Servers such as Dovecot answer LIST-STATUS for the currently selected
@@ -235,11 +266,9 @@ export async function listMailboxes(
       return client.list({
         statusQuery: { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true },
       });
-    })().catch((e: unknown) => {
-      for (const [path, added] of own) noteOwnChange(account.id, path, added);
-      throw e;
-    }),
+    })(),
   );
+  const own = takeOwnChanges();
   const statusByPath = new Map<string, LiveMailboxStatus>();
   for (const it of list) {
     const st = it.status;
@@ -629,6 +658,13 @@ export async function mailboxQuery(
     total: result.length,
     ids: slice.map((m) => m.id),
   };
+}
+
+/** Count changes affect the folders themselves. Never bridge a gap in IMAP history. */
+export function recordFolderUpdates(store: Store, accountId: number, indexes: Iterable<number>): number {
+  const updated = Array.from(new Set(indexes), mailboxIdx => encodeMailboxId({ accountIdx: accountId, mailboxIdx }));
+  if (!updated.length) return store.bumpState(accountId, "mailbox");
+  return store.recordChanges(accountId, "mailbox", { updated });
 }
 
 export async function mailboxChanges(

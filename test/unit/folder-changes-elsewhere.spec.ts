@@ -3,10 +3,11 @@
 // has to move the states, or no client asks. What the proxy did is no news.
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { emailCopy, emailQuery, emailSet } from "../../src/jmap/methods/email.js";
-import { listMailboxes, mailboxGet, mailboxSet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
+import { emailChanges, emailCopy, emailQuery, emailSet } from "../../src/jmap/methods/email.js";
+import { mailboxChanges, listMailboxes, mailboxGet, mailboxSet, resetMailboxListCache, setInboxWatched } from "../../src/jmap/methods/mailbox.js";
 import { buildThreadIndex } from "../../src/jmap/methods/threads.js";
 import { fileInSent } from "../../src/jmap/methods/scheduling.js";
+import { encodeCounterState, encodeEmailState } from "../../src/state/states.js";
 import { fakeFolders } from "./fake-folders.js";
 
 beforeEach(() => resetMailboxListCache());
@@ -247,5 +248,72 @@ describe("a LIST", () => {
 
     f.folders.INBOX!.unseen = 0;
     expect(await f.list()).toEqual(BOTH);
+  });
+});
+
+describe("overlapping folder refreshes after a move to Trash", () => {
+  async function moved() {
+    const f = setup();
+    await f.list();
+    const { client, store, account } = f.ctx;
+    const email = store.getState(account.id, "email");
+    const mailbox = store.getState(account.id, "mailbox");
+    await f.set({ update: { [f.id]: { mailboxIds: f.in("Trash") } } });
+    // A selected folder needs a slower NOOP on the first connection.
+    const other = { mailbox: false, list: client.list.bind(client) } as unknown as typeof client;
+    const refresh = (c: typeof client) => listMailboxes(c, account, store, { force: true });
+    const changes = (kind: string, before: number) =>
+      store.entriesSince(account.id, kind, before, store.getState(account.id, kind));
+    const ask = () => Promise.all([
+      ...Array.from({ length: 5 }, () => mailboxChanges({ accountId: f.accountId, sinceState: encodeCounterState(mailbox) }, f.ctx)),
+      ...Array.from({ length: 4 }, () => emailChanges({ accountId: f.accountId, sinceState: encodeEmailState({ uidvalidity: 0, modseq: email + 1 }) }, f.ctx)),
+    ]);
+    return { f, client, other, refresh, ask, email: () => changes("email", email), mailbox: () => changes("mailbox", mailbox) };
+  }
+
+  it("keeps both deltas when the faster connection would finish first", async () => {
+    const r = await moved();
+    await Promise.all([r.refresh(r.client), r.refresh(r.other)]);
+    await expect(r.ask()).resolves.toHaveLength(9);
+    expect(r.email()?.map(e => e.action).sort()).toEqual(["created", "destroyed"]);
+    expect(r.mailbox()?.map(e => e.action)).toEqual(["updated", "updated"]);
+  });
+
+  it("hands the move to the waiting refresh if the first connection fails", async () => {
+    const r = await moved();
+    r.client.list = async () => { throw new Error("connection closed"); };
+    const results = await Promise.allSettled([r.refresh(r.client), r.refresh(r.other)]);
+    expect(results.map(x => x.status)).toEqual(["rejected", "fulfilled"]);
+    await expect(r.ask()).resolves.toHaveLength(9);
+  });
+
+  it("preserves a later copy made after the first LIST took its snapshot", async () => {
+    const f = setup();
+    const second = f.add("Lists");
+    await f.list();
+    await f.set({ update: { [f.id]: { mailboxIds: f.in("Trash") } } });
+    const { client } = f.ctx;
+    const list = client.list;
+    // A second write while LIST runs must not be attributed to that LIST.
+    client.list = async () => {
+      const rows = await list();
+      await emailCopy({ fromAccountId: f.accountId, accountId: f.accountId, create: { c: { id: second, mailboxIds: f.in("Trash") } } }, f.ctx);
+      return rows;
+    };
+    await f.list();
+    client.list = list;
+    // The stale counts from the overlapping read are refreshed by STATUS.
+    await f.set({ update: { [f.emailId("Trash", 2)]: { "keywords/$flagged": true } } });
+    expect(await f.list()).toEqual([]);
+    f.add("Trash");
+    expect(await f.list()).toEqual(BOTH);
+  });
+
+  it("still detects a real delivery alongside the move", async () => {
+    const r = await moved();
+    r.f.add("Trash");
+    await Promise.all([r.refresh(r.client), r.refresh(r.other)]);
+    expect(r.email()).toBeNull();
+    expect(r.mailbox()).toBeNull();
   });
 });

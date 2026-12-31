@@ -8,7 +8,7 @@ import { hasImapCapability, isFolderOf, withMailbox } from "../../imap/client.js
 import { fetchByUid, uidSets } from "../../imap/uids.js";
 import { JmapError, accountNotFound, invalidArguments, notFound, unsupportedFilter, unsupportedSort } from "../errors.js";
 import { compileFilter, UnsupportedFilter, type CompileOpts, type Filter, type FilterCondition } from "../../imap/search.js";
-import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
+import { listMailboxes, liveMailboxStatus, noteOwnChange, noteOwnRemoval, recordFolderUpdates, refreshMailboxCounts, type LiveMailboxStatus } from "./mailbox.js";
 import { log } from "../../util/log.js";
 import { uidsByDate } from "../dateOrder.js";
 import { changeEmailState, reportedEmailStateString, type EmailStateView } from "../emailState.js";
@@ -1436,6 +1436,7 @@ async function emailSetInTurn(
   const notDestroyed: Record<string, SetError> = {};
 
   const touchedMailboxes = new Set<number>();
+  let foldersKnown = true;
   const changes: EmailChanges = { created: [], updated: [], destroyed: [], incomplete: false };
 
   for (const [cid, payload] of Object.entries(args.create ?? {})) {
@@ -1443,7 +1444,7 @@ async function emailSetInTurn(
       const res = await applyEmailCreate(payload as Record<string, unknown>, ctx);
       created[cid] = res;
       changes.created.push(res.id);
-      try { touchedMailboxes.add(decodeEmailId(res.id).mailboxIdx); } catch { /* opaque id */ }
+      try { touchedMailboxes.add(decodeEmailId(res.id).mailboxIdx); } catch { foldersKnown = false; }
     } catch (e) {
       notCreated[cid] = toSetError(e);
     }
@@ -1463,16 +1464,12 @@ async function emailSetInTurn(
       ctx.store.recordChanges(ctx.account.id, "email", changes);
       if (changes.incomplete) ctx.store.bumpState(ctx.account.id, "email");
     });
-    // Folder counts (totalEmails / unreadEmails) move whenever we add, move,
-    // delete, or change Seen — so any successful Email/set mutation also
-    // invalidates the Mailbox state. Without this, clients keyed on
-    // Mailbox.state never refresh the inbox unread counter after a flag flip.
-    // We don't record per-mailbox-id changes here (they aren't meaningful
-    // without knowing which folders the affected emails actually live in),
-    // so any subsequent Mailbox/changes will see a state move with no log
-    // entries → cannotCalculateChanges. That's the same answer it gave
-    // before, just more explicit.
-    ctx.store.bumpState(ctx.account.id, "mailbox");
+    // Adding, moving, deleting or changing Seen can affect folder counts
+    // (totalEmails / unreadEmails). Record the affected folders so clients
+    // can refresh their counts through Mailbox/changes. Fall back to a
+    // state bump when the set of affected folders is incomplete.
+    if (!foldersKnown || changes.incomplete) ctx.store.bumpState(ctx.account.id, "mailbox");
+    else recordFolderUpdates(ctx.store, ctx.account.id, touchedMailboxes);
     // Refresh counts for just the folders this mutation touched (one STATUS
     // each) so the next Mailbox/get doesn't pay a full LIST+STATUS sweep.
     await refreshMailboxCounts(ctx.client, ctx.account, ctx.store, [...touchedMailboxes]).catch(() => {});
@@ -2125,7 +2122,7 @@ export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
-  hooks?: { onMove?: () => void },
+  hooks?: { onMove?: () => void; moved?: (from: string, to: string) => void },
 ): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
@@ -2180,8 +2177,9 @@ export async function applyEmailUpdate(
   let flagsWritten = false;
   let moveAttempted = false;
   let gone: Set<number>;
+  let newIds: Map<number, string>;
   try {
-    ({ gone } = await runUpdate(
+    ({ gone, newIds } = await runUpdate(
       [{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }],
       ctx,
       {
@@ -2207,6 +2205,8 @@ export async function applyEmailUpdate(
     throw err;
   }
   if (gone.has(parts.uid)) throw notFound();
+  const movedTo = newIds.get(parts.uid);
+  if (destMbox && movedTo) hooks?.moved?.(currentId, movedTo);
   return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
 
