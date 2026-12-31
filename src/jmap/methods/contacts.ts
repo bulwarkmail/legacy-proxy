@@ -19,7 +19,8 @@ import { CardDavClient, davOptions, CardDavConflict, canWriteContent, withoutTra
 import { normalizeHref } from "../../caldav/client.js";
 import { parseVCards, settleAddresses, settleDates, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
-import type { ProviderConfig } from "../../util/config.js";
+import type { DavConfig, ProviderConfig } from "../../util/config.js";
+import { mayShare, shareChangesIn, shareWith, sharesOf, writeShares, type ShareAccess } from "../../sharing/owncloud.js";
 import type { AccountRow } from "../../state/store.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 import { resolveQueryStart } from "./_shared.js";
@@ -41,12 +42,24 @@ interface AddressBookJson {
   sortOrder: number;
   isDefault: boolean;
   isSubscribed: boolean;
+  /** RFC 9610 §2: the rights of each one the book is shared with, by Principal id. */
+  shareWith: Record<string, AddressBookJson["myRights"]> | null;
   myRights: {
     mayRead: boolean;
     mayWrite: boolean;
     mayShare: boolean;
     mayDelete: boolean;
   };
+}
+
+/** What a sharee may do: ownCloud and Nextcloud know reading, and reading and writing. */
+const shareeRights = (access: ShareAccess) => ({ mayRead: true, mayWrite: access === "read-write", mayShare: false, mayDelete: false });
+
+/** The access the rights asked for a sharee amount to, or why the server has no such share. */
+function shareAccess(asked: Record<string, unknown>): ShareAccess | string {
+  if (asked.mayShare === true || asked.mayDelete === true) return "the server has no share that lets someone share or delete the address book";
+  if (asked.mayRead !== true) return "the server has no share without reading";
+  return asked.mayWrite === true ? "read-write" : "read";
 }
 
 interface ContactCardJson extends Omit<JsContact, "uid"> {
@@ -127,7 +140,7 @@ function defaultBook(books: AddressBookInfo[]): AddressBookInfo | undefined {
   return writable.find((b) => b.isDefault) ?? writable.find(takesContacts) ?? writable[0] ?? books[0];
 }
 
-function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBookJson {
+function projectAddressBook(b: AddressBookInfo, isDefault: boolean, dav: DavConfig | null | undefined): AddressBookJson {
   return {
     id: bookId(b.href),
     name: b.displayName,
@@ -135,7 +148,8 @@ function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBook
     sortOrder: 0,
     isDefault,
     isSubscribed: true,
-    myRights: { mayRead: true, mayWrite: canWriteContent(b.privileges), mayShare: false, mayDelete: canWriteContent(b.privileges) },
+    shareWith: shareWith(sharesOf("carddav", dav, b.sharing), shareeRights),
+    myRights: { mayRead: true, mayWrite: canWriteContent(b.privileges), mayShare: mayShare("carddav", dav, b), mayDelete: canWriteContent(b.privileges) },
   };
 }
 
@@ -152,7 +166,8 @@ const CARD_FORM = 2;
 function combinedState(books: AddressBookInfo[]): string {
   if (books.some((b) => b.ctag === null)) return `U${crypto.randomUUID()}`;
   const h = crypto.createHash("sha1").update(`${CARD_FORM}\0`);
-  for (const b of books) h.update(b.href + "\0" + b.ctag + "\0");
+  // Who a book is shared with is not in its ctag. A book that is not shared counts as before.
+  for (const b of books) h.update(b.href + "\0" + b.ctag + "\0" + (b.sharing?.invite ? b.sharing.invite + "\0" : ""));
   return h.digest("base64url").slice(0, 16);
 }
 
@@ -167,7 +182,7 @@ export async function addressBookGet(
   const client = makeClient(ctx);
   const books = await withContactsBook(client, ctx, await client.listAddressBooks());
   const preferred = defaultBook(books);
-  const projected = books.map((b) => projectAddressBook(b, b === preferred));
+  const projected = books.map((b) => projectAddressBook(b, b === preferred, ctx.provider.carddav));
   const list = args.ids ? projected.filter((b) => args.ids!.includes(b.id)) : projected;
   const notFound = args.ids ? args.ids.filter((id) => !projected.some((b) => b.id === id)) : [];
   return { accountId: args.accountId, state: combinedState(books), list, notFound };
@@ -834,7 +849,8 @@ export async function addressBookSet(
         (out.notCreated ??= {})[tempId] = setError("invalidProperties", "name is required", ["name"]);
         continue;
       }
-      const unknown = Object.keys(raw).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k));
+      // A new book is shared with no one, which a client may say.
+      const unknown = Object.keys(raw).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k) && !(k === "shareWith" && raw[k] === null));
       if (unknown.length > 0) {
         (out.notCreated ??= {})[tempId] = setError("invalidProperties", `unsupported: ${unknown.join(", ")}`, unknown);
         continue;
@@ -844,7 +860,7 @@ export async function addressBookSet(
       const href = `${home}${collectionSlug(name, books)}/`;
       await client.makeAddressBook(href, { displayName: name, description });
       const info: AddressBookInfo = { href, displayName: name, description, ctag: null, privileges: null };
-      const projected = projectAddressBook(info, defaultBook([...books, info]) === info);
+      const projected = projectAddressBook(info, defaultBook([...books, info]) === info, ctx.provider.carddav);
       const { name: _n, ...serverSet } = projected;
       (out.created ??= {})[tempId] = serverSet;
       books = [...books, info];
@@ -863,7 +879,9 @@ export async function addressBookSet(
         continue;
       }
       if (!patch || typeof patch !== "object") throw new JmapError("invalidPatch", "update entry must be an object");
-      const unknown = Object.keys(patch).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k));
+      const dav = ctx.provider.carddav;
+      const { changes, rest } = shareChangesIn(patch, sharesOf("carddav", dav, book.sharing), shareAccess);
+      const unknown = Object.keys(rest).filter((k) => !BOOK_WRITABLE.has(k) && !BOOK_IGNORED.has(k));
       if (unknown.length > 0) {
         (out.notUpdated ??= {})[id] = setError("invalidProperties", `unsupported: ${unknown.join(", ")}`, unknown);
         continue;
@@ -881,6 +899,7 @@ export async function addressBookSet(
         const d = patch["description"];
         props.description = typeof d === "string" && d ? d : null;
       }
+      await writeShares("carddav", dav, client, book, changes);
       await client.updateAddressBookProps(book.href, props);
       (out.updated ??= {})[id] = null;
     } catch (e) {

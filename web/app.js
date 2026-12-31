@@ -451,7 +451,12 @@ function serviceRow(service, server, open) {
       fields.invitations.classList.add("wide");
       fields.invitations.control.value = settings.invitations ?? "auto";
     }
-    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, fields.invitations, clear);
+    fields.sharing = DAV.has(service) ? field(t("ui.settings.sharing"), h("select", {}, ["auto", "owncloud", "off"].map((k) => h("option", { value: k }, t(`ui.settings.sharing_${k}`))))) : null;
+    if (fields.sharing) {
+      fields.sharing.classList.add("wide");
+      fields.sharing.control.value = settings.sharing ?? "auto";
+    }
+    return h("div", { class: "fields" }, fields.host, fields.port, fields.security, path, fields.invitations, fields.sharing, clear);
   };
   const read = () => {
     if (!settings || !open) return settings;
@@ -463,6 +468,7 @@ function serviceRow(service, server, open) {
       security: fields.security.control.value,
       ...(fields.path ? { path: fields.path.control.value.trim() } : {}),
       ...(fields.invitations ? { invitations: fields.invitations.control.value } : {}),
+      ...(fields.sharing ? { sharing: fields.sharing.control.value } : {}),
     };
   };
   draw();

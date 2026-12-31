@@ -2,6 +2,8 @@
 // browser, an attacker's page and Bulwark's server would.
 
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -295,12 +297,91 @@ describe("the admin API", () => {
     expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
   });
 
+  it("keeps how collections are shared when a program that doesn't know the setting saves the server", async () => {
+    const dav = { host: "127.0.0.1", port: 5232, security: "none" };
+    const saved = async (id: string, card: object, cal: object) => {
+      const s = (await api("PUT", `/servers/${id}`, { ...server(["sharing.test"]), carddav: card, caldav: cal })).json();
+      return [s.carddav.sharing, s.caldav.sharing];
+    };
+    const { id } = (await api("POST", "/servers", { ...server(["sharing.test"]), carddav: { ...dav, sharing: "owncloud" }, caldav: { ...dav, sharing: "off" } })).json();
+    expect(await saved(id, { ...dav, port: 5233 }, dav)).toEqual(["owncloud", "off"]);
+    expect(await saved(id, { ...dav, host: "127.0.0.2" }, { ...dav, sharing: "owncloud" })).toEqual([undefined, "owncloud"]);
+    // Automatic is a choice too.
+    expect(await saved(id, dav, { ...dav, sharing: "auto" })).toEqual([undefined, undefined]);
+    expect((await api("GET", "/state")).json().sharings).toEqual(["auto", "owncloud", "off"]);
+    expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
+  });
+
+  it("finds people to share with where the contact server says it shares, until the setting says no", async () => {
+    const multistatus = (props: string) =>
+      `<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/dav/</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    const dav = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.method === "OPTIONS") return res.writeHead(200, { DAV: "1, 3, addressbook, oc-resource-sharing" }).end();
+        if (req.url!.startsWith("/ocs/")) return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ocs: { data: { users: [{ label: "Bob", value: { shareWith: "bob" } }], groups: [] } } }));
+        const props = body.includes("current-user-principal")
+          ? `<d:current-user-principal><d:href>/dav/principals/users/max/</d:href></d:current-user-principal>`
+          : `<card:addressbook-home-set><d:href>/dav/addressbooks/users/max/</d:href></card:addressbook-home-set>`;
+        res.writeHead(207, { "Content-Type": "application/xml" }).end(multistatus(props));
+      });
+    });
+    await new Promise<void>((resolve) => dav.listen(0, "127.0.0.1", resolve));
+    try {
+      const carddav = { host: "127.0.0.1", port: (dav.address() as AddressInfo).port, security: "none", path: "/dav/" };
+      const { id } = (await api("POST", "/servers", { ...server(["other.test"]), carddav })).json();
+      const token = (await signIn("max@other.test", "pw2")).json().token as string;
+      const headers = { authorization: `Bearer ${token}` };
+      const session = async () => (await app.inject({ url: "/jmap/session", headers })).json();
+      const jmap = async () =>
+        (await app.inject({
+          method: "POST",
+          url: "/jmap",
+          headers,
+          payload: {
+            using: ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:principals"],
+            methodCalls: [
+              ["Principal/query", { accountId, filter: { text: "bo" } }, "0"],
+              ["Principal/get", { accountId, "#ids": { resultOf: "0", name: "Principal/query", path: "/ids" }, properties: ["name", "type"] }, "1"],
+              ["ShareNotification/query", { accountId }, "2"],
+              ["ShareNotification/set", { accountId, destroy: ["n"] }, "3"],
+              ["Principal/changes", { accountId, sinceState: "0" }, "4"],
+              ["Principal/queryChanges", { accountId, sinceQueryState: "0" }, "5"],
+              ["Principal/set", { accountId, update: { [accountId]: { name: "Me" } } }, "6"],
+              ["ShareNotification/get", { accountId, ids: null }, "7"],
+              ["ShareNotification/changes", { accountId, sinceState: "0" }, "8"],
+              ["ShareNotification/queryChanges", { accountId, sinceQueryState: "0" }, "9"],
+            ],
+          },
+        })).json();
+      const first = await session();
+      const accountId = Object.keys(first.accounts)[0]!;
+      // Not named in a session before shares can be read and changed.
+      expect(JSON.stringify(first)).not.toContain("urn:ietf:params:jmap:principals");
+      const answers = await jmap();
+      expect(answers.methodResponses.map((r: [string, { type?: string }]) => (r[0] === "error" ? r[1].type : r[0]))).toEqual([
+        "Principal/query", "Principal/get", "ShareNotification/query", "ShareNotification/set", "cannotCalculateChanges", "cannotCalculateChanges", "Principal/set", "ShareNotification/get",
+        "ShareNotification/changes", "ShareNotification/queryChanges",
+      ]);
+      expect(answers.methodResponses[1][1].list).toEqual([{ id: expect.any(String), name: "Bob", type: "individual" }]);
+      expect(answers.methodResponses[6][1].notUpdated).toEqual({ [accountId]: { type: "forbidden" } });
+
+      expect((await api("PUT", `/servers/${id}`, { ...server(["other.test"]), carddav: { ...carddav, sharing: "off" } })).statusCode).toBe(200);
+      const refused = (await jmap()).methodResponses as [string, { type?: string }][];
+      expect(refused.map((r) => r[1].type)).toEqual(Array.from({ length: 10 }, (_, i) => (i === 1 ? "invalidResultReference" : "accountNotSupportedByMethod")));
+      expect((await api("DELETE", `/servers/${id}`)).statusCode).toBe(204);
+    } finally {
+      dav.close();
+    }
+  });
+
   it("saves without an admin password in between, and can't touch that password", async () => {
     const saved = await api("POST", "/servers", server(["test.local"]));
     expect(saved.statusCode).toBe(201);
     expect((await signIn("uma@test.local", "pw")).statusCode).toBe(200);
     expect((await signIn("max@other.test", "pw2")).statusCode).toBe(401);
-    expect(Object.keys((await api("GET", "/state")).json())).toEqual(["api", "version", "configured", "adminPassword", "servers", "publicUrl", "invitationSenders"]);
+    expect(Object.keys((await api("GET", "/state")).json())).toEqual(["api", "version", "configured", "adminPassword", "servers", "publicUrl", "invitationSenders", "sharings"]);
     expect((await api("POST", "/change-password", { current: PASSWORD, next: "x".repeat(20) })).statusCode).toBe(404);
   });
 });

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import {
+  PRINCIPALS_CAPABILITY,
   CALENDARS_CAPABILITY,
   INVITATION_UPDATES_CAPABILITY,
   INSTALLATION_CAPABILITY,
@@ -21,6 +22,17 @@ import {
 } from "./capabilities.js";
 import type { AccountRow } from "../state/store.js";
 import type { SieveServerCapabilities } from "../sieve/client.js";
+import { sharesKnown } from "../sharing/owncloud.js";
+
+/**
+ * Whether calendars or address books can be shared: a server of the account
+ * is set to, or has said it shares the way ownCloud and Nextcloud do. It says
+ * so to the first user who lists their calendars or books, and the sessions
+ * opened after that have RFC 9670.
+ */
+function sharesSomething(provider?: ProviderConfig): boolean {
+  return sharesKnown("caldav", provider?.caldav) === true || sharesKnown("carddav", provider?.carddav) === true;
+}
 
 /**
  * The Session's `state`, which changes when anything else in the object
@@ -34,7 +46,7 @@ export function sessionState(
   sieve: SieveServerCapabilities | null = null,
 ): string {
   // Contacts and calendars come and go when the server's settings change.
-  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}${provider?.sieve ? "v" : ""}-${installation.slice(0, 8)}`;
+  const services = `${provider?.carddav ? "c" : ""}${provider?.caldav ? "k" : ""}${provider?.sieve ? "v" : ""}${sharesSomething(provider) ? "p" : ""}-${installation.slice(0, 8)}`;
   if (!provider?.sieve || !sieve) return `s${account.id}${services}`;
   const digest = crypto.createHash("sha256").update(JSON.stringify(sieve)).digest("base64url").slice(0, 8);
   return `s${account.id}${services}.${digest}`;
@@ -61,6 +73,7 @@ export function buildSession(
   const vacation = !!provider?.sieve && (!scripts || scripts.extensions.some((x) => x.toLowerCase() === "vacation"));
   const hasContacts = provider?.carddav != null;
   const hasCalendars = provider?.caldav != null;
+  const shares = sharesSomething(provider);
 
   const accountCaps: Record<string, unknown> = {
     [MAIL_CAPABILITY]: mailCapabilityProps(),
@@ -72,6 +85,8 @@ export function buildSession(
   if (hasCalendars) accountCaps[CALENDARS_CAPABILITY] = calendarsCapabilityProps();
   if (hasCalendars) accountCaps[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) accountCaps[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsAccountCapabilityProps(scripts);
+  // The user's own Principal has the account's id (Principal/get).
+  if (shares) accountCaps[PRINCIPALS_CAPABILITY] = { currentUserPrincipalId: accountId };
 
   const primaryAccounts: Record<string, string> = {
     [MAIL_CAPABILITY]: accountId,
@@ -82,6 +97,7 @@ export function buildSession(
   if (hasContacts) primaryAccounts[CONTACTS_CAPABILITY] = accountId;
   if (hasCalendars) primaryAccounts[CALENDARS_CAPABILITY] = accountId;
   if (scripts) primaryAccounts[SIEVE_SCRIPTS_CAPABILITY] = accountId;
+  if (shares) primaryAccounts[PRINCIPALS_CAPABILITY] = accountId;
 
   // WebSocket capability is held back until we register a /jmap/ws handler.
   // EventSource is fully wired (RFC 8620 §7.3): clients open the
@@ -98,6 +114,7 @@ export function buildSession(
   if (hasContacts) capabilities[CONTACTS_CAPABILITY] = contactsCapabilityProps();
   if (hasCalendars) capabilities[CALENDARS_CAPABILITY] = capabilities[INVITATION_UPDATES_CAPABILITY] = {};
   if (scripts) capabilities[SIEVE_SCRIPTS_CAPABILITY] = sieveScriptsCapabilityProps(scripts);
+  if (shares) capabilities[PRINCIPALS_CAPABILITY] = {};
 
   return {
     capabilities,

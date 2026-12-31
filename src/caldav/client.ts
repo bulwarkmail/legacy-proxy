@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 import {
-  CardDavClient, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, readText, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, withoutTrailingSlashes,
+  CardDavClient, SHARING_PROPS, TooLarge, cachedBody, cardDavLimits, currentUserPrivileges, davSharing, escapeXml, etagDigest, extractHref, freshEntry, hasResourceType, httpError, leafName, readText, rememberEntry, rememberVCard, splitResponses, textOf, type CardDavOpts, type DavSharing, withoutTrailingSlashes,
 } from "../carddav/client.js";
 import { JmapError } from "../jmap/errors.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
@@ -24,6 +24,8 @@ export interface CalendarInfo {
   order: number | null;
   /** The current user's privileges on the calendar, null when not reported. */
   privileges: string[] | null;
+  /** Who the calendar is shared with and whose it is, as ownCloud and Nextcloud say it. */
+  sharing?: DavSharing;
 }
 
 export interface ICalResource {
@@ -156,6 +158,11 @@ export class CalDavClient extends CardDavClient {
     }
   }
 
+  /** Around a change the list holds and no ctag tells: who a calendar is shared with. */
+  forgetCalendars(): void {
+    this.wroteCal();
+  }
+
   async updateCalendarProps(href: string, props: CalendarProps): Promise<void> {
     const set = calendarPropsXml(props);
     const remove = props.description === null ? [`<C:calendar-description/>`] : [];
@@ -205,7 +212,9 @@ export class CalDavClient extends CardDavClient {
       "http://apple.com/ns/ical/ calendar-order",
       "urn:ietf:params:xml:ns:caldav supported-calendar-component-set",
       "DAV:current-user-privilege-set",
+      ...SHARING_PROPS,
     ]);
+    const principal = await this.discoverPrincipal();
     const out: CalendarInfo[] = [];
     for (const r of splitResponses(xml)) {
       const href = extractHref(r);
@@ -222,6 +231,7 @@ export class CalDavClient extends CardDavClient {
         syncToken: textOf(r, "sync-token") || null,
         order: Number.isFinite(Number.parseInt(textOf(r, "calendar-order") ?? "", 10)) ? Number.parseInt(textOf(r, "calendar-order")!, 10) : null,
         privileges: currentUserPrivileges(r),
+        sharing: davSharing(r, principal),
       });
     }
     // Neither getctag nor sync-token is required by RFC 4791. For a calendar

@@ -16,7 +16,8 @@ import type { CalendarProps } from "../../caldav/client.js";
 import { mapWithConcurrency } from "../../util/concurrency.js";
 import { log } from "../../util/log.js";
 import type { Credentials } from "../../auth/credentials.js";
-import type { InvitationSender, ProviderConfig } from "../../util/config.js";
+import type { DavConfig, InvitationSender, ProviderConfig } from "../../util/config.js";
+import { mayShare, shareChangesIn, shareWith, sharesOf, writeShares, type ShareAccess } from "../../sharing/owncloud.js";
 import type { AccountRow, Store } from "../../state/store.js";
 import type { ImapPool } from "../../imap/pool.js";
 import { everybody, organizerOf, peopleOf, type Person, type StoredEvent } from "../../caldav/itip.js";
@@ -44,9 +45,10 @@ export interface CalendarCtx {
 }
 
 // Events and calendars can be created, changed and deleted, unless the server
-// reports the calendar as read-only. Sharing is not offered (mayAdmin), CalDAV
-// has no portable way to manage it.
-const rights = (writable: boolean) => ({
+// reports the calendar as read-only. CalDAV has no portable way to share one:
+// `share` is for the user's own on a server that shares the way ownCloud and
+// Nextcloud do (sharing/owncloud.ts).
+const rights = (writable: boolean, share = false) => ({
   mayReadFreeBusy: true,
   mayReadItems: true,
   mayWriteAll: writable,
@@ -54,8 +56,20 @@ const rights = (writable: boolean) => ({
   mayUpdatePrivate: writable,
   mayRSVP: writable,
   mayAdmin: false,
+  mayShare: share,
   mayDelete: writable,
 });
+
+/** What a sharee may do: ownCloud and Nextcloud know reading, and reading and writing. */
+const shareeRights = (access: ShareAccess) => ({ ...rights(access === "read-write"), mayDelete: false });
+
+/** The access the rights asked for a sharee amount to, or why the server has no such share. */
+function shareAccess(asked: Record<string, unknown>): ShareAccess | string {
+  if (asked.mayShare === true || asked.mayDelete === true || asked.mayAdmin === true) return "the server has no share that lets someone share or delete the calendar";
+  if (asked.mayReadItems !== true) return "the server has no share for free and busy times alone";
+  if (!["mayWriteAll", "mayWriteOwn", "mayUpdatePrivate", "mayRSVP"].some((k) => asked[k] === true)) return "read";
+  return asked.mayWriteAll === true ? "read-write" : "the server shares a calendar for reading, or for reading and writing all of it";
+}
 
 export function calendarsAvailable(provider: ProviderConfig): boolean {
   return provider.caldav != null;
@@ -77,7 +91,8 @@ function splitEventId(id: string): { calHref: string; href: string } | null {
 
 function state(cals: CalendarInfo[]): string {
   const h = crypto.createHash("sha1");
-  for (const c of cals) h.update(`${c.href}\u0000${c.ctag ?? ""}\u0000`);
+  // Who a calendar is shared with is not in its ctag. A calendar that is not shared counts as before.
+  for (const c of cals) h.update(`${c.href}\u0000${c.ctag ?? ""}\u0000${c.sharing?.invite ? `${c.sharing.invite}\u0000` : ""}`);
   return h.digest("base64url").slice(0, 16);
 }
 
@@ -158,7 +173,7 @@ function defaultCalendar(cals: CalendarInfo[]): CalendarInfo | undefined {
   return cals.find((c) => canWriteContent(c.privileges)) ?? cals[0];
 }
 
-function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
+function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[], dav: DavConfig | null | undefined) {
   return {
     id: encodeId(c.href),
     name: c.displayName,
@@ -172,15 +187,15 @@ function projectCalendar(c: CalendarInfo, i: number, cals: CalendarInfo[]) {
     defaultAlertsWithTime: null,
     defaultAlertsWithoutTime: null,
     timeZone: null,
-    shareWith: null,
-    myRights: rights(canWriteContent(c.privileges)),
+    shareWith: shareWith(sharesOf("caldav", dav, c.sharing), shareeRights),
+    myRights: rights(canWriteContent(c.privileges), mayShare("caldav", dav, c)),
   };
 }
 
 export async function calendarGet(args: { accountId: string; ids?: string[] | null }, ctx: CalendarCtx) {
   checkAccount(args.accountId, ctx);
   const cals = await makeClient(ctx).listCalendars();
-  const all = cals.map(projectCalendar);
+  const all = cals.map((c, i) => projectCalendar(c, i, cals, ctx.provider.caldav));
   const ids = args.ids ?? null;
   return {
     accountId: args.accountId,
@@ -197,7 +212,7 @@ export async function calendarGet(args: { accountId: string; ids?: string[] | nu
 const CALENDAR_WRITABLE = new Set(["name", "description", "color", "sortOrder"]);
 // Properties Calendar/get reports with a fixed value. A client may send them
 // back (Bulwark's settings form sends the whole calendar); a different value
-// can't be kept and is refused.
+// can't be kept and is refused. `shareWith` is so for a new calendar only.
 const CALENDAR_FIXED: Record<string, unknown> = {
   isSubscribed: true,
   isVisible: true,
@@ -315,7 +330,14 @@ export async function calendarSet(
         (out.notUpdated ??= {})[id] = setError("notFound");
         continue;
       }
-      await client.updateCalendarProps(cal.href, calendarPropsFrom(patch ?? {}, false));
+      const dav = ctx.provider.caldav;
+      const { changes, rest } = shareChangesIn(patch ?? {}, sharesOf("caldav", dav, cal.sharing), shareAccess);
+      const props = calendarPropsFrom(rest, false);
+      // Before, so that no listing under way is kept, and after, also when it
+      // failed: the server may have taken a part of it.
+      client.forgetCalendars();
+      await writeShares("caldav", dav, client, cal, changes).finally(() => client.forgetCalendars());
+      await client.updateCalendarProps(cal.href, props);
       requested.set(id, patch ?? {});
       (out.updated ??= {})[id] = null;
     } catch (e) {
@@ -367,7 +389,7 @@ export async function calendarSet(
     const kept = (id: string) => {
       const i = cals.findIndex((c) => encodeId(c.href) === id);
       if (i < 0) return {};
-      const now = projectCalendar(cals[i]!, i, cals) as Record<string, unknown>;
+      const now = projectCalendar(cals[i]!, i, cals, ctx.provider.caldav) as Record<string, unknown>;
       const asked = requested.get(id) ?? {};
       return Object.fromEntries(
         [...CALENDAR_WRITABLE].filter((k) => k in asked && JSON.stringify(normalise(k, asked[k])) !== JSON.stringify(normalise(k, now[k]))).map((k) => [k, now[k]]),

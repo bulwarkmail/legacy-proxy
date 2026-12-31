@@ -11,6 +11,8 @@ export const SIEVE_CAPABILITY = "urn:bulwark:params:jmap:sieve";
 export const SIEVE_SCRIPTS_CAPABILITY = "urn:ietf:params:jmap:sieve";
 export const CONTACTS_CAPABILITY = "urn:ietf:params:jmap:contacts";
 export const CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars";
+/** JMAP Sharing, RFC 9670. */
+export const PRINCIPALS_CAPABILITY = "urn:ietf:params:jmap:principals";
 /**
  * Keyword enumeration: `Keyword/get` lists every keyword in the account with
  * its counts, so a client need not walk the whole mailbox to find out which
@@ -43,6 +45,8 @@ export const EMAIL_PUSH_CAPABILITY = "urn:ietf:params:jmap:emailpush";
 // contacts was once missing here, so clients that saw it on the session
 // object got a 400 unknownCapability back on their first request (issue #3).
 // Keywords and EmailPush are Gmail's (gmail/backend.ts has a list of its own).
+// A session has Principals once a server said it shares; its methods answer a
+// request that names it before that too.
 export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   CORE_CAPABILITY,
   MAIL_CAPABILITY,
@@ -52,6 +56,7 @@ export const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   SIEVE_SCRIPTS_CAPABILITY,
   CONTACTS_CAPABILITY,
   CALENDARS_CAPABILITY,
+  PRINCIPALS_CAPABILITY,
   INVITATION_UPDATES_CAPABILITY,
   INSTALLATION_CAPABILITY,
 ]);

@@ -1,5 +1,5 @@
 import net from "node:net";
-import { INVITATION_SENDERS, type AppConfig, type DavConfig, type ProviderConfig } from "../util/config.js";
+import { INVITATION_SENDERS, SHARINGS, type AppConfig, type DavConfig, type ProviderConfig } from "../util/config.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav" | "caldav";
 
@@ -136,6 +136,14 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
     const who = p?.caldav?.invitations;
     if (who !== undefined && !INVITATION_SENDERS.includes(who)) {
       problems.push(`provider "${name}", caldav: "invitations" must be one of ${INVITATION_SENDERS.map((s) => `"${s}"`).join(", ")}`);
+    }
+  }
+  for (const [name, p] of Object.entries(providers)) {
+    for (const service of ["carddav", "caldav"] as const) {
+      const how = p?.[service]?.sharing;
+      if (how !== undefined && !SHARINGS.includes(how)) {
+        problems.push(`provider "${name}", ${service}: "sharing" must be one of ${SHARINGS.map((s) => `"${s}"`).join(", ")}`);
+      }
     }
   }
   if (problems.length) throw new Error(`providers file: ${problems.join("; ")}`);
