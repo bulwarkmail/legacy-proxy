@@ -307,6 +307,16 @@ CREATE TABLE IF NOT EXISTS mailbox_sort_order (
   PRIMARY KEY (account_id, mailbox_id)
 );
 
+-- What an account chose that the proxy keeps itself, one JSON value per key:
+-- its default address book and calendar.
+CREATE TABLE IF NOT EXISTS pref (
+  account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  key        TEXT    NOT NULL,
+  value      TEXT    NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, key)
+);
+
 -- SieveScript ids (RFC 9661 §2.1). ManageSieve knows a script by its name
 -- only, and a name can change while the id may not: each name seen gets an
 -- id here, RENAMESCRIPT carries it over, and a name gone from the server
@@ -598,6 +608,19 @@ export class Store {
 
   close(): void {
     this.db.close();
+  }
+
+  /** What the account chose under `key`, null when it chose nothing. */
+  getPref<T>(accountId: number, key: string): T | null {
+    const row = this.prep(`SELECT value FROM pref WHERE account_id = ? AND key = ?`).get(accountId, key) as { value: string } | undefined;
+    return row ? (JSON.parse(row.value) as T) : null;
+  }
+
+  setPref(accountId: number, key: string, value: unknown): void {
+    this.prep(
+      `INSERT INTO pref(account_id, key, value, updated_at) VALUES(?,?,?,?)
+       ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(accountId, key, JSON.stringify(value), Date.now());
   }
 
   /** Keep the provider discovered for `domain` (JSON) after a login it served succeeded. */

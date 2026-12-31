@@ -20,7 +20,7 @@ import { normalizeHref } from "../../caldav/client.js";
 import { parseVCards, settleAddresses, settleDates, serializeVCard, unstoredProps, type JsContact } from "../../carddav/vcard.js";
 import type { Credentials } from "../../auth/credentials.js";
 import type { ProviderConfig } from "../../util/config.js";
-import type { AccountRow } from "../../state/store.js";
+import type { AccountRow, Store } from "../../state/store.js";
 import { accountNotFound, invalidArguments, JmapError, unsupportedFilter } from "../errors.js";
 import { resolveQueryStart } from "./_shared.js";
 import { applyPatch, errorFor, setError, type SetError } from "./dav.js";
@@ -32,6 +32,8 @@ export interface ContactCtx {
   account: AccountRow;
   provider: ProviderConfig;
   creds: Credentials;
+  /** Holds the default address book the account chose. */
+  store?: Store;
 }
 
 interface AddressBookJson {
@@ -117,14 +119,17 @@ function takesContacts(b: AddressBookInfo): boolean {
   return canWriteContent(b.privileges) && !isTrustedSendersBook(b);
 }
 
+const DEFAULT_BOOK = "addressbook:default";
+
 /**
  * The default book, so that a card created without addressBookIds has
- * somewhere to go: of those that can be written to the one the server names,
- * else the first that a contact shows up in.
+ * somewhere to go: of those that can be written to the one the account chose,
+ * else the one the server names, else the first that a contact shows up in.
  */
-function defaultBook(books: AddressBookInfo[]): AddressBookInfo | undefined {
+function defaultBook(ctx: ContactCtx, books: AddressBookInfo[]): AddressBookInfo | undefined {
   const writable = books.filter((b) => canWriteContent(b.privileges));
-  return writable.find((b) => b.isDefault) ?? writable.find(takesContacts) ?? writable[0] ?? books[0];
+  const chosen = ctx.store?.getPref<string>(ctx.account.id, DEFAULT_BOOK);
+  return writable.find((b) => bookId(b.href) === chosen) ?? writable.find((b) => b.isDefault) ?? writable.find(takesContacts) ?? writable[0] ?? books[0];
 }
 
 function projectAddressBook(b: AddressBookInfo, isDefault: boolean): AddressBookJson {
@@ -156,6 +161,11 @@ function combinedState(books: AddressBookInfo[]): string {
   return h.digest("base64url").slice(0, 16);
 }
 
+/** AddressBook state: that of the cards and the default book, which no ctag moves with. */
+function addressBookState(ctx: ContactCtx, books: AddressBookInfo[]): string {
+  return crypto.createHash("sha1").update(`${combinedState(books)}\0${defaultBook(ctx, books)?.href ?? ""}`).digest("base64url").slice(0, 16);
+}
+
 // -- AddressBook/get --------------------------------------------------------
 
 export async function addressBookGet(
@@ -166,11 +176,11 @@ export async function addressBookGet(
 
   const client = makeClient(ctx);
   const books = await withContactsBook(client, ctx, await client.listAddressBooks());
-  const preferred = defaultBook(books);
+  const preferred = defaultBook(ctx, books);
   const projected = books.map((b) => projectAddressBook(b, b === preferred));
   const list = args.ids ? projected.filter((b) => args.ids!.includes(b.id)) : projected;
   const notFound = args.ids ? args.ids.filter((id) => !projected.some((b) => b.id === id)) : [];
-  return { accountId: args.accountId, state: combinedState(books), list, notFound };
+  return { accountId: args.accountId, state: addressBookState(ctx, books), list, notFound };
 }
 
 // -- ContactCard/query ------------------------------------------------------
@@ -503,20 +513,21 @@ function matchesEtagMd5(data: string, etag: string | null): boolean {
 
 /** Pick the (single) address book a card should live in. */
 function resolveBook(
+  ctx: ContactCtx,
   books: AddressBookInfo[],
   addressBookIds: unknown,
 ): { book: AddressBookInfo } | { error: SetError } {
   if (books.length === 0) {
     return { error: setError("invalidProperties", "no address book exists on the CardDAV server", ["addressBookIds"]) };
   }
-  if (addressBookIds == null) return { book: defaultBook(books)! };
+  if (addressBookIds == null) return { book: defaultBook(ctx, books)! };
   if (typeof addressBookIds !== "object") {
     return { error: setError("invalidProperties", "addressBookIds must be an object", ["addressBookIds"]) };
   }
   const ids = Object.entries(addressBookIds as Record<string, unknown>)
     .filter(([, on]) => on === true)
     .map(([id]) => id);
-  if (ids.length === 0) return { book: defaultBook(books)! };
+  if (ids.length === 0) return { book: defaultBook(ctx, books)! };
   if (ids.length > 1) {
     return { error: setError("invalidProperties", "a CardDAV card can only live in one address book", ["addressBookIds"]) };
   }
@@ -557,11 +568,11 @@ export async function contactCardSet(
         // A fresh CardDAV account (Radicale in particular) has no
         // collections at all. Clients expect a default book to exist, so
         // materialise one rather than bounce the very first contact.
-        books = [await ensureDefaultBook(client, books)];
+        books = [await ensureDefaultBook(client, ctx, books)];
       } else if (!hasExplicitBook(input["addressBookIds"])) {
         books = await withContactsBook(client, ctx, books);
       }
-      const picked = resolveBook(books, input["addressBookIds"]);
+      const picked = resolveBook(ctx, books, input["addressBookIds"]);
       if ("error" in picked) {
         (out.notCreated ??= {})[tempId] = picked.error;
         continue;
@@ -730,7 +741,7 @@ const DEFAULT_BOOK_SLUGS = ["contacts", "contacts-2", "contacts-3"];
 const DEFAULT_BOOK_NAME = "Contacts";
 
 /** MKCOL a default address book in the home set, beside the ones there are, and return its info. */
-async function ensureDefaultBook(client: CardDavClient, existing: AddressBookInfo[]): Promise<AddressBookInfo> {
+async function ensureDefaultBook(client: CardDavClient, ctx: ContactCtx, existing: AddressBookInfo[]): Promise<AddressBookInfo> {
   const home = await client.addressBookHome();
   const taken = new Set(existing.map((b) => leaf(b.href)));
   for (const slug of DEFAULT_BOOK_SLUGS.filter((s) => !taken.has(s))) {
@@ -745,7 +756,7 @@ async function ensureDefaultBook(client: CardDavClient, existing: AddressBookInf
     }
     const books = await client.listAddressBooks();
     // Lost a race with another request creating it: fine, use that one.
-    const created = made ? books.find((b) => b.href === href) ?? defaultBook(books) : books.find(takesContacts);
+    const created = made ? books.find((b) => b.href === href) ?? defaultBook(ctx, books) : books.find(takesContacts);
     if (created) return created;
   }
   throw new JmapError("serverFail", "address book creation did not take effect");
@@ -770,7 +781,7 @@ async function withContactsBook(client: CardDavClient, ctx: ContactCtx, books: A
   if ((noBookUntil.get(id) ?? 0) > Date.now()) return books;
   let making = booksInTheMaking.get(id);
   if (!making) {
-    making = ensureDefaultBook(client, books).finally(() => booksInTheMaking.delete(id));
+    making = ensureDefaultBook(client, ctx, books).finally(() => booksInTheMaking.delete(id));
     booksInTheMaking.set(id, making);
   }
   let wait = NO_BOOK_MS;
@@ -804,14 +815,11 @@ export async function addressBookSet(
 ): Promise<SetResponse<Omit<AddressBookJson, "name">>> {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
+  if (args.onSuccessSetIsDefault != null && typeof args.onSuccessSetIsDefault !== "string") throw invalidArguments("onSuccessSetIsDefault must be an id");
   let books = await client.listAddressBooks(true);
-  const oldState = combinedState(books);
+  const oldState = addressBookState(ctx, books);
   if (args.ifInState != null && args.ifInState !== oldState) throw new JmapError("stateMismatch");
-  // CardDAV has no way to change which address book is the default.
-  const preferred = defaultBook(books);
-  if (args.onSuccessSetIsDefault != null && args.onSuccessSetIsDefault !== (preferred ? bookId(preferred.href) : null)) {
-    throw new JmapError("invalidArguments", "the default address book can't be changed on this server");
-  }
+  const previousDefault = defaultBook(ctx, books);
 
   const out: SetResponse<Omit<AddressBookJson, "name">> = {
     accountId: args.accountId,
@@ -844,7 +852,7 @@ export async function addressBookSet(
       const href = `${home}${collectionSlug(name, books)}/`;
       await client.makeAddressBook(href, { displayName: name, description });
       const info: AddressBookInfo = { href, displayName: name, description, ctag: null, privileges: null };
-      const projected = projectAddressBook(info, defaultBook([...books, info]) === info);
+      const projected = projectAddressBook(info, defaultBook(ctx, [...books, info]) === info);
       const { name: _n, ...serverSet } = projected;
       (out.created ??= {})[tempId] = serverSet;
       books = [...books, info];
@@ -919,9 +927,26 @@ export async function addressBookSet(
   if (attempted) {
     try {
       books = await client.listAddressBooks(true);
-      out.newState = combinedState(books);
+      out.newState = addressBookState(ctx, books);
     } catch (e) {
       if (succeeded) throw e;
+    }
+  }
+
+  // RFC 9610 §2.3: once every other change went through. An id that names no
+  // book, or one that can't be written to, is ignored.
+  if (args.onSuccessSetIsDefault != null && ctx.store && !out.notCreated && !out.notUpdated && !out.notDestroyed) {
+    const tempId = args.onSuccessSetIsDefault.startsWith("#") ? args.onSuccessSetIsDefault.slice(1) : null;
+    const id = tempId === null ? args.onSuccessSetIsDefault : out.created?.[tempId]?.id;
+    const chosen = books.find((b) => bookId(b.href) === id && canWriteContent(b.privileges));
+    if (id && chosen) {
+      ctx.store.setPref(ctx.account.id, DEFAULT_BOOK, id);
+      if (tempId !== null) out.created![tempId]!.isDefault = true;
+      if (chosen.href !== previousDefault?.href) {
+        if (tempId === null) (out.updated ??= {})[id] = { isDefault: true };
+        if (previousDefault && books.some((b) => b.href === previousDefault.href)) (out.updated ??= {})[bookId(previousDefault.href)] = { isDefault: false };
+        out.newState = addressBookState(ctx, books);
+      }
     }
   }
   return out;
@@ -959,10 +984,15 @@ export async function addressBookChanges(
   args: { accountId: string; sinceState: string },
   ctx: ContactCtx,
 ) {
+  return noChangesSince(args, ctx, (books) => addressBookState(ctx, books));
+}
+
+/** Nothing changed since `sinceState`, when it is the state `stateOf` gives now. */
+async function noChangesSince(args: { accountId: string; sinceState: string }, ctx: ContactCtx, stateOf: (books: AddressBookInfo[]) => string) {
   if (args.accountId !== String(ctx.account.id)) throw accountNotFound();
   const client = makeClient(ctx);
   const books = await client.listAddressBooks(true);
-  const cur = combinedState(books);
+  const cur = stateOf(books);
   if (args.sinceState !== cur) throw new JmapError("cannotCalculateChanges");
   return {
     accountId: args.accountId,
@@ -979,7 +1009,8 @@ export async function contactCardChanges(
   args: { accountId: string; sinceState: string },
   ctx: ContactCtx,
 ) {
-  return addressBookChanges(args, ctx);
+  // The state of the cards, which the default book is no part of.
+  return noChangesSince(args, ctx, combinedState);
 }
 
 export async function contactCardQueryChanges(
