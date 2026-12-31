@@ -631,6 +631,13 @@ export async function mailboxQuery(
   };
 }
 
+/** Count changes affect the folders themselves. Never bridge a gap in IMAP history. */
+export function recordFolderUpdates(store: Store, accountId: number, indexes: Iterable<number>): number {
+  const updated = Array.from(new Set(indexes), mailboxIdx => encodeMailboxId({ accountIdx: accountId, mailboxIdx }));
+  if (!updated.length) return store.bumpState(accountId, "mailbox");
+  return store.recordChanges(accountId, "mailbox", { updated });
+}
+
 export async function mailboxChanges(
   args: { accountId: string; sinceState: string },
   ctx: { account: AccountRow; store: Store },
