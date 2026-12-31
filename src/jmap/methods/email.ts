@@ -2122,7 +2122,7 @@ export async function applyEmailUpdate(
   id: string,
   patch: Record<string, unknown>,
   ctx: MailCtx,
-  hooks?: { onMove?: () => void },
+  hooks?: { onMove?: () => void; moved?: (from: string, to: string) => void },
 ): Promise<number[]> {
   const { currentId, ...parts } = locateEmail(id, ctx);
 
@@ -2177,8 +2177,9 @@ export async function applyEmailUpdate(
   let flagsWritten = false;
   let moveAttempted = false;
   let gone: Set<number>;
+  let newIds: Map<number, string>;
   try {
-    ({ gone } = await runUpdate(
+    ({ gone, newIds } = await runUpdate(
       [{ currentId, uidvalidity: parts.uidvalidity, uid: parts.uid, srcMbox, resolved, destMbox }],
       ctx,
       {
@@ -2204,6 +2205,8 @@ export async function applyEmailUpdate(
     throw err;
   }
   if (gone.has(parts.uid)) throw notFound();
+  const movedTo = newIds.get(parts.uid);
+  if (destMbox && movedTo) hooks?.moved?.(currentId, movedTo);
   return [srcMbox.id, ...(destMbox ? [destMbox.id] : [])];
 }
 

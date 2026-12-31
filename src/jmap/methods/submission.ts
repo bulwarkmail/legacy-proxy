@@ -12,7 +12,7 @@ import { checkEnvelope, envelopeAddress, refuseMailFrom, refuseRecipients, submi
 import { headerValues, isPlainAddress, parseAddressList, readHeaderBlock } from "../../mapping/buildMime.js";
 import { JmapError, accountNotFound, cannotCalculateChanges, invalidArguments, notFound } from "../errors.js";
 import { applyEmailUpdate, filesDraftInSent } from "./email.js";
-import { refreshMailboxCounts } from "./mailbox.js";
+import { recordFolderUpdates, refreshMailboxCounts } from "./mailbox.js";
 import { allIdentities } from "./identity.js";
 import { SIDE_RESPONSES, type MethodCall } from "../router.js";
 import { changeEmailState, reportedEmailState, type EmailStateView } from "../emailState.js";
@@ -420,12 +420,17 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
       continue;
     }
     let mayCopy = false;
+    const emailState = store.getState(accountId, "email");
+    const mailboxState = store.getState(accountId, "mailbox");
+    const filing: { folders?: number[]; move?: { from: string; to: string } } = {};
     try {
       await pool.withConnection(account, "interactive", async (client) => {
         // Without MOVE a move is a copy and then a delete: only once COPY has been attempted would another try add a copy.
         const touched = await applyEmailUpdate(emailId, after as Record<string, unknown>, { account, client, store }, {
           onMove: () => { if (!hasImapCapability(client, "MOVE")) mayCopy = true; },
+          moved: (from, to) => { filing.move = { from, to }; },
         });
+        filing.folders = touched;
         await refreshMailboxCounts(client, account, store, touched);
       });
       log.info({ accountId, emailId }, "submission: finished a mail that was sent before the proxy ended");
@@ -440,8 +445,13 @@ async function finishSending(ctx: { store: Store; pool: ImapPool }, notes: Sendi
       log.info({ accountId, emailId, err: e.message }, "submission: a mail sent before the proxy ended is no longer in the drafts");
     }
     store.dropSending(accountId, emailId);
-    store.bumpState(accountId, "email");
-    store.bumpState(accountId, "mailbox");
+    // Do not reorder a move across concurrent edits or invent an id after a lost MOVE reply.
+    if (filing.move && emailState === store.getState(accountId, "email")) {
+      store.recordChanges(accountId, "email", { destroyed: [filing.move.from], created: [filing.move.to] });
+    } else store.bumpState(accountId, "email");
+    if (filing.folders && mailboxState === store.getState(accountId, "mailbox")) {
+      recordFolderUpdates(store, accountId, filing.folders);
+    } else store.bumpState(accountId, "mailbox");
   }
   return left;
 }
