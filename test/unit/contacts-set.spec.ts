@@ -506,7 +506,7 @@ describe("CardDAV request caching", () => {
     const before = createHash("sha1").update(`${href}\0${ctag}\0`).digest("base64url").slice(0, 16);
     const { state } = await load();
     expect(state).not.toBe(before);
-    expect(state).toBe(createHash("sha1").update(`2\0${href}\0${ctag}\0`).digest("base64url").slice(0, 16));
+    expect(state).toBe(createHash("sha1").update(`3\0${href}\0${ctag}\0`).digest("base64url").slice(0, 16));
   });
 
   it("keeps cards by their size, not their number, the ones read last", () => {
@@ -1179,20 +1179,27 @@ it.each(['"fresh"', null])("updates a card missing its multiget etag using GET b
   expect(dav.books.get(path)!.resources.get(path + "alice.vcf")!.data).toContain("X-CUSTOM-THING:latest");
 });
 
-it("rejects custom labels on phone and email entries that serializeVCard cannot store", async () => {
-  dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
+it("stores a custom label on a phone number or an email address, and rejects one it cannot store", async () => {
+  const path = dav.addBook("personal", "Personal", [["alice.vcf", ALICE]]);
   const [id] = (await ids()).cardIds;
   const created = await contactCardSet(
     { accountId: "7", create: { c: { name: { full: "Bob" }, phones: { p1: { number: "+49 30 1", label: "Direct" } } } } },
     ctx,
   );
-  const updated = await contactCardSet(
-    { accountId: "7", update: { [id!]: { "emails/e1/label": "Billing" } } },
-    ctx,
-  );
-  expect(created.notCreated?.c).toMatchObject({ type: "invalidProperties", properties: ["phones"] });
-  expect(updated.notUpdated?.[id!]).toMatchObject({ type: "invalidProperties", properties: ["emails"] });
-  expect(dav.calls.some((c) => c.method === "PUT")).toBe(false);
+  expect(created.notCreated).toBeNull();
+  const updated = await contactCardSet({ accountId: "7", update: { [id!]: { "emails/e1/label": "Billing" } } }, ctx);
+  expect(updated.notUpdated).toBeNull();
+  const stored = [...dav.books.get(path)!.resources.values()].map((r) => r.data).join("\n");
+  expect(stored).toMatch(/^item1\.TEL[^\n]*:\+49 30 1\r?\nitem1\.X-ABLabel:Direct/m);
+  expect(stored).toMatch(/^item1\.X-ABLabel:Billing/m);
+  const cards = (await contactCardGet({ accountId: "7", ids: null }, ctx)).list;
+  expect(cards.flatMap((c) => Object.values(c.phones ?? {})).map((p) => p.label)).toContain("Direct");
+  expect(cards.flatMap((c) => Object.values(c.emails ?? {})).map((e) => e.label)).toContain("Billing");
+
+  const puts = dav.calls.filter((c) => c.method === "PUT").length;
+  const refused = await contactCardSet({ accountId: "7", update: { [id!]: { "notes/n1": { note: "x", label: "Private" } } } }, ctx);
+  expect(refused.notUpdated?.[id!]).toMatchObject({ type: "invalidProperties", properties: ["notes"] });
+  expect(dav.calls.filter((c) => c.method === "PUT")).toHaveLength(puts);
 });
 
 it("sees remote CardDAV changes immediately in /changes, ifInState, and ContactCard/set updates", async () => {

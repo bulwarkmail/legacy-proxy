@@ -146,8 +146,8 @@ function bookState(b: AddressBookInfo): string {
   return crypto.createHash("sha1").update(seed).digest("base64url").slice(0, 12);
 }
 
-/** Goes up when cards are handed out in another form, so that clients that keep them ask again. 2: dates and types (#157). */
-const CARD_FORM = 2;
+/** Goes up when cards are handed out in another form, so that clients that keep them ask again. 2: dates and types (#157). 3: labels of phones and emails. */
+const CARD_FORM = 3;
 
 function combinedState(books: AddressBookInfo[]): string {
   if (books.some((b) => b.ctag === null)) return `U${crypto.randomUUID()}`;
