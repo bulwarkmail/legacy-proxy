@@ -35,7 +35,7 @@
     "libmime": "^5.6.5",
     "libqp": "^3.0.2",
     "mailparser": "^3.15.5",
-    "nodemailer": "^10.6.11",
+    "nodemailer": "^11.4.1",
     "pino": "^10.4.0"
   },
   "overrides": {
