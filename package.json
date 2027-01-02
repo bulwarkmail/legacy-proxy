@@ -45,7 +45,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
     "@types/mailparser": "^3.4.5",
-    "@types/node": "^22.9.0",
+    "@types/node": "^26.6.12",
     "@types/nodemailer": "^8.0.2",
     "tsx": "^4.19.2",
     "typescript": "^7.1.2",
